@@ -10,10 +10,6 @@ default-run = "wattpulse"
 name = "wattpulse"
 path = "src/main.rs"
 
-[[bin]]
-name = "wattpulse-thermal"
-path = "src/bin/wattpulse_thermal.rs"
-
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

@@ -1,5 +1,5 @@
 param(
-  [string]$ThermalExeSource = "$PSScriptRoot\..\src-tauri\target\release\wattpulse-thermal.exe",
+  [string]$ThermalExeSource = "$PSScriptRoot\..\src-tauri\thermal-service\target\release\wattpulse-thermal.exe",
   [string]$PawnIoSetupPath = "$env:TEMP\wattpulse-pawnio\PawnIO_setup.exe",
   [string]$LogPath = "$env:TEMP\wattpulse-pawnio\install-log.txt"
 )

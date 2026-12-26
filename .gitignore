@@ -8,6 +8,7 @@ release/
 release-rust/
 native/bin/
 src-tauri/target/
+src-tauri/thermal-service/target/
 src-tauri/gen/schemas/
 
 # Local handoff, plans & scratch files

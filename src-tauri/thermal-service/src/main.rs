@@ -10,7 +10,7 @@ fn main() {
 }
 
 #[cfg(target_os = "windows")]
-#[path = "../thermal.rs"]
+#[path = "../../src/thermal.rs"]
 mod thermal;
 
 #[cfg(target_os = "windows")]
