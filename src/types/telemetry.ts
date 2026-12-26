@@ -222,7 +222,7 @@ export interface ActiveAlertItem {
 
 export type HudSceneId = 'standard' | 'game' | 'render' | 'video';
 /** Editing shares the render layout but has its own animated preview. */
-export type HudPreviewId = HudSceneId | 'edit';
+export type HudPreviewId = HudSceneId | 'edit' | PowerModeId;
 
 export interface AutomationLiveState {
   activeMode: PowerModeId;
@@ -231,6 +231,7 @@ export interface AutomationLiveState {
   boostReason?: string | null;
   hudScene?: HudSceneId | null;
   hudSceneAppName?: string | null;
+  hudPreviewId?: HudPreviewId | null;
   activePowerPlan: 'high' | 'balanced' | 'saver';
   currentRefreshHz: number;
   supportedRefreshRates: number[];

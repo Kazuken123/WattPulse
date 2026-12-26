@@ -18,6 +18,8 @@ import {
   resolveModeTargetHz,
 } from '../lib/powerModes';
 import { getCurrentBillingCycle } from '../lib/tariff';
+import { getHudMascot } from '../lib/hudMascot';
+import { ActivityArt, ActivityIcon } from '../components/ActivityArt';
 import { formatDurationVi, formatKwh, formatVnd, formatWatts } from '../lib/format';
 import { SavingsComparisonCard } from '../components/SavingsComparisonCard';
 import {
@@ -25,7 +27,6 @@ import {
   Button,
   ChoiceChip,
   Collapsible,
-  getPowerModeMeta,
   ProgressBar,
   SegmentedControl,
   SurfaceCard,
@@ -237,7 +238,7 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
           {POWER_MODES.map((m) => {
             const selected = pa.activeMode === m.id;
             const isEffective = effectiveMode === m.id;
-            const meta = getPowerModeMeta(m.id);
+            const row = getHudMascot('standard', m.id, '').row;
             const targetHz =
               pa.allowRefreshRateSwitch && supportedRates.length > 1
                 ? resolveModeTargetHz(m.id, supportedRates)
@@ -248,26 +249,23 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
             return (
               <button
                 key={m.id}
+                data-activity={row}
                 type="button"
                 disabled={applyingMode !== null}
                 aria-pressed={selected}
                 onClick={() => handleSelectMode(m.id)}
-                className={`flex min-w-0 cursor-pointer flex-col justify-between gap-3 rounded-xl border px-3.5 py-3.5 text-left transition-colors ${
+                className={`flex min-w-0 cursor-pointer flex-col justify-between gap-3 rounded-[6px] border p-3 text-left transition-colors ${
                   isEffective
-                    ? 'border-[var(--accent-energy)] bg-[var(--accent-energy-soft)]/85'
+                    ? 'border-[var(--pixel-accent)] bg-[var(--pixel-soft)]'
                     : selected
-                      ? 'border-[var(--accent-energy)]/55 bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-hover)]'
-                      : 'border-[var(--border-hairline)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'
+                      ? 'border-[var(--pixel-line)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]'
+                      : 'border-[var(--border-hairline)] hover:border-[var(--pixel-line)] hover:bg-[var(--bg-hover)]'
                 }`}
               >
-                <div className="space-y-2">
+                <div className="w-full space-y-2">
+                  <ActivityArt row={row} animate={false} />
                   <div className="flex w-full items-center gap-1.5 min-w-0">
-                    <UiIcon
-                      name={meta.iconName}
-                      size={18}
-                      weight={isEffective || selected ? 'fill' : 'duotone'}
-                      color={isEffective || selected ? meta.accentVar : 'var(--text-secondary)'}
-                    />
+                    <span className="shrink-0 text-[var(--pixel-accent)]"><ActivityIcon row={row} /></span>
                     <span className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
                       {m.name}
                     </span>
@@ -276,7 +274,7 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
                         name="check.circle"
                         size={17}
                         weight="fill"
-                        color="var(--accent-energy)"
+                        color="var(--pixel-accent)"
                         className="ml-auto shrink-0"
                       />
                     )}
@@ -285,9 +283,9 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
                   {isAutoBoosted && (isEffective || selected) && (
                     <div>
                       <span
-                        className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold whitespace-nowrap ${
+                        className={`inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10.5px] font-semibold ${
                           isEffective
-                            ? 'bg-[var(--accent-energy)]/15 text-[var(--accent-energy)]'
+                            ? 'bg-[var(--pixel-soft)] text-[var(--pixel-accent)]'
                             : 'bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--text-secondary)]'
                         }`}
                       >

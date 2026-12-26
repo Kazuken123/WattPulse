@@ -181,28 +181,43 @@ pub fn detect_raw_workload_scene(
     let fg_key = raw.foreground_app_key.to_lowercase();
     let fg_canon = canonicalize_app_identity(&fg_key, None, None);
 
-    // 1. Known games take priority. Keep the foreground metric from this same pass.
+    // Classify only eligible apps and share the catalog lookup between both scores.
+    // Keep the foreground metric even below the thresholds for editor/video detection.
     let mut foreground = None;
-    if let Some(game) = raw
-        .apps
-        .iter()
-        .filter(|a| {
-            if foreground.is_none() && is_foreground(raw, a) {
-                foreground = Some(*a);
-            }
-            let is_game = a.category.as_deref() == Some("game")
-                || canonicalize_app_identity(&a.app_key, Some(&a.name), Some(&a.exe_name))
-                    .map(|c| c.is_game)
-                    .unwrap_or(false);
-            is_game && (a.is_foreground || a.gpu_pct >= 8.0 || a.watts >= 15.0)
-        })
-        .max_by(|a, b| {
-            let s = |x: &crate::types::AppLiveMetric| {
-                (if x.is_foreground { 1000.0 } else { 0.0 }) + x.gpu_pct * 4.0 + x.watts
-            };
-            s(a).partial_cmp(&s(b)).unwrap_or(std::cmp::Ordering::Equal)
-        })
-    {
+    let mut game = None;
+    let mut creative = None;
+    for app in &raw.apps {
+        if foreground.is_none() && is_foreground(raw, app) {
+            foreground = Some(app);
+        }
+        let active = app.is_foreground || app.watts >= 15.0;
+        let game_candidate = active || app.gpu_pct >= 8.0;
+        let creative_candidate = active || app.cpu_pct >= 12.0 || app.gpu_pct >= 12.0;
+        if !game_candidate && !creative_candidate {
+            continue;
+        }
+
+        let category = app.category.as_deref();
+        // An explicit active game outranks any creative classification.
+        let known_game = game_candidate && category == Some("game");
+        let identity = if known_game || (!game_candidate && category == Some("creative")) {
+            None
+        } else {
+            canonicalize_app_identity(&app.app_key, Some(&app.name), Some(&app.exe_name))
+        };
+        let priority = if app.is_foreground { 1000.0 } else { 0.0 };
+        if game_candidate && (known_game || identity.as_ref().is_some_and(|c| c.is_game)) {
+            keep_best(&mut game, app, priority + app.gpu_pct * 4.0 + app.watts);
+        } else if creative_candidate
+            && (category == Some("creative")
+                || identity.as_ref().is_some_and(|c| c.is_render_creative))
+        {
+            keep_best(&mut creative, app, priority + app.watts + app.cpu_pct + app.gpu_pct);
+        }
+    }
+
+    // 1. Known games take priority.
+    if let Some((game, _)) = game {
         return (HudSceneKind::Game, game.name.clone());
     }
     if let Some(ref c) = fg_canon {
@@ -230,24 +245,7 @@ pub fn detect_raw_workload_scene(
     }
 
     // 3. Background creative apps and heavy workstation compute
-    if let Some(creative) = raw
-        .apps
-        .iter()
-        .filter(|a| {
-            let is_creative = a.category.as_deref() == Some("creative")
-                || canonicalize_app_identity(&a.app_key, Some(&a.name), Some(&a.exe_name))
-                    .map(|c| c.is_render_creative)
-                    .unwrap_or(false);
-            is_creative
-                && (a.is_foreground || a.cpu_pct >= 12.0 || a.gpu_pct >= 12.0 || a.watts >= 15.0)
-        })
-        .max_by(|a, b| {
-            let s = |x: &crate::types::AppLiveMetric| {
-                (if x.is_foreground { 1000.0 } else { 0.0 }) + x.watts + x.cpu_pct + x.gpu_pct
-            };
-            s(a).partial_cmp(&s(b)).unwrap_or(std::cmp::Ordering::Equal)
-        })
-    {
+    if let Some((creative, _)) = creative {
         return (HudSceneKind::Render, creative.name.clone());
     }
     if raw.gpu_video_encode_pct >= 25.0 || raw.cpu_util_pct >= 75.0 || raw.gpu_util_pct >= 75.0 {
@@ -266,6 +264,13 @@ pub fn detect_raw_workload_scene(
         .map(|a| a.name.clone())
         .unwrap_or_default();
     (HudSceneKind::Standard, top)
+}
+
+fn keep_best<'a>(best: &mut Option<(&'a AppLiveMetric, f64)>, app: &'a AppLiveMetric, score: f64) {
+    // Match max_by: the last app wins ties and incomparable scores.
+    if !best.is_some_and(|(_, previous)| previous > score) {
+        *best = Some((app, score));
+    }
 }
 
 fn short_plan_label(plan: &str) -> &'static str {
@@ -294,6 +299,7 @@ pub struct HudSceneTracker {
     last_non_standard_ms: i64,
 
     preview_scene: Option<(HudSceneKind, String)>,
+    preview_mode: Option<String>,
     preview_until_ms: i64,
 
     banner_seq: u64,
@@ -315,6 +321,7 @@ impl HudSceneTracker {
             candidate_since_ms: 0,
             last_non_standard_ms: 0,
             preview_scene: None,
+            preview_mode: None,
             preview_until_ms: 0,
             banner_seq: 0,
             latest_banner: None,
@@ -358,6 +365,38 @@ impl HudSceneTracker {
         notice
     }
 
+    pub fn preview_mode(&self) -> Option<&str> {
+        self.preview_mode.as_deref()
+    }
+
+    pub fn preview_id(&self) -> Option<&str> {
+        let (scene, app) = self.preview_scene.as_ref()?;
+        match scene {
+            HudSceneKind::Standard => self.preview_mode(),
+            HudSceneKind::Render if is_video_editor(app) => Some("edit"),
+            _ => Some(scene.as_str()),
+        }
+    }
+
+    fn clear_preview(&mut self) {
+        self.preview_scene = None;
+        self.preview_mode = None;
+        self.preview_until_ms = 0;
+    }
+
+    // Only the artwork changes. The selected and effective power modes, plan
+    // and live telemetry must continue reporting the actual system state.
+    pub fn preview_power_art(&mut self, mode: &str, now_ms: i64) {
+        self.preview_mode = Some(mode.into());
+        self.preview_scene = Some((HudSceneKind::Standard, String::new()));
+        self.preview_until_ms = now_ms + 10_000;
+        let accent = mode_accent_argb(mode);
+        self.emit_banner(
+            HudSceneKind::Standard, accent, accent, "XEM THỬ",
+            get_mode_meta(mode).name, "Giữ nguyên chế độ nguồn", 10_000,
+        );
+    }
+
     /// Triggers an immediate live preview of any HUD scene (from Settings) using real telemetry.
     pub fn trigger_preview(
         &mut self,
@@ -368,6 +407,7 @@ impl HudSceneTracker {
         hz: u32,
         top_app: Option<&str>,
     ) -> HudSceneResolution {
+        self.clear_preview();
         let mode_accent = mode_accent_argb(mode_id);
         let accent = scene.accent_argb(mode_accent);
         let secondary = scene.secondary_accent_argb(mode_accent);
@@ -378,22 +418,19 @@ impl HudSceneTracker {
         };
 
         if scene == HudSceneKind::Standard {
-            self.preview_scene = None;
-            self.preview_until_ms = 0;
-            self.current_scene = HudSceneKind::Standard;
             let meta = get_mode_meta(mode_id);
             let banner = self.emit_banner(
                 HudSceneKind::Standard,
                 mode_accent,
                 HudSceneKind::Standard.secondary_accent_argb(mode_accent),
-                "CHẾ ĐỘ THƯỜNG",
+                "KẾT THÚC",
                 format!("Chế độ {}", meta.name),
                 format!("{}{}", short_plan_label(plan), hz_tag),
                 3200,
             );
             return HudSceneResolution {
-                scene: HudSceneKind::Standard,
-                scene_app_name: top_app.unwrap_or("").to_string(),
+                scene: self.current_scene,
+                scene_app_name: self.current_app_name.clone(),
                 banner: Some(banner),
                 preview_active: false,
             };
@@ -401,26 +438,26 @@ impl HudSceneTracker {
 
         let (badge, title, app_lbl, sub) = match scene {
             HudSceneKind::Game => (
-                "GAME MODE",
-                "Auto-Boost · Hiệu năng tối đa",
-                top_app.filter(|s| !s.is_empty()).unwrap_or("Hiệu năng chơi game"),
-                format!("Tối ưu GPU & CPU · High Perf{}", hz_tag),
+                "XEM THỬ",
+                "Chơi game",
+                top_app.filter(|s| !s.is_empty()).unwrap_or("Trò chơi"),
+                format!("Theo dõi GPU & CPU{}", hz_tag),
             ),
             HudSceneKind::Render if top_app.is_some_and(is_video_editor) => (
-                "DỰNG VIDEO",
-                "Chỉnh sửa video",
+                "XEM THỬ",
+                "Dựng video",
                 top_app.unwrap_or("Dựng video"),
                 format!("Theo dõi CPU · GPU · RAM{}", hz_tag),
             ),
             HudSceneKind::Render => (
-                "RENDER BOOST",
-                "Chế độ xử lý & dựng hình nặng",
+                "XEM THỬ",
+                "Render",
                 top_app.filter(|s| !s.is_empty()).unwrap_or("Xử lý đồ họa & Render"),
-                format!("Theo dõi CPU · GPU · RAM · High Perf{}", hz_tag),
+                format!("Theo dõi CPU · GPU · RAM{}", hz_tag),
             ),
             HudSceneKind::Video => (
-                "VIDEO BOOST",
-                "Chế độ xem phim toàn màn hình",
+                "XEM THỬ",
+                "Xem video",
                 top_app.filter(|s| !s.is_empty()).unwrap_or("Trình phát video"),
                 format!("Giao diện tối giản · Mượt khung hình{}", hz_tag),
             ),
@@ -429,7 +466,7 @@ impl HudSceneTracker {
 
         self.preview_scene = Some((scene, app_lbl.to_string()));
         self.preview_until_ms = now_ms + 10_000;
-        let banner = self.emit_banner(scene, accent, secondary, badge, title, sub, 4600);
+        let banner = self.emit_banner(scene, accent, secondary, badge, title, sub, 10_000);
         HudSceneResolution {
             scene,
             scene_app_name: app_lbl.to_string(),
@@ -446,6 +483,7 @@ impl HudSceneTracker {
         plan: &str,
         hz: u32,
     ) -> HudBannerNotice {
+        self.clear_preview();
         let meta = get_mode_meta(mode_id);
         let accent = mode_accent_argb(mode_id);
         let secondary = HudSceneKind::Standard.secondary_accent_argb(accent);
@@ -522,8 +560,7 @@ impl HudSceneTracker {
                     preview_active: true,
                 };
             }
-            self.preview_scene = None;
-            self.preview_until_ms = 0;
+            self.clear_preview();
         }
 
         // 2. Explicit Auto-Boost state transition takes priority & immediately emits Dynamic Island banner
@@ -780,6 +817,28 @@ mod tests {
     use crate::types::AutomationLiveState;
 
     #[test]
+    fn power_previews_expire_and_yield_to_real_mode_changes() {
+        let mut tracker = HudSceneTracker::new();
+        let settings = AppSettings::default();
+        for id in ["balanced", "eco", "ultra", "freedom"] {
+            tracker.preview_power_art(id, 1000);
+            assert_eq!(tracker.preview_mode(), Some(id));
+            assert_eq!(tracker.preview_id(), Some(id));
+            let tick = |ts| RawSensorTick { ts, ..Default::default() };
+            assert!(tracker.observe_tick(&tick(10_999), &LiveSnapshot::default(), &settings, None).preview_active);
+            assert!(!tracker.observe_tick(&tick(11_000), &LiveSnapshot::default(), &settings, None).preview_active);
+            assert_eq!(tracker.preview_mode(), None);
+        }
+        tracker.preview_power_art("ultra", 20_000);
+        tracker.on_manual_mode_change("eco", false, "saver", 60);
+        assert_eq!(tracker.preview_mode(), None);
+        tracker.preview_power_art("freedom", 30_000);
+        tracker.trigger_preview(HudSceneKind::Game, 31_000, "balanced", "balanced", 60, None);
+        assert_eq!(tracker.preview_mode(), None);
+        assert_eq!(tracker.current_scene(), HudSceneKind::Game);
+    }
+
+    #[test]
     fn edit_and_render_previews_select_different_sprites_with_or_without_open_apps() {
         use super::super::HudMascot;
         let apps = ["CapCut", "Blender"].map(|name| AppLiveMetric {
@@ -793,6 +852,7 @@ mod tests {
                 let (scene, app) = preview_target(id, open);
                 assert_eq!(scene, HudSceneKind::Render);
                 tracker.trigger_preview(scene, 1_000, "eco", "saver", 60, app);
+                assert_eq!(tracker.preview_id(), Some(id));
                 let during = tracker.observe_tick(
                     &RawSensorTick { ts: 2_000, ..Default::default() },
                     &LiveSnapshot::default(), &AppSettings::default(), None,
@@ -855,6 +915,45 @@ mod tests {
             assert_eq!(held.scene_app_name, name);
             assert_eq!(held.banner, Some(banner));
         }
+    }
+
+    #[test]
+    fn workload_thresholds_keep_foreground_fallback_and_last_tie_break() {
+        let metric = |key: &str, name: &str| AppLiveMetric {
+            app_key: key.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let mut raw = RawSensorTick {
+            foreground_app_key: "CHROME".into(),
+            apps: vec![
+                metric("chrome", "Browser"),
+                metric("blender", "Renderer"),
+                metric("valorant", "First"),
+                metric("cs2", "Second"),
+            ],
+            ..Default::default()
+        };
+        let snap = LiveSnapshot::default();
+        raw.apps[1].cpu_pct = 12.0;
+        raw.apps[2].gpu_pct = 7.9;
+        raw.apps[3].gpu_pct = 7.9;
+        assert_eq!(
+            detect_raw_workload_scene(&raw, &snap),
+            (HudSceneKind::Render, "Renderer".into())
+        );
+        raw.is_fullscreen_app = true;
+        raw.gpu_video_decode_pct = 10.0;
+        assert_eq!(
+            detect_raw_workload_scene(&raw, &snap),
+            (HudSceneKind::Video, "Browser".into())
+        );
+        raw.apps[2].gpu_pct = 8.0;
+        raw.apps[3].gpu_pct = 8.0;
+        assert_eq!(
+            detect_raw_workload_scene(&raw, &snap),
+            (HudSceneKind::Game, "Second".into())
+        );
     }
 
     #[test]

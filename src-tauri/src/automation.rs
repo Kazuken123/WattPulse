@@ -1349,6 +1349,7 @@ impl PowerAutomationEngine {
                 boost_reason: self.boost_reason.clone(),
                 hud_scene: None,
                 hud_scene_app_name: None,
+                hud_preview_id: None,
                 active_power_plan: self.active_power_plan.clone(),
                 current_refresh_hz: self.current_refresh_hz,
                 supported_refresh_rates: self.supported_refresh_rates.clone(),

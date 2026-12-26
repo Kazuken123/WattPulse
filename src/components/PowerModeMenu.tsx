@@ -1,16 +1,18 @@
 import { useMemo } from 'react';
 import type { PowerModeId } from '../types/telemetry';
 import { getPowerModeProfile, POWER_MODES } from '../lib/powerModes';
+import { getHudMascot } from '../lib/hudMascot';
+import { ActivityIcon, activityNames } from './ActivityArt';
 import {
   getPowerModeMeta,
   Select,
-  UiIcon,
   type SelectOption,
   type UiMotionPreset,
   type UiVars,
 } from '../ui';
 
 interface PowerModeMenuProps {
+  activityRow: number;
   selectedMode: PowerModeId;
   effectiveMode: PowerModeId;
   boostReason?: string | null;
@@ -22,10 +24,10 @@ interface PowerModeMenuProps {
 }
 
 /**
- * Specialized Power Mode selector inheriting directly from the shared `Select`
- * and `getPowerModeMeta` icon bundles.
+ * The trigger shows the current activity, while the menu selects a power profile.
  */
 export function PowerModeMenu({
+  activityRow,
   selectedMode,
   effectiveMode,
   boostReason = null,
@@ -36,7 +38,7 @@ export function PowerModeMenu({
   vars,
 }: PowerModeMenuProps) {
   const activeProfile = getPowerModeProfile(effectiveMode);
-  const activeMeta = getPowerModeMeta(effectiveMode);
+  const activity = activityRow >= 4 ? activityNames[activityRow] : null;
   const isAutoBoosted = effectiveMode !== selectedMode;
 
   const options = useMemo<SelectOption<PowerModeId>[]>(
@@ -51,7 +53,7 @@ export function PowerModeMenu({
           description: isSavedWhileBoosted
             ? `Đã chọn · Chọn lại để hủy Auto-Boost`
             : meta.shortSummary,
-          icon: meta.iconName,
+          icon: <ActivityIcon row={getHudMascot('standard', mode.id, '').row} />,
           color: meta.accentVar,
           badge: isSavedWhileBoosted ? (
             <span className="shrink-0 rounded-full bg-[var(--accent-energy-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-energy)]">
@@ -68,6 +70,7 @@ export function PowerModeMenu({
   );
 
   const boostSummary = boostReason ? `Auto-Boost · ${boostReason}` : 'Auto-Boost';
+  const modeLabel = `Chế độ điện: ${activeProfile.name}${activity ? ` · ${activity}` : ''}`;
 
   return (
     <Select<PowerModeId>
@@ -86,9 +89,9 @@ export function PowerModeMenu({
       matchTriggerWidth={false}
       animateTriggerValue
       staggerOptions
-      triggerKey={`${effectiveMode}-${selectedMode}-${boostReason ?? ''}`}
-      ariaLabel="Chế độ điện"
-      title={`Chế độ điện: ${activeProfile.name}${isAutoBoosted ? ` · ${boostSummary} (đã lưu: ${getPowerModeProfile(selectedMode).name} — chọn lại để hủy)` : ''}`}
+      triggerKey={`${effectiveMode}-${selectedMode}-${activityRow}-${boostReason ?? ''}`}
+      ariaLabel={modeLabel}
+      title={`${modeLabel}${isAutoBoosted ? ` · ${boostSummary} (đã lưu: ${getPowerModeProfile(selectedMode).name} — chọn lại để hủy)` : ''}`}
       header={
         isAutoBoosted
           ? `Đã chọn · ${getPowerModeProfile(selectedMode).name}`
@@ -108,27 +111,22 @@ export function PowerModeMenu({
           </div>
         ) : undefined
       }
-      triggerClassName="h-[32px] gap-1.5 px-2.5 text-[12px] rounded-[8px]"
+      triggerClassName="h-[32px] gap-1.5 px-2.5 text-[12px] rounded-[5px]"
       motionPreset={motionPreset}
       vars={vars}
       renderTriggerValue={() => (
         <span className="inline-flex items-center gap-1.5">
-          <UiIcon
-            name={activeMeta.iconName}
-            size={15}
-            weight="fill"
-            color={activeMeta.accentVar}
-          />
+          <span className="text-[var(--pixel-accent)]"><ActivityIcon row={activityRow} /></span>
           <span className="whitespace-nowrap">{activeProfile.name}</span>
+          {activity && (
+            <span className="hidden min-[1120px]:inline whitespace-nowrap text-[var(--pixel-accent)]">
+              · {activity}
+            </span>
+          )}
           {isAutoBoosted && (
-            <>
-              <span className="hidden min-[1180px]:inline rounded px-1.5 py-[1px] text-[10px] font-semibold leading-tight bg-[var(--accent-energy-soft)] text-[var(--accent-energy)] whitespace-nowrap">
-                {boostSummary}
-              </span>
-              <span className="min-[1180px]:hidden rounded px-1 py-[1px] text-[10px] font-semibold leading-none bg-[var(--accent-energy-soft)] text-[var(--accent-energy)]">
-                Auto
-              </span>
-            </>
+            <span className="rounded-sm px-1 py-[1px] text-[10px] font-semibold leading-tight bg-[var(--pixel-soft)] text-[var(--pixel-accent)]">
+              Auto
+            </span>
           )}
         </span>
       )}

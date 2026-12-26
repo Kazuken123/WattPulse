@@ -150,6 +150,18 @@ export function OverviewView({
     [todayKey]
   );
 
+  // Keep the memoized history grid independent of live sensor updates.
+  const showHistoryDay = useCallback((date: string) => {
+    handleSelectDailyDate(date);
+    headingRef.current?.focus({ preventScroll: true });
+    headingRef.current?.closest('main')?.scrollTo(0, 0);
+  }, [handleSelectDailyDate]);
+  const showChartDay = useCallback((bar: ChartBarDatum) => {
+    if ((timeframe === 'daily' || timeframe === 'month') && bar.clickable) {
+      handleSelectDailyDate(bar.key);
+    }
+  }, [timeframe, handleSelectDailyDate]);
+
   const activeDayKeyForStepper = isViewingPastDay && drilledDate ? drilledDate : todayKey;
 
   const handleStepDay = useCallback(
@@ -193,20 +205,24 @@ export function OverviewView({
   }, [monthKwhTotal, settings]);
 
   // Forecast & Averages
-  const forecast = useMemo(() => {
+  const forecastHistory = useMemo(() => {
     const completed = history.days.filter((d) => d.date < todayKey);
     const earliestTrackedDateKey =
       history.days
         .filter((d) => d.kwh > 0.005 || d.activeSec >= 60)
         .map((d) => d.date)
         .sort()[0] ?? null;
+    return { completed, earliestTrackedDateKey };
+  }, [history.days, todayKey]);
+
+  const forecast = useMemo(() => {
     const todayAvgW =
       todayRecord && todayRecord.samples > 0
         ? todayRecord.sumWatts / todayRecord.samples
         : snapshot?.wallWatts ?? 0;
 
     return computeForecast({
-      completedDays: completed,
+      completedDays: forecastHistory.completed,
       todayKwh: snapshot?.todayKwh ?? todayRecord?.kwh ?? 0,
       todayActiveSec: snapshot?.todayActiveSec ?? todayRecord?.activeSec ?? 0,
       todayAvgWatts: todayAvgW,
@@ -215,9 +231,9 @@ export function OverviewView({
       daysInCycle: billingCycle.daysInCycle,
       billingCycle,
       actualMonthKwh: monthKwhTotal,
-      earliestTrackedDateKey,
+      earliestTrackedDateKey: forecastHistory.earliestTrackedDateKey,
     });
-  }, [history.days, todayKey, todayRecord, snapshot, settings, billingCycle, monthKwhTotal]);
+  }, [forecastHistory, todayRecord, snapshot?.todayActiveSec, snapshot?.todayKwh, snapshot?.wallWatts, settings, billingCycle, monthKwhTotal]);
 
   const catToCost = (c: CategoryWatts): CategoryWatts => ({
     compute: kwhToVnd(c.compute, effectiveRate),
@@ -674,7 +690,7 @@ export function OverviewView({
       </NoticeBanner>
 
       {/* Top 3-column decision strip: Live / Today / Cycle KPIs immediately visible above the fold */}
-      <SurfaceCard padding="none" className="overflow-hidden">
+      <SurfaceCard padding="none" className="pixel-kpis overflow-hidden">
         <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--ui-border)]">
           {/* Column 1: Today's Budget (or Active Time when budget disabled) */}
           <button
@@ -728,7 +744,7 @@ export function OverviewView({
                     {formatVnd(budgetSummary.todaySpentVnd)} / {formatVnd(budgetSummary.dailyCapVnd)}
                   </span>
                 </div>
-                <ProgressBar value={budgetSummary.todayPct} color={budgetStatusColor} size="sm" />
+                <ProgressBar className="pixel-meter" value={budgetSummary.todayPct} color={budgetStatusColor} size="sm" />
               </div>
             ) : (
               <div>
@@ -927,11 +943,7 @@ export function OverviewView({
               averageValue={avgLineValue}
               unitKind={unitKind}
               selectedBarKey={drilledDate}
-              onBarClick={(bar) => {
-                if ((timeframe === 'daily' || timeframe === 'month') && bar.clickable) {
-                  handleSelectDailyDate(bar.key);
-                }
-              }}
+              onBarClick={showChartDay}
             />
         ) : (
           <div className="h-48 rounded-lg bg-[var(--bg-subtle)] flex flex-col items-center justify-center gap-3 text-sm text-[var(--text-secondary)]">
@@ -976,11 +988,7 @@ export function OverviewView({
         liveTodayCostVnd={liveTodayCostQuant}
         liveTodayActiveSec={liveTodayActiveMinQuant}
         liveTodayFallbackWatts={liveTodayFallbackWatts}
-        onSelectDate={(date) => {
-          handleSelectDailyDate(date);
-          headingRef.current?.focus({ preventScroll: true });
-          headingRef.current?.closest('main')?.scrollTo(0, 0);
-        }}
+        onSelectDate={showHistoryDay}
       />
 
       <div className="grid grid-cols-1 min-[1160px]:grid-cols-12 gap-4 items-start">

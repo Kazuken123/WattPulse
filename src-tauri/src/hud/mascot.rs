@@ -34,6 +34,32 @@ impl HudMascot {
         self as usize
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn glyph(self) -> [u16; 9] {
+        // Nine scanlines, most significant bit on the left. Shared with ActivityIcon.
+        static GLYPHS: OnceLock<[[u16; 9]; 8]> = OnceLock::new();
+        GLYPHS.get_or_init(|| {
+            serde_json::from_str(include_str!("../../../src/assets/activity-glyphs.json"))
+                .expect("eight 9x9 activity glyphs")
+        })[self.row()]
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn accent(self, light: bool) -> u32 {
+        // Contrast pairs match ActivityArt.css, independent of budget/thermal colors.
+        let (bright, ink) = match self {
+            Self::Balanced => (0xFF69B9FF, 0xFF135DA6),
+            Self::Freedom => (0xFFFFD173, 0xFF975000),
+            Self::Eco => (0xFF66DB99, 0xFF0D754B),
+            Self::Ultra => (0xFFA1AFFC, 0xFF4C50A8),
+            Self::Game => (0xFFFF9175, 0xFFAE361C),
+            Self::Render => (0xFFBF99FF, 0xFF6C3EC1),
+            Self::Edit => (0xFFFF94C0, 0xFFA22766),
+            Self::Video => (0xFF55DBE2, 0xFF00717A),
+        };
+        if light { ink } else { bright }
+    }
+
     pub fn frame_ms(self) -> u64 {
         match self {
             Self::Balanced => 200,

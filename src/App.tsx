@@ -18,7 +18,10 @@ import { DEFAULT_SETTINGS } from './lib/tariff';
 import { DEFAULT_POWER_AUTOMATION } from './lib/powerModes';
 import { formatKwh, formatVnd } from './lib/format';
 import { mergeHistoryUpdate } from './lib/historyMerge';
+import { getHudMascot } from './lib/hudMascot';
+import { ActivityArt, ActivityIcon, activityNames } from './components/ActivityArt';
 import { PowerModeMenu } from './components/PowerModeMenu';
+import './components/PixelDashboard.css';
 import { SidebarSensorSummary } from './components/SidebarSensorSummary';
 import type { MetricMode } from './components/ScreenTimeChart';
 import { OverviewView } from './views/OverviewView';
@@ -31,7 +34,6 @@ import { AdminConsoleView } from './views/AdminConsoleView';
 import {
   NoticeBanner,
   PageTransition,
-  UI_SPRING,
   UiIcon,
   type BuiltinIconName,
 } from './ui';
@@ -140,6 +142,12 @@ export function App() {
   const selectedMode = settings.powerAutomation?.activeMode ?? DEFAULT_POWER_AUTOMATION.activeMode;
   const effectiveMode = snapshot?.automation?.effectiveMode ?? selectedMode;
   const boostReason = snapshot?.automation?.boostReason ?? null;
+  const mascot = getHudMascot(
+    snapshot?.automation?.hudScene ?? 'standard',
+    effectiveMode,
+    snapshot?.automation?.hudSceneAppName ?? '',
+    snapshot?.automation?.hudPreviewId,
+  );
   const changeMode = async (mode: PowerModeId) => {
     if (mode === selectedMode && effectiveMode === selectedMode) return;
     if (!window.wattpulse) {
@@ -376,16 +384,16 @@ export function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-    <div className="dashboard h-full flex flex-col bg-[var(--bg-canvas)]">
+    <div data-activity={mascot.row} className="dashboard h-full flex flex-col bg-[var(--bg-canvas)]">
       <header data-tauri-drag-region className="relative z-30 app-drag flex h-[50px] shrink-0 items-center gap-4 bg-[var(--bg-sidebar)] border-b border-[var(--border-hairline)]">
         <div className="dashboard-nav pointer-events-none flex items-center gap-2.5 pl-5 shrink-0">
           <img className="size-7" src={new URL('../build/icon.png', import.meta.url).href} alt="" />
           <span className="sidebar-label font-bold text-[16px] tracking-tight">WattPulse</span>
         </div>
         {snapshot && (
-          <div className="pointer-events-none hidden min-[1040px]:flex gap-5 text-xs text-[var(--text-secondary)] whitespace-nowrap">
+          <div className="pixel-summary pointer-events-none hidden min-[1040px]:flex gap-5 text-xs text-[var(--text-secondary)] whitespace-nowrap">
             <span>Hôm nay <strong className="ml-1 text-[var(--text-primary)] font-semibold">{formatKwh(snapshot.todayKwh)}</strong> · {formatVnd(snapshot.todayCostVnd)}</span>
-            <span className="hidden min-[1180px]:inline">{settings.billingStartDay > 1 ? 'Kỳ này' : `Tháng ${new Date().getMonth() + 1}`} <strong className="ml-1 text-[var(--text-primary)] font-semibold">{formatKwh(snapshot.monthKwh)}</strong> · {formatVnd(snapshot.monthCostVnd)}</span>
+            <span>{settings.billingStartDay > 1 ? 'Kỳ này' : `Tháng ${new Date().getMonth() + 1}`} <strong className="ml-1 text-[var(--text-primary)] font-semibold">{formatKwh(snapshot.monthKwh)}</strong> · {formatVnd(snapshot.monthCostVnd)}</span>
           </div>
         )}
         <div className="app-no-drag ml-auto h-full flex items-center gap-1.5 shrink-0">
@@ -406,6 +414,7 @@ export function App() {
             </button>
           )}
           <PowerModeMenu
+            activityRow={mascot.row}
             selectedMode={selectedMode}
             effectiveMode={effectiveMode}
             boostReason={boostReason}
@@ -431,29 +440,30 @@ export function App() {
         </div>
       </header>
       <div className="flex flex-1 min-h-0">
-        <aside className="dashboard-nav flex shrink-0 flex-col justify-between bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] py-5 px-3 overflow-y-auto ios-scroll">
+        <aside className="dashboard-nav flex shrink-0 flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] py-5 px-3 overflow-y-auto ios-scroll">
           <nav aria-label="Điều hướng chính" className="space-y-1.5 isolate">
             {NAV_ITEMS.map(({ id, label, icon }) => {
               const active = activeTab === id;
               return (
                 <button key={id} type="button" aria-current={active ? 'page' : undefined} title={label}
                   onClick={() => navigate(id)}
-                  className="relative w-full flex items-center gap-3 rounded-[9px] px-3 h-[42px] text-[13.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] aria-[current=page]:text-[var(--accent-energy)] aria-[current=page]:font-semibold transition-colors cursor-pointer">
-                  {active && (
-                    <motion.div
-                      layoutId="sidebar-active-pill"
-                      layoutDependency={activeTab}
-                      transition={UI_SPRING.sidebarPill}
-                      className="absolute inset-0 rounded-[9px] bg-[var(--accent-energy-soft)] -z-10"
-                    />
-                  )}
+                  className="relative w-full flex items-center gap-3 rounded-[5px] px-3 h-[42px] text-[13.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] aria-[current=page]:font-semibold transition-colors cursor-pointer">
                   <UiIcon name={icon} size={19} weight={active ? 'fill' : 'regular'} />
                   <span className="sidebar-label">{label}</span>
                 </button>
               );
             })}
           </nav>
-          <SidebarSensorSummary snapshot={snapshot} />
+          <div className="mt-auto pt-4">
+            <div className="pixel-landscape">
+              <ActivityArt row={mascot.row} animate />
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--pixel-accent)]">
+                <ActivityIcon row={mascot.row} size={14} />
+                {snapshot?.automation?.hudPreviewId && 'Xem thử · '}{activityNames[mascot.row]}
+              </div>
+            </div>
+            <SidebarSensorSummary snapshot={snapshot} />
+          </div>
         </aside>
         <motion.main layoutScroll ref={mainRef} className="dashboard-main flex-1 min-w-0 overflow-y-auto ios-scroll">
           <div className="max-w-[1200px] mx-auto">
@@ -518,6 +528,7 @@ export function App() {
                 )}
                 {activeTab === 'settings' && (
                   <SettingsView
+                    previewScene={snapshot?.automation?.hudPreviewId}
                     settings={settings}
                     history={history}
                     onUpdateSettings={handleUpdateSettings}

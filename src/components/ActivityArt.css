@@ -1,0 +1,55 @@
+[data-activity="0"] { --pixel-day: #135DA6; --pixel-night: #69B9FF; }
+[data-activity="1"] { --pixel-day: #975000; --pixel-night: #FFD173; }
+[data-activity="2"] { --pixel-day: #0D754B; --pixel-night: #66DB99; }
+[data-activity="3"] { --pixel-day: #4C50A8; --pixel-night: #A1AFFC; }
+[data-activity="4"] { --pixel-day: #AE361C; --pixel-night: #FF9175; }
+[data-activity="5"] { --pixel-day: #6C3EC1; --pixel-night: #BF99FF; }
+[data-activity="6"] { --pixel-day: #A22766; --pixel-night: #FF94C0; }
+[data-activity="7"] { --pixel-day: #00717A; --pixel-night: #55DBE2; }
+
+[data-activity] {
+  --pixel-accent: var(--pixel-day);
+  --pixel-soft: color-mix(in srgb, var(--pixel-accent) 10%, var(--bg-grouped));
+  --pixel-line: color-mix(in srgb, var(--pixel-accent) 34%, var(--bg-grouped));
+}
+.dark [data-activity]:not([data-light="true"]), [data-activity][data-light="false"] {
+  --pixel-accent: var(--pixel-night);
+  --pixel-soft: color-mix(in srgb, var(--pixel-accent) 14%, #101826);
+  --pixel-line: color-mix(in srgb, var(--pixel-accent) 40%, #101826);
+}
+[data-activity][data-light="true"] {
+  --pixel-soft: color-mix(in srgb, var(--pixel-accent) 10%, #f8fafc);
+  --pixel-line: color-mix(in srgb, var(--pixel-accent) 34%, #f8fafc);
+}
+
+.activity-art {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 96 / 42;
+  overflow: hidden;
+  isolation: isolate;
+  pointer-events: none;
+  image-rendering: pixelated;
+  background: url('../assets/activity-scenes.png') 0 0 / 100% 800% no-repeat;
+  clip-path: polygon(0 6px, 3px 6px, 3px 3px, 6px 3px, 6px 0, calc(100% - 6px) 0,
+    calc(100% - 6px) 3px, calc(100% - 3px) 3px, calc(100% - 3px) 6px, 100% 6px,
+    100% calc(100% - 6px), calc(100% - 3px) calc(100% - 6px), calc(100% - 3px) calc(100% - 3px),
+    calc(100% - 6px) calc(100% - 3px), calc(100% - 6px) 100%, 6px 100%, 6px calc(100% - 3px),
+    3px calc(100% - 3px), 3px calc(100% - 6px), 0 calc(100% - 6px));
+}
+.activity-actor {
+  position: absolute;
+  width: calc(100% * 28 / 96);
+  height: calc(100% * 16 / 42);
+  bottom: calc(100% * 6 / 42);
+  left: calc(100% * 34 / 96);
+  background: url('../assets/hud-mascot.png') 0 0 / 1200% 800% no-repeat;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .activity-actor--play { animation: pixel-work steps(12) 1; }
+  button:is(:hover, :focus-visible) .activity-actor:not(.activity-actor--play) {
+    animation: pixel-work steps(12) 1;
+  }
+  @keyframes pixel-work { to { background-position-x: calc(1200% / 11); } }
+}

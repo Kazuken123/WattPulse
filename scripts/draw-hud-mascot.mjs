@@ -3,11 +3,13 @@
 // Dots leave previous layers untouched. A/a pick up the activity's suit colours.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { crc32, deflateSync } from 'node:zlib';
+import { drawStage } from './activity-scenes.mjs';
 
 const width = 28, height = 16, frames = 12;
 const colors = {
-  K: '15182e', V: '292447', D: '484466', S: '8998ca', L: 'c3d6fc', W: 'fff9ed',
-  E: '64fff3', Y: 'ffde65', O: 'ff953e', R: 'ff515f', P: 'ff94ac', B: '4e92ff',
+  K: '10152b', V: '232442', D: '4d5172', S: '8094c5', L: 'bed8f2', W: 'fff6df',
+  E: '4cfae3', Y: 'ffdc65', O: 'ff9d38', R: 'f44f55', P: 'ff99af', B: '4079d7',
+  F: 'ffffff', T: 'ebae75', N: '5675a9', I: '9eecff',
   C: '61d5ff', G: '48d88c', g: '158c78', M: 'b3f476', U: 'b98aff', u: '8352dc',
 };
 
@@ -27,24 +29,27 @@ function drawFrame(art, frame) {
   // The same pair of gold-tipped ears, porcelain shell and LED face in every pose.
   function head(x, y, closed = false) {
     stamp(x, y,
-      '.KK.......KK.',
-      '.KOK.....KOK.',
-      '.KWYKKKKKYWK.',
-      '.KWWWWWWWWWK.',
-      'KLWKKKKKKKKWK',
-      'KLAKVWEVVWEVK',
-      'KAaKVEEVVEEVK',
-      'KSaKPVVSSVVPK',
-      '.KLWKKKKKKKK.',
+      'KKK......KKK.',
+      'KWOK....KOWK.',
+      'KLWYKKKKYWWK.',
+      '.KWWFFFFFWWK.',
+      'KLWKVVVVVVVWK',
+      'KAWVVEWVVWEVK',
+      'KaaKVEEVVEEVK',
+      'KNaKPVVSSVVPK',
+      '.KLWKVVVVVVK.',
       '..KKLLLLLKK..');
-    if (closed) stamp(x + 4, y + 5, 'VVVVVVVV', 'VEEVVEEV');
+    if (closed) stamp(x + 4, y + 5, 'VVVVVVVV', 'VEEVVEEV', 'PVVVVVVP');
+    else if (art.id === 'game') stamp(x + 4, y + 5, 'VVYVVYVV', 'VYYVVYYV');
+    else if (art.id === 'eco' && frame >= 7) stamp(x + 4, y + 5, 'VEEVVEEV', 'EVVEVVEV');
+    else if (frame === 4 || frame === 5) stamp(x + 4, y + 5, 'VIVVVIVV', 'VEEVVEEV');
   }
 
   function suit(x, y) {
     stamp(x, y, '..KKKKKK.', '.KAAAAAaK', 'KaLWWWWaK', 'KaaWWLaaK', '.KKKKKKK.');
   }
   function hand(x, y) {
-    stamp(x, y, '.KK.', 'KWWK', '.KLK');
+    stamp(x, y, '.KK.', 'KFWK', 'KLLK');
   }
 
   // The forepaws alternate between tapping a key and lifting off the keyboard.
@@ -52,22 +57,24 @@ function drawFrame(art, frame) {
     const movie = art.id === 'video';
     const edit = art.id === 'edit';
     const key = frame % 4;
-    const lean = movie ? +(frame === 8 || frame === 9) : +(key === 2 || (edit && key === 3));
-    stamp(0, 10, '.KKK', 'KaAK', 'KaAK', 'KaaKKKKKK', '.KSSSSSSK', '..KKKKKKK');
+    const lean = movie ? +(frame === 8 || frame === 9) : +(frame >= 3 && frame <= 6);
+    stamp(0, 10, 'KKK', 'KaK', 'KAK', 'KaaKKKKKK', '.KSSSSSSK', '..KKKKKKK');
     suit(3, 10);
-    head(1 + lean, +(movie ? frame < 7 : key !== 2), frame === 10);
-    stamp(9, 13, 'KKKKKKKKKKKKKKKKKK', 'KSSLSLSLSSSSSSSSSK', '.KKKKKKKKKKKKKKKK.');
+    const dip = +(movie ? frame < 7 : frame === 0 || frame === 1 || frame === 5 || frame >= 9);
+    head(1 + lean, dip, frame === 10);
+    stamp(9, 13, 'KKKKKKKKKKKKKKKKKK', 'KNNSNNNNSSSSSSSSSK', '.KKKKKKKKKKKKKKKK.');
     stamp(11, 12, 'LSLSLSL');
     if (movie) {
-      stamp(1 + lean, 5, '.KKK', 'KAAaK', 'KAWaK', 'KaaaK', '.KKK');
+      stamp(1 + lean, 4 + dip, '.KKK', 'KAAaK', 'KAWaK', 'KaaaK', '.KKK');
       // A drink with a bent straw. The other hand skips ahead on the keyboard.
       const sip = +(frame >= 2 && frame <= 5);
-      stamp(5, 10 - sip, '...RR', '..R..', 'KWWWK', 'KRWRK', '.RWR.', '.KKK.');
+      stamp(5 + sip, 10 - sip, '...RR', '..R..', 'KWWWK', 'KRWRK', '.RWR.', '.KKK.');
       hand(10 + lean, lean ? 10 : 11);
     } else {
-      stamp(6, 11, 'AaAAAAAa', 'aaKKKKKK');
-      hand(11 + lean, 9 + (key === 2 ? 2 : 1));
-      hand(7 + lean, 9 + (key === 0 || (edit && key === 3) ? 2 : 1));
+      stamp(5, 11, 'aAAAAAAAAa', 'aaKKKKKKKK');
+      hand(11 + (edit ? Math.floor(frame / 4) % 2 : lean), key === 2 || (edit && frame > 6) ? 11 : 10);
+      hand(7 + lean, key === 0 || (edit && key === 3) ? 11 : 10);
+      if (edit) stamp(1 + lean, 5 + dip, '.PP', 'PRR', 'PRR', '.KK');
       if (key % 2 === 0) stamp(key === 0 ? 10 : 15, 13, 'A');
     }
 
@@ -77,8 +84,9 @@ function drawFrame(art, frame) {
         '.KDDYYYYDK.', 'KDDDDYYDK..', 'KDDDDYDDK..', 'KKKKKKKKK..');
       if (frame >= 6 && frame < 9) stamp(19, 8, '..WW', '.WW', 'WWWW', '.WW', '.W');
       const spark = frame % 6;
-      if (spark === 2) stamp(19, 1, '.Y', 'YWY', '.Y');
+      if (spark === 2) stamp(19, 1, '.Y', 'YFY', '.Y');
       else if (spark < 4) stamp(20, 4 - spark, 'Y');
+      if (frame > 6) stamp(24, 3, 'C');
       return;
     }
 
@@ -124,15 +132,15 @@ function drawFrame(art, frame) {
     ][stride];
     stamp(x, 13, ...feet);
     // The loose tail of the scarf whips back on each footfall.
-    stamp(0, 8 + bob, 'RR...KK', '.ORRROO', '...RROO');
+    stamp(0, 8 + bob, stride < 3 ? 'RR...KK' : '...RRKK', '.ORRROO', '...RROO');
     suit(x + 2, 9 + bob);
     head(x, bob);
-    stamp(x, 4 + bob, '.RRRRRRROOOO');
+    stamp(x, 4 + bob, '.RRRRRRROOYO');
     stamp(x + 1, 5 + bob, 'RO', 'RR');
     const mx = x + 8, my = 7 + bob - kick;
     stamp(mx, my,
-      '...KKKK......', '..KLCWKKKKKK.', 'KKKSSSSSSSDKK', 'KLOOOYYOOLLWK',
-      'KSDDaaaDDKKaK', '.KKDKKKKKKKK.', '..KK.........');
+      '...KKKK......', '..KDEEKKKKKK.', 'KKKLLLSSSSDKK', 'KSOORYYODLLWK',
+      'KDDKaaaDDKKaK', '.KKDKKKKKKKK.', '..KK.........');
     hand(mx - 2, my + 3);
     hand(mx + 6, my + 3);
     if (fire) stamp(mx + 13, my + 1, '.O..', 'YYO.', 'WYYYO', 'YYO.', '.O..');
@@ -142,7 +150,7 @@ function drawFrame(art, frame) {
 
   function flight() {
     const y = [1,1,0,0,0,0,1,1,2,2,2,1][frame];
-    const x = 10 + +(frame % 6 >= 3);
+    const x = 10 + +(frame >= 3 && frame <= 8);
     // Twin fins, exhaust, trailing boots, then the leading fist.
     stamp(x - 4, y + 7, '.KKKKK', 'KSLWSSK', 'KSOOaaK', 'KSOOaaK', '.KKKKK');
     const plume = [
@@ -157,6 +165,8 @@ function drawFrame(art, frame) {
     hand(x + 12, y + 8);
     stamp(1 + (11 - frame) % 7, 4, 'YOO');
     stamp(22 - frame, 15, 'OS');
+    stamp(x, y + 4, 'RRROOOOO');
+    stamp(x + 9, y + 10, 'KOOW', '.KYL');
   }
 
   function garden() {
@@ -176,17 +186,17 @@ function drawFrame(art, frame) {
       stamp(24, 9, 'G', 'g');
       stamp(22, 2, '.PP.', 'PPPP', 'PYYP', '.RR.');
     }
-    if (tip) stamp(21 + frame % 3, 8 + frame % 3, 'C');
+    if (tip) stamp(21 + frame % 3, 8 + frame % 3, 'I');
     if (frame === 7 || frame === 8) stamp(20, 2, 'Y');
   }
 
   function sleep() {
-    const rise = +(frame < 5);
+    const rise = +(frame < 4 || frame >= 10);
     stamp(2, 9, '.KKKKKKKKKKKKKKKKKK.', 'KLLLLLLLLLLLLLLLLLLK', 'KWSSSSSSSSSSSSSSSSWK',
       'KWWLLLLLLLLLLLLLLWWK', '.KKKKKKKKKKKKKKKKKK.');
     head(6, 3 - rise, true);
-    stamp(2, 10, '..KKKKKK.......KKKKK', '.KAAAAAAKKKKKKKAAAAAK', 'KCaCCCaCCCCCCCaCCCaCK',
-      'KaaaaaBaaaaaaaBaaaaaK', 'KLLLSSLSSLLLSSLSSLLLK', '.KKKKKKKKKKKKKKKKKKK');
+    stamp(2, 10, '..KKKKKK.......KKKKK', '.KAAAAAAKKKKKKKAAAAAK', 'KUuUUuUUUUUUUUuUUuUUK',
+      'KuuuuUuuuUuuuuUuuuuUK', 'KLLLSSLSSLLLSSLSSLLLK', '.KKKKKKKKKKKKKKKKKKK');
     hand(11, 10 - rise);
     hand(15, 10 - rise);
     stamp(0, 1, '..YY', '.YY', 'YY', 'YY...Y', '.YYYY', '..YY');
@@ -200,7 +210,7 @@ function drawFrame(art, frame) {
 }
 
 const activities = [
-  ['balanced', 'C', 'B'], ['freedom', 'Y', 'O'], ['eco', 'M', 'g'], ['ultra', 'C', 'B'],
+  ['balanced', 'C', 'B'], ['freedom', 'Y', 'O'], ['eco', 'M', 'g'], ['ultra', 'U', 'u'],
   ['game', 'O', 'R'], ['render', 'U', 'u'], ['edit', 'P', 'R'], ['video', 'C', 'B'],
 ];
 const pixels = activities.flatMap(([id, bright, shade]) => {
@@ -220,11 +230,16 @@ function chunk(type, data) {
 }
 const palette = Object.fromEntries(Object.entries(colors).map(([k, hex]) => [k, Buffer.from(hex + 'ff', 'hex')]));
 palette['.'] = Buffer.alloc(4);
-const png = Buffer.concat([
-  Buffer.from('89504e470d0a1a0a', 'hex'),
-  chunk('IHDR', Buffer.concat([u32(width * frames), u32(pixels.length), Buffer.from([8, 6, 0, 0, 0])])),
-  chunk('IDAT', deflateSync(Buffer.concat(pixels.flatMap(row => [Buffer.alloc(1), ...row.map(c => palette[c])])), { level: 9 })),
-  chunk('IEND', Buffer.alloc(0)),
-]);
+function writePng(name, rows) {
+  const png = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', Buffer.concat([u32(rows[0].length), u32(rows.length), Buffer.from([8, 6, 0, 0, 0])])),
+    chunk('IDAT', deflateSync(Buffer.concat(rows.flatMap(row => [Buffer.alloc(1), ...row])), { level: 9 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+  writeFileSync(new URL(`../src/assets/${name}.png`, import.meta.url), png);
+}
 mkdirSync(new URL('../src/assets/', import.meta.url), { recursive: true });
-writeFileSync(new URL('../src/assets/hud-mascot.png', import.meta.url), png);
+writePng('hud-mascot', pixels.map(row => row.map(c => palette[c])));
+const scenes = activities.flatMap(([id]) => drawStage(id));
+writePng('activity-scenes', scenes.map(row => row.map(hex => Buffer.from(hex + 'ff', 'hex'))));

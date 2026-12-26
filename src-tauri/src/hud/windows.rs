@@ -3,9 +3,9 @@
 //!
 //! Features:
 //! - Context-adaptive UI layouts tailored to Standard, Game Mode, Render/Heavy, and Cinema Video.
-//! - Smooth 60 FPS Dynamic Island-style Auto-Boost & mode-switch notifications (click-through
+//! - Auto-Boost & mode-switch notifications (click-through
 //!   stays enabled during notifications so mouse clicks always pass cleanly into games).
-//! - 60 FPS animated transitions (height morph, accent color cross-fade, subtle slide, sheen)
+//! - Animated transitions (height morph, accent color cross-fade, subtle slide)
 //!   that automatically stop the animation timer when settled.
 //! - A separate, low-frequency pixel mascot updates only its region of the cached HUD.
 //! - Preserves 100% of WattPulse HUD UX invariants:
@@ -41,22 +41,20 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, GdiFlush, HBITMAP, HDC, HGDIOBJ, LOGPIXELSX,
 };
 use windows::Win32::Graphics::GdiPlus::{
-    CombineModeReplace, FillModeAlternate, FontStyleBold, FontStyleRegular, GdipAddPathArc,
-    GdipClosePathFigure, GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC,
-    GdipCreateLineBrush, GdipCreateLineBrushFromRect, GdipCreatePath, GdipCreatePen1,
-    GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
-    GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDrawEllipse, GdipDrawLine, GdipDrawPath, GdipDrawString,
-    GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipFillRectangle, GdipGraphicsClear,
-    GdipResetClip, GdipScaleWorldTransform, GdipSetClipPath, GdipSetSmoothingMode,
-    GdipSetStringFormatAlign, GdipSetStringFormatFlags, GdipSetStringFormatLineAlign,
-    GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpBrush, GpFont, GpFontFamily, GpGraphics, GpLineGradient, GpPath, GpPen,
-    GpSolidFill, GpStringFormat, LinearGradientModeHorizontal, LinearGradientModeVertical,
-    MatrixOrderPrepend, Ok as GdipOk, PointF, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
-    StringAlignmentFar, StringAlignmentNear, StringFormatFlagsNoWrap,
-    StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit, UnitPixel,
-    WrapModeTileFlipXY,
+    CombineModeIntersect, CombineModeReplace, FillModeAlternate, FontStyleBold, FontStyleRegular,
+    GdipAddPathPolygon, GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC,
+    GdipCreatePath, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
+    GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeleteStringFormat,
+    GdipDrawString, GdipFillPath, GdipFillRectangles, GdipGraphicsClear,
+    GdipMeasureString, GdipResetClip, GdipRestoreGraphics, GdipSaveGraphics,
+    GdipScaleWorldTransform, GdipSetClipPath, GdipSetSmoothingMode,
+    GdipSetStringFormatAlign, GdipSetStringFormatFlags,
+    GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming, GdipSetTextRenderingHint,
+    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBrush, GpFont, GpFontFamily,
+    GpGraphics, GpPath, GpSolidFill, GpStringFormat, MatrixOrderPrepend, Ok as GdipOk,
+    PointF, RectF, SmoothingModeNone, StringAlignmentCenter, StringAlignmentFar, StringAlignmentNear,
+    StringFormatFlagsNoWrap, StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit,
+    UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -67,7 +65,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
     SetCursor, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    UpdateLayeredWindow, UpdateLayeredWindowIndirect, UPDATELAYEREDWINDOWINFO,
+    CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     IDC_SIZEALL, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
@@ -167,6 +166,7 @@ struct HudWndState {
     drag_start_cursor: POINT,
     drag_start_win: POINT,
     alt_down: bool,
+    polling: bool,
     x: i32, // physical screen pixels
     y: i32,
     w_dip: i32, // logical DIPs (340..540)
@@ -180,12 +180,11 @@ struct HudWndState {
     client_animations: bool,
 
     // 60 FPS smooth transition & Dynamic Island state (timer auto-stops when settled)
-    anim_timer_running: bool,
+    anim_timer_ms: u32,
     last_anim_tick: Instant,
     cur_height_dip: f32,
     cur_opacity: f32,
     cur_accent: u32,
-    cur_accent2: u32,
     last_scene: HudSceneKind,
     scene_transition_started: Option<Instant>,
     last_banner_seq: u64,
@@ -265,6 +264,7 @@ impl HudWndState {
             drag_start_cursor: POINT { x: 0, y: 0 },
             drag_start_win: POINT { x, y },
             alt_down: false,
+            polling: false,
             x,
             y,
             w_dip: init.width.clamp(340, 540),
@@ -276,12 +276,11 @@ impl HudWndState {
             mascot: mascot::Clock::new(now),
             mascot_timer_running: false,
             client_animations: client_animations_enabled(),
-            anim_timer_running: false,
+            anim_timer_ms: 0,
             last_anim_tick: now,
             cur_height_dip: h_dip as f32,
             cur_opacity: init.idle_opacity.clamp(0.15, 0.75) as f32,
-            cur_accent: init.scene.accent_argb(init.mode_accent_argb),
-            cur_accent2: init.scene.secondary_accent_argb(init.mode_accent_argb),
+            cur_accent: init.mascot.accent(init.light_theme),
             last_scene: init.scene,
             scene_transition_started: None,
             last_banner_seq: init.banner.as_ref().map(|b| b.seq).unwrap_or(0),
@@ -290,22 +289,14 @@ impl HudWndState {
         }
     }
 
-    fn mascot_should_animate(&self, data: &HudRenderData, now: Instant) -> bool {
-        if !data.visible || !self.client_animations {
-            return false;
-        }
-        self.awake
-            || self.dragging
-            || self.banner_metrics(now).is_some()
-            || self.needs_animation(data, now)
+    // The low-frequency sprite clock is independent of banner/preview duration
+    // and of the full-window transition timer. Sensor ticks preserve its phase.
+    fn mascot_interval_ms(&self, data: &HudRenderData) -> u64 {
+        if data.visible && self.client_animations { data.mascot.frame_ms() } else { 0 }
     }
 
     unsafe fn sync_mascot(&mut self, hwnd: HWND, data: &HudRenderData, now: Instant) {
-        let frame_ms = if self.mascot_should_animate(data, now) {
-            data.mascot.frame_ms()
-        } else {
-            0
-        };
+        let frame_ms = self.mascot_interval_ms(data);
         let changed = self.mascot.set(data.mascot.row(), frame_ms, now);
         if self.mascot_timer_running && (changed || frame_ms == 0) {
             let _ = KillTimer(hwnd, TIMER_MASCOT);
@@ -316,15 +307,18 @@ impl HudWndState {
         }
     }
 
-    fn banner_metrics(&self, now: Instant) -> Option<(f32, f32, f32, f32, HudBannerNotice)> {
+    fn banner_metrics(&self, now: Instant) -> Option<(f32, f32, f32)> {
         let banner = self.active_banner.as_ref()?;
         let started = self.banner_started?;
         let elapsed_ms = now.saturating_duration_since(started).as_millis() as u32;
         if elapsed_ms >= banner.duration_ms {
             return None;
         }
-        let (hf, alpha, rem, shimmer) = banner_envelope(elapsed_ms, banner.duration_ms);
-        Some((hf, alpha, rem, shimmer, banner.clone()))
+        if !self.client_animations {
+            return Some((1.0, 1.0, 1.0));
+        }
+        let (hf, alpha, rem, _) = banner_envelope(elapsed_ms, banner.duration_ms);
+        Some((hf, alpha, rem))
     }
 
     fn target_opacity(&self, data: &HudRenderData, banner_live: bool) -> f32 {
@@ -341,43 +335,34 @@ impl HudWndState {
         let base = data.scene.base_height_dip(data.expanded) as f32;
         let extra = self
             .banner_metrics(now)
-            .map(|(hf, _, _, _, _)| (BANNER_FULL_H_DIP * hf).max(0.0))
+            .map(|(hf, _, _)| (BANNER_FULL_H_DIP * hf).max(0.0))
             .unwrap_or(0.0);
         base + extra
     }
 
-    fn target_accents(&self, data: &HudRenderData, now: Instant) -> (u32, u32) {
-        if let Some((_, _, _, _, b)) = self.banner_metrics(now) {
-            return (b.accent_argb, b.secondary_argb);
+    // Only the entry, exit and live transitions need full-speed GDI painting.
+    // A stationary banner changes on the 24 countdown boundaries. The sprite
+    // has a separate timer and restores just its own rectangle between them.
+    fn next_paint_ms(&self, data: &HudRenderData, now: Instant) -> u32 {
+        if !data.visible { return 0; }
+        let mut wait = 0;
+        if let (Some(b), Some(start)) = (&self.active_banner, self.banner_started) {
+            let elapsed = now.saturating_duration_since(start).as_millis() as u32;
+            let left = b.duration_ms.saturating_sub(elapsed);
+            if !self.client_animations { return left.max(1); }
+            if elapsed < 360 || left <= 380 { return 16; }
+            let cell = elapsed * 24 / b.duration_ms;
+            let boundary = ((cell + 1) * b.duration_ms).div_ceil(24);
+            wait = (boundary - elapsed).min(left - 380).max(10);
         }
-        (
-            data.scene.accent_argb(data.mode_accent_argb),
-            data.scene.secondary_accent_argb(data.mode_accent_argb),
-        )
-    }
-
-    fn needs_animation(&self, data: &HudRenderData, now: Instant) -> bool {
-        if self.banner_metrics(now).is_some() {
-            return true;
+        if self.scene_transition_started.is_some()
+            || (self.cur_height_dip - self.target_height_dip(data, now)).abs() > 0.35
+            || (self.cur_opacity - self.target_opacity(data, wait != 0)).abs() > 0.006
+            || self.cur_accent != data.mascot.accent(data.light_theme)
+        {
+            return 16;
         }
-        if let Some(started) = self.scene_transition_started {
-            if (now.saturating_duration_since(started).as_millis() as f32) < SCENE_TRANSITION_MS {
-                return true;
-            }
-        }
-        let target_h = self.target_height_dip(data, now);
-        if (self.cur_height_dip - target_h).abs() > 0.35 {
-            return true;
-        }
-        let target_op = self.target_opacity(data, false);
-        if (self.cur_opacity - target_op).abs() > 0.006 {
-            return true;
-        }
-        let (ta1, ta2) = self.target_accents(data, now);
-        if self.cur_accent != ta1 || self.cur_accent2 != ta2 {
-            return true;
-        }
-        false
+        wait
     }
 
     fn sync_from_data(&mut self, data: &HudRenderData, now: Instant) {
@@ -416,6 +401,15 @@ impl HudWndState {
 
         let banner_live = self.banner_metrics(now).is_some();
         let target_h = self.target_height_dip(data, now);
+        let accent = data.mascot.accent(data.light_theme);
+        if !self.client_animations {
+            self.scene_transition_started = None;
+            self.cur_height_dip = target_h;
+            self.h_dip = target_h.round().max(96.0) as i32;
+            self.cur_opacity = self.target_opacity(data, banner_live);
+            self.cur_accent = accent;
+            return;
+        }
         let h_alpha = 1.0 - (-dt * 18.0).exp();
         if (self.cur_height_dip - target_h).abs() <= 0.35 {
             self.cur_height_dip = target_h;
@@ -432,17 +426,12 @@ impl HudWndState {
             self.cur_opacity = lerp_f32(self.cur_opacity, target_op, op_alpha);
         }
 
-        let (ta1, ta2) = self.target_accents(data, now);
-        let col_alpha = (1.0 - (-dt * 14.0).exp()).clamp(0.08, 1.0);
-        self.cur_accent = if color_close(self.cur_accent, ta1) {
-            ta1
+        // At least 1/5 so rounding cannot strand a channel 3 units away.
+        let col_alpha = (1.0 - (-dt * 14.0).exp()).clamp(0.2, 1.0);
+        self.cur_accent = if color_close(self.cur_accent, accent) {
+            accent
         } else {
-            lerp_argb(self.cur_accent, ta1, col_alpha)
-        };
-        self.cur_accent2 = if color_close(self.cur_accent2, ta2) {
-            ta2
-        } else {
-            lerp_argb(self.cur_accent2, ta2, col_alpha)
+            lerp_argb(self.cur_accent, accent, col_alpha)
         };
     }
 }
@@ -454,14 +443,14 @@ fn color_close(a: u32, b: u32) -> bool {
 
 unsafe fn sync_anim_timer(hwnd: HWND, st: &mut HudWndState, data: &HudRenderData) {
     let now = Instant::now();
-    let want = data.visible && st.needs_animation(data, now);
-    if want && !st.anim_timer_running {
-        st.last_anim_tick = now;
-        SetTimer(hwnd, TIMER_ANIM, 16, None);
-        st.anim_timer_running = true;
-    } else if !want && st.anim_timer_running {
+    let interval = st.next_paint_ms(data, now);
+    if interval == st.anim_timer_ms { return; }
+    if interval == 0 {
         let _ = KillTimer(hwnd, TIMER_ANIM);
-        st.anim_timer_running = false;
+        st.anim_timer_ms = 0;
+    } else {
+        if st.anim_timer_ms == 0 { st.last_anim_tick = now; }
+        st.anim_timer_ms = if SetTimer(hwnd, TIMER_ANIM, interval, None) != 0 { interval } else { 0 };
     }
 }
 
@@ -547,10 +536,10 @@ fn run_hud_thread(
         }
 
         let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_HUD, MOD_CONTROL | MOD_SHIFT, b'W' as u32);
-        SetTimer(hwnd, TIMER_ALT_POLL, 60, None);
-        SetTimer(hwnd, TIMER_TOPMOST, 3000, None);
+        sync_visibility_timers(hwnd, &mut *state_ptr, init.visible);
 
         if init.visible {
+            apply_click_through(hwnd, &*state_ptr, &init);
             render_hud(hwnd, &mut *state_ptr);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -579,6 +568,24 @@ unsafe fn get_state() -> Option<&'static mut HudWndState> {
         None
     } else {
         Some(&mut *(raw as *mut HudWndState))
+    }
+}
+
+// The registered hotkey receives messages without polling. Hidden windows
+// have no hit target and don't need their z-order maintained.
+unsafe fn sync_visibility_timers(hwnd: HWND, st: &mut HudWndState, visible: bool) {
+    if visible == st.polling { return; }
+    st.polling = visible;
+    if visible {
+        st.alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+        SetTimer(hwnd, TIMER_ALT_POLL, 60, None);
+        SetTimer(hwnd, TIMER_TOPMOST, 3000, None);
+    } else {
+        let _ = KillTimer(hwnd, TIMER_ALT_POLL);
+        let _ = KillTimer(hwnd, TIMER_TOPMOST);
+        let _ = KillTimer(hwnd, TIMER_SLEEP);
+        st.awake = false;
+        st.alt_down = false;
     }
 }
 
@@ -630,6 +637,7 @@ unsafe extern "system" fn hud_wnd_proc(
             let now = Instant::now();
             let data = st.shared.lock().map(|g| g.clone()).unwrap_or_default();
             st.sync_from_data(&data, now);
+            sync_visibility_timers(hwnd, st, data.visible);
 
             let new_w_dip = data.width.clamp(340, 540);
             if new_w_dip != st.w_dip {
@@ -651,7 +659,7 @@ unsafe extern "system" fn hud_wnd_proc(
 
             apply_click_through(hwnd, st, &data);
             if data.visible {
-                if !st.anim_timer_running {
+                if st.anim_timer_ms != 16 || !st.client_animations {
                     st.step_animations(&data, now);
                 }
                 render_hud(hwnd, st);
@@ -660,9 +668,9 @@ unsafe extern "system" fn hud_wnd_proc(
             } else {
                 st.sync_mascot(hwnd, &data, now);
                 st.surface = None;
-                if st.anim_timer_running {
+                if st.anim_timer_ms != 0 {
                     let _ = KillTimer(hwnd, TIMER_ANIM);
-                    st.anim_timer_running = false;
+                    st.anim_timer_ms = 0;
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
@@ -697,7 +705,10 @@ unsafe extern "system" fn hud_wnd_proc(
             let enabled = client_animations_enabled();
             if enabled != st.client_animations {
                 st.client_animations = enabled;
+                let data = st.shared.lock().map(|g| g.clone()).unwrap_or_default();
+                st.step_animations(&data, Instant::now());
                 render_hud(hwnd, st);
+                sync_anim_timer(hwnd, st, &data);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -751,10 +762,11 @@ unsafe extern "system" fn hud_wnd_proc(
                     sync_anim_timer(hwnd, st, &data);
                 }
                 TIMER_MASCOT => {
-                    if st.mascot_timer_running && !st.anim_timer_running {
+                    if st.mascot_timer_running && st.anim_timer_ms != 16 {
                         if let Some(surface) = st.surface.as_mut() {
-                            surface.draw_mascot(&st.mascot, Instant::now());
-                            surface.present(hwnd, st.x, st.y, st.cur_opacity);
+                            if surface.draw_mascot(&st.mascot, Instant::now()) {
+                                surface.present(hwnd, st.x, st.y, st.cur_opacity, surface.sprite.bounds());
+                            }
                         }
                     }
                 }
@@ -936,7 +948,7 @@ fn short_cycle_label(cycle_label: &str) -> String {
 }
 
 // ============================================================================
-// GDI+ Drawing Primitives (Glass, Gradients, Custom Vector Icons, Ellipsis Text)
+// GDI+ drawing primitives
 // ============================================================================
 
 struct HudFonts {
@@ -968,7 +980,7 @@ impl HudFonts {
             fam
         };
 
-        let fam_ui = create_family("Segoe UI", "Segoe UI Variable Text");
+        let fam_ui = create_family("Be Vietnam Pro", "Segoe UI");
         let fam_mono = create_family("Cascadia Mono", "Consolas");
 
         let mk = |fam: *mut GpFontFamily, size: f32, bold: bool| -> *mut GpFont {
@@ -981,15 +993,15 @@ impl HudFonts {
         Self {
             fam_ui,
             fam_mono,
-            watts: mk(fam_mono, 15.5, true),
+            watts: mk(fam_mono, 16.0, true),
             num: mk(fam_mono, 13.0, true),
-            tile_val: mk(fam_mono, 11.6, true),
-            sub: mk(fam_ui, 9.8, false),
-            row: mk(fam_ui, 11.0, false),
-            row_bold: mk(fam_mono, 11.2, true),
-            badge: mk(fam_ui, 9.3, true),
-            banner_title: mk(fam_ui, 11.5, true),
-            tiny: mk(fam_ui, 10.0, false),
+            tile_val: mk(fam_mono, 12.0, true),
+            sub: mk(fam_ui, 11.0, false),
+            row: mk(fam_ui, 12.0, false),
+            row_bold: mk(fam_mono, 12.0, true),
+            badge: mk(fam_ui, 11.0, true),
+            banner_title: mk(fam_ui, 12.0, true),
+            tiny: mk(fam_ui, 10.5, false),
         }
     }
 
@@ -1008,110 +1020,68 @@ impl HudFonts {
     }
 }
 
-unsafe fn create_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
+fn rect(x: f32, y: f32, width: f32, height: f32) -> RectF {
+    RectF { X: x, Y: y, Width: width, Height: height }
+}
+
+unsafe fn fill_rects(g: *mut GpGraphics, rects: &[RectF], color: u32) {
+    if rects.is_empty() {
+        return;
+    }
+    let mut brush: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(color, &mut brush);
+    GdipFillRectangles(g, brush as *mut GpBrush, rects.as_ptr(), rects.len() as i32);
+    GdipDeleteBrush(brush as *mut GpBrush);
+}
+
+// Walk the same seven-point staircase around each corner. The console has
+// three 3 DIP risers. Smaller plates use 2, 2 and 1 DIP for a 5 DIP cut.
+unsafe fn stepped_path(bounds: RectF, outer: bool) -> *mut GpPath {
+    let (a, b, c) = if outer { (9.0, 6.0, 3.0) } else { (5.0, 3.0, 1.0) };
+    let corner = [(0.0, a), (c, a), (c, b), (b, b), (b, c), (a, c), (a, 0.0)];
+    let (x, y) = (bounds.X, bounds.Y);
+    let (right, bottom) = (x + bounds.Width, y + bounds.Height);
+    let mut points = [PointF::default(); 28];
+    for (i, (u, v)) in corner.into_iter().enumerate() {
+        points[i] = PointF { X: x + u, Y: y + v };
+        points[i + 7] = PointF { X: right - v, Y: y + u };
+        points[i + 14] = PointF { X: right - u, Y: bottom - v };
+        points[i + 21] = PointF { X: x + v, Y: bottom - u };
+    }
     let mut path: *mut GpPath = null_mut();
     GdipCreatePath(FillModeAlternate, &mut path);
-    let safe_w = w.max(1.0);
-    let safe_h = h.max(1.0);
-    let r = r.min(safe_w * 0.5).min(safe_h * 0.5).max(0.5);
-    let d = r * 2.0;
-    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-    GdipAddPathArc(path, x + safe_w - d, y, d, d, 270.0, 90.0);
-    GdipAddPathArc(path, x + safe_w - d, y + safe_h - d, d, d, 0.0, 90.0);
-    GdipAddPathArc(path, x, y + safe_h - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(path);
+    GdipAddPathPolygon(path, points.as_ptr(), points.len() as i32);
     path
 }
 
-unsafe fn fill_rounded_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, argb: u32) {
-    if w <= 0.5 || h <= 0.5 {
-        return;
-    }
-    let path = create_rounded_rect_path(x, y, w, h, r);
-    let mut br: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(argb, &mut br);
-    GdipFillPath(g, br as *mut GpBrush, path);
-    GdipDeleteBrush(br as *mut GpBrush);
+unsafe fn fill_shape(g: *mut GpGraphics, path: *mut GpPath, color: u32) {
+    let mut brush: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(color, &mut brush);
+    GdipFillPath(g, brush as *mut GpBrush, path);
+    GdipDeleteBrush(brush as *mut GpBrush);
+}
+
+unsafe fn fill_plate(g: *mut GpGraphics, bounds: RectF, color: u32) {
+    let path = stepped_path(bounds, false);
+    fill_shape(g, path, color);
     GdipDeletePath(path);
 }
 
-unsafe fn stroke_rounded_rect(
-    g: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    argb: u32,
-    width: f32,
-) {
-    if w <= 0.5 || h <= 0.5 {
-        return;
-    }
-    let path = create_rounded_rect_path(x, y, w, h, r);
-    let mut pen: *mut GpPen = null_mut();
-    GdipCreatePen1(argb, width, UnitPixel, &mut pen);
-    GdipDrawPath(g, pen, path);
-    GdipDeletePen(pen);
-    GdipDeletePath(path);
-}
-
-unsafe fn fill_rounded_gradient_h(
-    g: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    c1: u32,
-    c2: u32,
-) {
-    if w <= 1.0 || h <= 1.0 {
-        return;
-    }
-    let path = create_rounded_rect_path(x, y, w, h, r);
-    let rect = RectF { X: x, Y: y, Width: w, Height: h };
-    let mut br: *mut GpLineGradient = null_mut();
-    GdipCreateLineBrushFromRect(
-        &rect,
-        c1,
-        c2,
-        LinearGradientModeHorizontal,
-        WrapModeTileFlipXY,
-        &mut br,
+unsafe fn text_width(g: *mut GpGraphics, text: &str, font: *mut GpFont) -> f32 {
+    let wide = to_wide(text);
+    let mut bounds = RectF::default();
+    GdipMeasureString(
+        g,
+        PCWSTR(wide.as_ptr()),
+        (wide.len() - 1) as i32,
+        font,
+        &rect(0.0, 0.0, 1024.0, 32.0),
+        std::ptr::null(),
+        &mut bounds,
+        null_mut(),
+        null_mut(),
     );
-    GdipFillPath(g, br as *mut GpBrush, path);
-    GdipDeleteBrush(br as *mut GpBrush);
-    GdipDeletePath(path);
-}
-
-unsafe fn fill_rounded_gradient_v(
-    g: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    c1: u32,
-    c2: u32,
-) {
-    if w <= 1.0 || h <= 1.0 {
-        return;
-    }
-    let path = create_rounded_rect_path(x, y, w, h, r);
-    let rect = RectF { X: x, Y: y, Width: w, Height: h };
-    let mut br: *mut GpLineGradient = null_mut();
-    GdipCreateLineBrushFromRect(
-        &rect,
-        c1,
-        c2,
-        LinearGradientModeVertical,
-        WrapModeTileFlipXY,
-        &mut br,
-    );
-    GdipFillPath(g, br as *mut GpBrush, path);
-    GdipDeleteBrush(br as *mut GpBrush);
-    GdipDeletePath(path);
+    bounds.Width.ceil()
 }
 
 unsafe fn draw_text_aligned(
@@ -1166,1227 +1136,591 @@ unsafe fn draw_text(
     rect: RectF,
     right_align: bool,
 ) {
-    draw_text_aligned(g, text, font, argb, rect, if right_align { 2 } else { 0 }, false);
+    draw_text_aligned(g, text, font, argb, rect, if right_align { 2 } else { 0 }, true);
 }
 
-unsafe fn draw_grip_dots(g: *mut GpGraphics, x: f32, y: f32, active: bool, light: bool, accent: u32) {
-    let col = if active {
-        accent
-    } else if light {
-        0x3C000000
-    } else {
-        0x44FFFFFF
-    };
-    let mut br: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(col, &mut br);
-    for r in 0..3 {
-        for c in 0..2 {
-            GdipFillEllipse(
-                g,
-                br as *mut GpBrush,
-                x + (c as f32) * 3.8,
-                y + (r as f32) * 4.3,
-                2.0,
-                2.0,
-            );
-        }
+unsafe fn draw_grip(g: *mut GpGraphics, x: f32, y: f32, active: bool, pal: &Palette) {
+    let mut studs = [RectF::default(); 6];
+    for (i, stud) in studs.iter_mut().enumerate() {
+        *stud = rect(x + (i % 2) as f32 * 4.0, y + (i / 2) as f32 * 4.0, 2.0, 2.0);
     }
-    GdipDeleteBrush(br as *mut GpBrush);
+    fill_rects(g, &studs, if active { pal.accent } else { pal.text_sec });
 }
 
-/// Vector icon glyph centered at `(cx, cy)` inside size `s` (e.g. 16 DIP).
-unsafe fn draw_scene_glyph(
+// Batch each glyph's horizontal runs into one GDI+ call. Bit 8 is leftmost.
+unsafe fn draw_glyph(
     g: *mut GpGraphics,
-    scene: HudSceneKind,
-    cx: f32,
-    cy: f32,
-    s: f32,
-    col: u32,
-) {
-    let u = s / 16.0;
-    match scene {
-        HudSceneKind::Game => {
-            // Sleek Gamepad silhouette: rounded pill body + left D-pad cross + 2 right action buttons
-            let body = create_rounded_rect_path(cx - 6.8 * u, cy - 3.8 * u, 13.6 * u, 7.6 * u, 3.6 * u);
-            let mut pen: *mut GpPen = null_mut();
-            GdipCreatePen1(col, 1.55 * u, UnitPixel, &mut pen);
-            GdipDrawPath(g, pen, body);
-            GdipDeletePath(body);
-            // D-pad cross on left
-            GdipDrawLine(g, pen, cx - 4.4 * u, cy, cx - 1.8 * u, cy);
-            GdipDrawLine(g, pen, cx - 3.1 * u, cy - 1.3 * u, cx - 3.1 * u, cy + 1.3 * u);
-            GdipDeletePen(pen);
-            // Action dots on right
-            let mut br: *mut GpSolidFill = null_mut();
-            GdipCreateSolidFill(col, &mut br);
-            GdipFillEllipse(g, br as *mut GpBrush, cx + 1.6 * u, cy - 1.7 * u, 1.7 * u, 1.7 * u);
-            GdipFillEllipse(g, br as *mut GpBrush, cx + 3.4 * u, cy + 0.1 * u, 1.7 * u, 1.7 * u);
-            GdipDeleteBrush(br as *mut GpBrush);
-        }
-        HudSceneKind::Render => {
-            // Precision 4-point Studio Spark + subtle outer ring arc
-            let pts = [
-                PointF { X: cx, Y: cy - 6.2 * u },
-                PointF { X: cx + 1.8 * u, Y: cy - 1.8 * u },
-                PointF { X: cx + 6.2 * u, Y: cy },
-                PointF { X: cx + 1.8 * u, Y: cy + 1.8 * u },
-                PointF { X: cx, Y: cy + 6.2 * u },
-                PointF { X: cx - 1.8 * u, Y: cy + 1.8 * u },
-                PointF { X: cx - 6.2 * u, Y: cy },
-                PointF { X: cx - 1.8 * u, Y: cy - 1.8 * u },
-            ];
-            let mut br: *mut GpSolidFill = null_mut();
-            GdipCreateSolidFill(col, &mut br);
-            GdipFillPolygon(g, br as *mut GpBrush, pts.as_ptr(), pts.len() as i32, FillModeAlternate);
-            GdipDeleteBrush(br as *mut GpBrush);
-        }
-        HudSceneKind::Video => {
-            // Crisp Play triangle
-            let pts = [
-                PointF { X: cx - 3.2 * u, Y: cy - 5.0 * u },
-                PointF { X: cx + 5.2 * u, Y: cy },
-                PointF { X: cx - 3.2 * u, Y: cy + 5.0 * u },
-            ];
-            let mut br: *mut GpSolidFill = null_mut();
-            GdipCreateSolidFill(col, &mut br);
-            GdipFillPolygon(g, br as *mut GpBrush, pts.as_ptr(), pts.len() as i32, FillModeAlternate);
-            GdipDeleteBrush(br as *mut GpBrush);
-        }
-        HudSceneKind::Standard => {
-            // Crisp WattPulse Lightning Bolt
-            let pts = [
-                PointF { X: cx + 1.2 * u, Y: cy - 6.2 * u },
-                PointF { X: cx - 4.5 * u, Y: cy + 1.0 * u },
-                PointF { X: cx - 0.3 * u, Y: cy + 1.0 * u },
-                PointF { X: cx - 1.4 * u, Y: cy + 6.4 * u },
-                PointF { X: cx + 4.5 * u, Y: cy - 0.8 * u },
-                PointF { X: cx + 0.3 * u, Y: cy - 0.8 * u },
-            ];
-            let mut br: *mut GpSolidFill = null_mut();
-            GdipCreateSolidFill(col, &mut br);
-            GdipFillPolygon(g, br as *mut GpBrush, pts.as_ptr(), pts.len() as i32, FillModeAlternate);
-            GdipDeleteBrush(br as *mut GpBrush);
-        }
-    }
-}
-
-unsafe fn draw_micro_actions_vertical(
-    g: *mut GpGraphics,
-    st: &mut HudWndState,
-    y_top: f32,
-    expanded: bool,
-    awake: bool,
-    light: bool,
-    icon_col: u32,
-) {
-    let w = st.w_dip;
-    let btn_x = w - 26;
-    let yt = y_top.round() as i32;
-    st.open_btn_rect = RECT { left: btn_x - 3, top: yt, right: w - 6, bottom: yt + 19 };
-    st.expand_btn_rect = RECT { left: btn_x - 3, top: yt + 20, right: w - 6, bottom: yt + 39 };
-
-    if awake {
-        let pill_bg = if light { 0x14000000 } else { 0x16FFFFFF };
-        fill_rounded_rect(g, (btn_x - 1) as f32, y_top + 1.0, 17.0, 16.0, 5.0, pill_bg);
-        fill_rounded_rect(g, (btn_x - 1) as f32, y_top + 21.0, 17.0, 16.0, 5.0, pill_bg);
-    }
-
-    let mut pen: *mut GpPen = null_mut();
-    GdipCreatePen1(icon_col, 1.45, UnitPixel, &mut pen);
-    let bx = (btn_x as f32) + 3.5;
-    // Diagonal open arrow
-    GdipDrawLine(g, pen, bx, y_top + 12.5, bx + 7.2, y_top + 5.3);
-    GdipDrawLine(g, pen, bx + 2.8, y_top + 5.3, bx + 7.2, y_top + 5.3);
-    GdipDrawLine(g, pen, bx + 7.2, y_top + 5.3, bx + 7.2, y_top + 9.7);
-    // Expand / Collapse chevron
-    let cy = y_top + 29.0;
-    if expanded {
-        GdipDrawLine(g, pen, bx, cy + 2.0, bx + 3.8, cy - 2.0);
-        GdipDrawLine(g, pen, bx + 3.8, cy - 2.0, bx + 7.6, cy + 2.0);
-    } else {
-        GdipDrawLine(g, pen, bx, cy - 2.0, bx + 3.8, cy + 2.0);
-        GdipDrawLine(g, pen, bx + 3.8, cy + 2.0, bx + 7.6, cy - 2.0);
-    }
-    GdipDeletePen(pen);
-}
-
-unsafe fn draw_micro_actions_horizontal(
-    g: *mut GpGraphics,
-    st: &mut HudWndState,
-    y_top: f32,
-    expanded: bool,
-    awake: bool,
-    light: bool,
-    icon_col: u32,
-) {
-    let w = st.w_dip;
-    let yt = y_top.round() as i32;
-    let exp_x = w - 28;
-    let open_x = w - 48;
-    st.open_btn_rect = RECT { left: open_x - 2, top: yt - 1, right: open_x + 17, bottom: yt + 19 };
-    st.expand_btn_rect = RECT { left: exp_x - 2, top: yt - 1, right: exp_x + 17, bottom: yt + 19 };
-
-    let pill_bg = if awake {
-        if light { 0x16000000 } else { 0x1CFFFFFF }
-    } else if light {
-        0x0A000000
-    } else {
-        0x0EFFFFFF
-    };
-    fill_rounded_rect(g, open_x as f32, y_top, 17.0, 17.0, 5.5, pill_bg);
-    fill_rounded_rect(g, exp_x as f32, y_top, 17.0, 17.0, 5.5, pill_bg);
-
-    let mut pen: *mut GpPen = null_mut();
-    GdipCreatePen1(icon_col, 1.45, UnitPixel, &mut pen);
-    // Open arrow
-    let ox = (open_x as f32) + 4.8;
-    GdipDrawLine(g, pen, ox, y_top + 11.8, ox + 6.8, y_top + 5.0);
-    GdipDrawLine(g, pen, ox + 2.5, y_top + 5.0, ox + 6.8, y_top + 5.0);
-    GdipDrawLine(g, pen, ox + 6.8, y_top + 5.0, ox + 6.8, y_top + 9.3);
-    // Chevron
-    let ex = (exp_x as f32) + 4.6;
-    let cy = y_top + 8.6;
-    if expanded {
-        GdipDrawLine(g, pen, ex, cy + 1.9, ex + 3.8, cy - 1.9);
-        GdipDrawLine(g, pen, ex + 3.8, cy - 1.9, ex + 7.6, cy + 1.9);
-    } else {
-        GdipDrawLine(g, pen, ex, cy - 1.9, ex + 3.8, cy + 1.9);
-        GdipDrawLine(g, pen, ex + 3.8, cy + 1.9, ex + 7.6, cy - 1.9);
-    }
-    GdipDeletePen(pen);
-}
-
-unsafe fn draw_progress_bar(
-    g: *mut GpGraphics,
+    rows: [u16; 9],
     x: f32,
     y: f32,
-    w: f32,
-    h: f32,
-    pct: f64,
-    c1: u32,
-    c2: u32,
-    light: bool,
+    size: f32,
+    color: u32,
 ) {
-    let track = if light { 0x1A000000 } else { 0x20FFFFFF };
-    fill_rounded_rect(g, x, y, w, h, h * 0.5, track);
-    let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
-    let fw = (w * frac).max(if pct > 0.5 { h } else { 0.0 });
-    if fw >= 1.5 {
-        fill_rounded_gradient_h(g, x, y, fw, h, h * 0.5, c1, c2);
+    let mut runs = [RectF::default(); 45];
+    let mut count = 0;
+    for (dy, row) in rows.into_iter().enumerate() {
+        let mut start = None;
+        for dx in 0..=9 {
+            if dx < 9 && row & (0x100 >> dx) != 0 {
+                start.get_or_insert(dx);
+            } else if let Some(left) = start.take() {
+                runs[count] = rect(
+                    x + left as f32 * size,
+                    y + dy as f32 * size,
+                    (dx - left) as f32 * size,
+                    size,
+                );
+                count += 1;
+            }
+        }
+    }
+    fill_rects(g, &runs[..count], color);
+}
+
+unsafe fn draw_micro_actions(
+    g: *mut GpGraphics,
+    st: &mut HudWndState,
+    y_top: f32,
+    expanded: bool,
+    vertical: bool,
+    pal: &Palette,
+) {
+    let w = st.w_dip;
+    let yt = y_top.round() as i32;
+    let (open_x, expand_x, expand_y) = if vertical {
+        st.open_btn_rect = RECT { left: w - 29, top: yt, right: w - 6, bottom: yt + 19 };
+        st.expand_btn_rect = RECT { left: w - 29, top: yt + 20, right: w - 6, bottom: yt + 39 };
+        (w - 27, w - 27, yt + 20)
+    } else {
+        st.open_btn_rect = RECT { left: w - 50, top: yt - 1, right: w - 31, bottom: yt + 19 };
+        st.expand_btn_rect = RECT { left: w - 30, top: yt - 1, right: w - 11, bottom: yt + 19 };
+        (w - 48, w - 28, yt)
+    };
+    let open = [0, 0x01f, 0x003, 0x005, 0x009, 0x011, 0x020, 0x040, 0];
+    let mut expand = [0, 0, 0x101, 0x082, 0x044, 0x028, 0x010, 0, 0];
+    if expanded {
+        expand.reverse();
+    }
+    let active = st.awake || st.dragging;
+    let color = if active { pal.accent } else { pal.text_sec };
+    for (x, y, glyph) in [(open_x, yt, open), (expand_x, expand_y, expand)] {
+        let (x, y) = (x as f32, y as f32);
+        fill_plate(g, rect(x, y, 17.0, 17.0), pal.tile_bg);
+        draw_glyph(g, glyph, x + 4.0, y + 4.0, 1.0, color);
     }
 }
 
-/// Renders the animated iOS Dynamic Island / Game Mode notification banner at the top of the HUD.
-unsafe fn draw_dynamic_island_banner(
+// Twelve utilization cells show a proportional partial cell. The banner
+// countdown uses the same geometry with 24 whole cells.
+unsafe fn draw_meter(
+    g: *mut GpGraphics,
+    bounds: RectF,
+    ratio: f32,
+    color: u32,
+    track: u32,
+    countdown: bool,
+) {
+    let cells = if countdown { 24 } else { 12 };
+    let mut value = ratio.clamp(0.0, 1.0) * cells as f32;
+    if countdown {
+        value = value.ceil();
+    }
+    let mut empty = [RectF::default(); 24];
+    let mut filled = [RectF::default(); 24];
+    let mut count = 0;
+    let step = (bounds.Width + 2.0) / cells as f32;
+    for i in 0..cells {
+        let x = (bounds.X + step * i as f32).round();
+        let right = (bounds.X + step * (i + 1) as f32).round() - 2.0;
+        let cell = rect(x, bounds.Y, right - x, bounds.Height);
+        empty[i] = cell;
+        let fraction = (value - i as f32).clamp(0.0, 1.0);
+        if fraction > 0.0 {
+            filled[count] = rect(x, bounds.Y, cell.Width * fraction, bounds.Height);
+            count += 1;
+        }
+    }
+    fill_rects(g, &empty[..cells], track);
+    fill_rects(g, &filled[..count], color);
+}
+
+struct Palette {
+    light: bool,
+    text_primary: u32,
+    text_sec: u32,
+    divider: u32,
+    tile_bg: u32,
+    accent: u32,
+    green: u32,
+    energy: u32,
+    month: u32,
+}
+
+impl Palette {
+    fn new(data: &HudRenderData) -> Self {
+        let light = data.light_theme;
+        let green = if light { 0xFF0D754B } else { 0xFF66DB99 };
+        let month = match data.budget_status.as_str() {
+            "exceeded" => if light { 0xFFB91C1C } else { 0xFFFF8785 },
+            "warning" => if light { 0xFF975000 } else { 0xFFFFD173 },
+            _ => green,
+        };
+        Self {
+            light,
+            text_primary: if light { 0xFF16253C } else { 0xFFF4F7FF },
+            text_sec: if light { 0xFF435674 } else { 0xFFB6C6D9 },
+            divider: if light { 0xFFD4DFEA } else { 0xFF2C3A4D },
+            tile_bg: if light { 0xFFE9EFF6 } else { 0xFF1C2A3C },
+            accent: data.mascot.accent(light),
+            green,
+            energy: if light { 0xFF135DA6 } else { 0xFF69B9FF },
+            month,
+        }
+    }
+}
+
+unsafe fn draw_badge(
+    g: *mut GpGraphics,
+    bounds: RectF,
+    text: &str,
+    font: *mut GpFont,
+    color: u32,
+    alpha: f32,
+) {
+    fill_plate(g, bounds, with_alpha(color, (alpha * 28.0).round() as u8));
+    draw_text_aligned(g, text, font, with_alpha(color, (alpha * 255.0).round() as u8), bounds, 1, true);
+}
+
+unsafe fn draw_banner(
     g: *mut GpGraphics,
     w: f32,
     pad: f32,
     banner_h: f32,
     content_alpha: f32,
     remaining_ratio: f32,
-    shimmer_pos: f32,
     banner: &HudBannerNotice,
-    light: bool,
+    data: &HudRenderData,
+    pal: &Palette,
     fonts: &HudFonts,
 ) {
-    let bh = (banner_h - 6.0).clamp(10.0, BANNER_FULL_H_DIP - 6.0);
-    let bx = pad + 8.0;
-    let by = pad + 7.0;
-    let bw = w - (pad + 8.0) * 2.0;
-    let a = content_alpha.clamp(0.0, 1.0);
-    let scale_alpha = |base: u8| -> u8 { ((base as f32) * a).round().clamp(0.0, 255.0) as u8 };
-
-    let bg1 = with_alpha(banner.accent_argb, scale_alpha(if light { 34 } else { 52 }));
-    let bg2 = with_alpha(banner.secondary_argb, scale_alpha(if light { 18 } else { 22 }));
-    let border = with_alpha(banner.accent_argb, scale_alpha(if light { 125 } else { 145 }));
-
-    let cap_path = create_rounded_rect_path(bx, by, bw, bh, 13.0);
-    fill_rounded_gradient_h(g, bx, by, bw, bh, 13.0, bg1, bg2);
-
-    // Clip shimmer + bottom progress bar strictly inside the capsule
-    GdipSetClipPath(g, cap_path, CombineModeReplace);
-
-    // Sweeping specular shimmer ribbon on banner entrance
-    if (0.0..=1.0).contains(&shimmer_pos) && a > 0.3 {
-        let sx = bx - 50.0 + (bw + 100.0) * shimmer_pos;
-        let sheen_col = with_alpha(0x00FFFFFF, scale_alpha(if light { 90 } else { 42 }));
-        let p1 = PointF { X: sx - 28.0, Y: by };
-        let p2 = PointF { X: sx + 28.0, Y: by + bh };
-        let mut sbr: *mut GpLineGradient = null_mut();
-        GdipCreateLineBrush(&p1, &p2, 0x00FFFFFF, sheen_col, WrapModeTileFlipXY, &mut sbr);
-        GdipFillRectangle(g, sbr as *mut GpBrush, sx - 28.0, by, 56.0, bh);
-        GdipDeleteBrush(sbr as *mut GpBrush);
+    let alpha = content_alpha.clamp(0.0, 1.0);
+    let fade = |color| with_alpha(color, (alpha * 255.0).round() as u8);
+    let bounds = rect(13.0, pad + 5.0, w - 26.0, banner_h.round() - 7.0);
+    if bounds.Height < 10.0 {
+        return;
     }
+    // The clip narrows with the envelope, so a closing notice never covers
+    // the mascot or the controls beneath it.
+    let mut saved = 0;
+    GdipSaveGraphics(g, &mut saved);
+    let path = stepped_path(bounds, false);
+    fill_shape(g, path, fade(pal.tile_bg));
+    GdipSetClipPath(g, path, CombineModeIntersect);
+    GdipDeletePath(path);
 
-    // Countdown progress hairline along bottom edge of capsule
-    let prog_w = (bw * remaining_ratio.clamp(0.0, 1.0)).max(0.0);
-    if prog_w > 2.0 {
-        let pc1 = with_alpha(banner.accent_argb, scale_alpha(230));
-        let pc2 = with_alpha(banner.secondary_argb, scale_alpha(230));
-        fill_rounded_gradient_h(g, bx, by + bh - 2.2, prog_w, 2.2, 1.0, pc1, pc2);
-    }
+    let x = bounds.X;
+    let y = bounds.Y.round();
+    let bottom = y + bounds.Height;
+    draw_meter(
+        g,
+        rect(x + 8.0, bottom - 5.0, bounds.Width - 16.0, 2.0),
+        remaining_ratio,
+        fade(pal.accent),
+        fade(pal.divider),
+        true,
+    );
+    if bounds.Height >= 28.0 {
+        draw_glyph(g, data.mascot.glyph(), x + 9.0, y + 13.0, 2.0, fade(pal.accent));
 
-    if bh >= 28.0 && a > 0.12 {
-        // Icon badge on left with soft halo ring
-        let ix = bx + 9.0;
-        let iy = by + (bh - 28.0) * 0.5 - 0.5;
-        let halo_col = with_alpha(banner.accent_argb, scale_alpha(64));
-        let mut hpen: *mut GpPen = null_mut();
-        GdipCreatePen1(halo_col, 1.4, UnitPixel, &mut hpen);
-        GdipDrawEllipse(g, hpen, ix - 2.0, iy - 2.0, 32.0, 32.0);
-        GdipDeletePen(hpen);
-
-        fill_rounded_gradient_h(
+        let badge = banner.badge
+            .split_whitespace()
+            .map(|word| {
+                let mut chars = word.chars();
+                let initial = chars.next().unwrap_or_default();
+                format!("{}{}", initial, chars.as_str().to_lowercase())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("Auto-boost", "Auto-Boost");
+        let tx = x + 36.0;
+        let avail = bounds.Width - 44.0;
+        let badge_w = (text_width(g, &badge, fonts.badge) + 12.0).min(avail * 0.48);
+        draw_badge(g, rect(tx, y + 4.0, badge_w, 19.0), &badge, fonts.badge, pal.accent, alpha);
+        draw_text(
             g,
-            ix,
-            iy,
-            28.0,
-            28.0,
-            9.0,
-            with_alpha(banner.accent_argb, scale_alpha(235)),
-            with_alpha(banner.secondary_argb, scale_alpha(235)),
-        );
-        draw_scene_glyph(
-            g,
-            banner.scene,
-            ix + 14.0,
-            iy + 14.0,
-            15.0,
-            with_alpha(0x00FFFFFF, scale_alpha(255)),
-        );
-
-        // Text column
-        let tx = ix + 37.0;
-        let avail_w = (bx + bw - 10.0 - tx).max(60.0);
-        let badge_w = ((banner.badge.chars().count() as f32) * 6.3 + 18.0).clamp(58.0, 132.0);
-
-        // Badge capsule
-        let pill_bg = with_alpha(banner.accent_argb, scale_alpha(if light { 42 } else { 58 }));
-        let pill_txt = with_alpha(
-            if light { 0x00111114 } else { 0x00FFFFFF },
-            scale_alpha(248),
-        );
-        fill_rounded_rect(g, tx, by + 7.5, badge_w, 16.0, 8.0, pill_bg);
-        stroke_rounded_rect(
-            g,
-            tx,
-            by + 7.5,
-            badge_w,
-            16.0,
-            8.0,
-            with_alpha(banner.accent_argb, scale_alpha(130)),
-            0.9,
-        );
-        draw_text_aligned(
-            g,
-            &banner.badge,
-            fonts.badge,
-            pill_txt,
-            RectF { X: tx, Y: by + 7.5, Width: badge_w, Height: 16.0 },
-            1,
-            true,
-        );
-
-        // Title right next to badge
-        let title_x = tx + badge_w + 6.0;
-        let title_w = (bx + bw - 10.0 - title_x).max(0.0);
-        if title_w > 24.0 {
-            let tcol = with_alpha(
-                if light { 0x00111114 } else { 0x00F8FAFC },
-                scale_alpha(252),
-            );
-            draw_text_aligned(
-                g,
-                &banner.title,
-                fonts.banner_title,
-                tcol,
-                RectF { X: title_x, Y: by + 7.0, Width: title_w, Height: 17.0 },
-                0,
-                true,
-            );
-        }
-
-        // Subtitle below
-        let scol = with_alpha(
-            if light { 0x00464852 } else { 0x00CBD5E1 },
-            scale_alpha(235),
+            &banner.title,
+            fonts.banner_title,
+            fade(pal.text_primary),
+            rect(tx + badge_w + 6.0, y + 3.0, avail - badge_w - 6.0, 21.0),
+            false,
         );
         draw_text(
             g,
             &banner.subtitle,
-            fonts.tiny,
-            scol,
-            RectF { X: tx, Y: by + 27.5, Width: avail_w, Height: 14.5 },
+            fonts.sub,
+            fade(pal.text_sec),
+            rect(tx, y + 24.0, avail, 18.0),
             false,
         );
     }
-
-    GdipResetClip(g);
-    stroke_rounded_rect(g, bx, by, bw, bh, 13.0, border, 1.0);
-    GdipDeletePath(cap_path);
+    GdipRestoreGraphics(g, saved);
 }
 
-// ============================================================================
-// Scene Body Renderers
-// ============================================================================
-
-struct Palette {
-    light: bool,
-    text_primary: u32,
-    text_sec: u32,
-    text_muted: u32,
-    divider: u32,
-    tile_bg: u32,
-    tile_border: u32,
-    accent: u32,
-    accent2: u32,
-}
-
-unsafe fn render_standard_body(
+// Standard and Video share the live energy readout. Keep space for the
+// 56 × 32 sprite even when the title is longer than the watt figure.
+unsafe fn render_compact_body(
     g: *mut GpGraphics,
     st: &mut HudWndState,
     data: &HudRenderData,
     pal: &Palette,
     fonts: &HudFonts,
-    y0: f32,
+    y: f32,
 ) {
     let w = st.w_dip as f32;
-    let active_ui = st.awake || st.dragging;
+    let video = data.scene == HudSceneKind::Video;
+    let offset = if video { 1.0 } else { 0.0 };
+    draw_grip(g, 13.0, y + 16.0 - offset, st.awake || st.dragging, pal);
+    draw_micro_actions(g, st, y + 6.0 - offset, data.expanded, true, pal);
 
-    draw_grip_dots(g, 13.0, y0 + 16.0, active_ui, pal.light, pal.accent);
-
-    let usable_right = w - 34.0;
-    let col1_x = mascot::RIGHT + 4.0;
-    let col3_w = (w * 0.215).clamp(74.0, 114.0);
-    let col2_w = (w * 0.2).clamp(68.0, 102.0);
-    let col3_x = usable_right - col3_w;
-    let col2_x = col3_x - col2_w - 8.0;
-    let col1_w = col2_x - col1_x - 8.0;
-
-    draw_text(
+    let x = mascot::RIGHT + 4.0;
+    let space = w - 34.0 - x;
+    let gap = if w < 380.0 { 6.0 } else { 8.0 };
+    let col2_w = (space * 0.29).round();
+    let col3_w = (space * 0.31).round().max(text_width(g, "Tiền hôm nay", fonts.sub) + 2.0);
+    let col1_w = space - col2_w - col3_w - gap * 2.0;
+    let col2_x = x + col1_w + gap;
+    let col3_x = col2_x + col2_w + gap;
+    let header = y + 8.0 - offset;
+    fill_rects(
         g,
-        &fmt_watts_vi(data.wall_watts),
-        if col1_w < 76.0 { fonts.num } else { fonts.watts },
-        pal.text_primary,
-        RectF { X: col1_x, Y: y0 + 10.0, Width: col1_w, Height: 20.0 },
-        false,
+        &[
+            rect(col2_x - gap * 0.5, header + 5.0, 1.0, 26.0),
+            rect(col3_x - gap * 0.5, header + 5.0, 1.0, 26.0),
+        ],
+        pal.divider,
     );
-    let sub_mode = if data.mode_label.is_empty() {
-        "Công suất".to_string()
-    } else if col1_w < 144.0 {
-        data.mode_label.clone()
+
+    let watts = fmt_watts_vi(data.wall_watts);
+    let watts_font = if text_width(g, &watts, fonts.watts) <= col1_w {
+        fonts.watts
     } else {
-        format!("Công suất · {}", data.mode_label)
+        fonts.num
     };
-    draw_text(
-        g,
-        &sub_mode,
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: col1_x, Y: y0 + 30.0, Width: col1_w, Height: 14.0 },
-        false,
-    );
+    draw_text(g, &watts, watts_font, pal.text_primary, rect(x, header, col1_w, 22.0), false);
 
-    let mut div_b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(pal.divider, &mut div_b);
-    GdipFillRectangle(g, div_b as *mut GpBrush, col2_x - 4.0, y0 + 13.0, 1.0, 26.0);
-    GdipFillRectangle(g, div_b as *mut GpBrush, col3_x - 4.0, y0 + 13.0, 1.0, 26.0);
-
-    draw_text(
-        g,
-        &fmt_kwh_vi(data.today_kwh, false),
-        fonts.num,
-        if pal.light { 0xFF0284C7 } else { 0xFF38BDF8 },
-        RectF { X: col2_x, Y: y0 + 12.0, Width: col2_w, Height: 18.0 },
-        true,
-    );
-    draw_text(
-        g,
-        "Hôm nay",
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: col2_x, Y: y0 + 30.0, Width: col2_w, Height: 14.0 },
-        true,
-    );
-
-    draw_text(
-        g,
-        &fmt_vnd_vi(data.today_vnd),
-        fonts.num,
-        if pal.light { 0xFF15803D } else { 0xFF30D158 },
-        RectF { X: col3_x, Y: y0 + 12.0, Width: col3_w, Height: 18.0 },
-        true,
-    );
-    draw_text(
-        g,
-        "Tiền hôm nay",
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: col3_x, Y: y0 + 30.0, Width: col3_w, Height: 14.0 },
-        true,
-    );
-
-    draw_micro_actions_vertical(g, st, y0 + 6.0, data.expanded, active_ui, pal.light, pal.text_sec);
-
-    // Row 2: Monthly Total + Mode Dot
-    let y2 = y0 + 54.0;
-    GdipFillRectangle(g, div_b as *mut GpBrush, 14.0, y2 - 4.0, w - 28.0, 1.0);
-    let mut mode_b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(pal.accent, &mut mode_b);
-    GdipFillEllipse(g, mode_b as *mut GpBrush, 15.0, y2 + 5.5, 6.2, 6.2);
-    GdipDeleteBrush(mode_b as *mut GpBrush);
-
-    draw_text(
-        g,
-        &format!("Tổng {}", data.cycle_label),
-        fonts.row,
-        pal.text_sec,
-        RectF { X: 26.0, Y: y2 + 0.5, Width: (w - 196.0).max(80.0), Height: 17.0 },
-        false,
-    );
-
-    let month_color: u32 = match data.budget_status.as_str() {
-        "exceeded" => if pal.light { 0xFFDC2626 } else { 0xFFFF453A },
-        "warning" => if pal.light { 0xFFC26B00 } else { 0xFFFF9F0A },
-        _ => if pal.light { 0xFF15803D } else { 0xFF30D158 },
-    };
-    let month_right = format!("{} · {}", fmt_kwh_vi(data.month_kwh, false), fmt_vnd_vi(data.month_vnd));
-    draw_text(
-        g,
-        &month_right,
-        fonts.row_bold,
-        month_color,
-        RectF { X: w - 186.0, Y: y2 + 1.0, Width: 172.0, Height: 17.0 },
-        true,
-    );
-
-    // Row 3: Counterfactual Savings Strip with crisp status pill
-    let y3 = y0 + 83.0;
-    GdipFillRectangle(g, div_b as *mut GpBrush, 14.0, y3 - 4.0, w - 28.0, 1.0);
-
-    let green = if pal.light { 0xFF15803D } else { 0xFF30D158 };
-    let mut sb_dot: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(if data.saved_watts_now >= 0.5 { green } else { pal.text_muted }, &mut sb_dot);
-    GdipFillEllipse(g, sb_dot as *mut GpBrush, 15.0, y3 + 6.0, 5.6, 5.6);
-    GdipDeleteBrush(sb_dot as *mut GpBrush);
-
-    draw_text(
-        g,
-        "Tiết kiệm",
-        fonts.row,
-        pal.text_sec,
-        RectF { X: 25.0, Y: y3 + 1.0, Width: 56.0, Height: 16.0 },
-        false,
-    );
-
-    if data.saved_watts_now >= 0.5 {
-        let badge_txt = format!("-{:.0}W", data.saved_watts_now);
-        fill_rounded_rect(g, 83.0, y3 + 1.0, 44.0, 16.0, 8.0, with_alpha(green, if pal.light { 34 } else { 42 }));
-        draw_text_aligned(
-            g,
-            &badge_txt,
-            fonts.badge,
-            green,
-            RectF { X: 83.0, Y: y3 + 1.0, Width: 44.0, Height: 16.0 },
-            1,
-            true,
-        );
-    } else {
-        let lbl = if data.auto_boost_active { "Auto-Boost" } else { data.mode_label.as_str() };
-        let pw = if data.auto_boost_active { 68.0 } else { 54.0 };
-        fill_rounded_rect(g, 83.0, y3 + 1.0, pw, 16.0, 8.0, with_alpha(pal.accent, if pal.light { 26 } else { 36 }));
-        draw_text_aligned(
-            g,
-            lbl,
-            fonts.badge,
-            pal.accent,
-            RectF { X: 83.0, Y: y3 + 1.0, Width: pw, Height: 16.0 },
-            1,
-            true,
-        );
-    }
-
-    let use_month_sav = data.month_saved_kwh > data.today_saved_kwh + 0.005;
-    let disp_kwh = if use_month_sav { data.month_saved_kwh } else { data.today_saved_kwh };
-    let disp_vnd = if use_month_sav { data.month_saved_vnd } else { data.today_saved_vnd };
-    let sav_right = format!("{} · {}", fmt_kwh_vi(disp_kwh, true), fmt_vnd_vi(disp_vnd));
-    draw_text(
-        g,
-        &sav_right,
-        fonts.row_bold,
-        green,
-        RectF { X: w - 186.0, Y: y3 + 1.5, Width: 172.0, Height: 17.0 },
-        true,
-    );
-
-    GdipDeleteBrush(div_b as *mut GpBrush);
-}
-
-unsafe fn render_game_body(
-    g: *mut GpGraphics,
-    st: &mut HudWndState,
-    data: &HudRenderData,
-    pal: &Palette,
-    fonts: &HudFonts,
-    y0: f32,
-) {
-    let w = st.w_dip as f32;
-    let active_ui = st.awake || st.dragging;
-
-    // Header Row: Grip + mascot + GAME MODE pill + active name + spec + actions
-    draw_grip_dots(g, 12.0, y0 + 10.0, active_ui, pal.light, pal.accent);
-
-    let pill_x = mascot::RIGHT + 4.0;
-    let pill_y = y0 + 7.5;
-    let pill_w = if w < 380.0 { 64.0 } else { 70.0 };
-    fill_rounded_gradient_h(g, pill_x, pill_y, pill_w, 19.5, 9.75, pal.accent, pal.accent2);
-    draw_text_aligned(
-        g,
-        "GAME MODE",
-        fonts.badge,
-        0xFFFFFFFF,
-        RectF { X: pill_x, Y: pill_y, Width: pill_w, Height: 19.5 },
-        1,
-        true,
-    );
-
-    draw_micro_actions_horizontal(g, st, y0 + 8.5, data.expanded, active_ui, pal.light, pal.text_sec);
-
-    let spec_txt = if w >= 412.0 && data.refresh_hz >= 48 {
-        format!("{} · {}Hz", data.power_plan_label, data.refresh_hz)
-    } else if data.refresh_hz >= 48 {
-        format!("{}Hz", data.refresh_hz)
-    } else {
-        data.power_plan_label.clone()
-    };
-    let spec_w = if w >= 412.0 {
-        84.0
-    } else if data.refresh_hz >= 48 {
-        34.0
-    } else {
-        66.0
-    };
-    let spec_x = w - 54.0 - spec_w;
-    draw_text_aligned(
-        g,
-        &spec_txt,
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: spec_x, Y: pill_y, Width: spec_w, Height: 19.0 },
-        2,
-        true,
-    );
-
-    let app_x = pill_x + pill_w + 6.0;
-    let app_w = (spec_x - app_x - 6.0).max(40.0);
-    let game_name = if !data.scene_app_name.is_empty() {
-        data.scene_app_name.as_str()
-    } else if !data.top_app_name.is_empty() {
-        data.top_app_name.as_str()
-    } else {
-        "Đang chơi game"
-    };
-    draw_text_aligned(
-        g,
-        game_name,
-        if w < 380.0 { fonts.row } else { fonts.banner_title },
-        pal.text_primary,
-        RectF { X: app_x, Y: pill_y, Width: app_w, Height: 19.0 },
-        0,
-        true,
-    );
-
-    // 3 Frosted Gaming Telemetry Cards: GPU | CPU | PC Power
-    let tile_y = y0 + 37.0;
-    let tile_h = 54.0f32;
-    let gap = 6.0f32;
-    let inner_w = w - 26.0;
-    let tw = (inner_w - gap * 2.0) / 3.0;
-    let tx0 = 13.0f32;
-    let tx1 = tx0 + tw + gap;
-    let tx2 = tx1 + tw + gap;
-
-    let draw_tile_frame = |x: f32, accent_dot: u32| {
-        fill_rounded_rect(g, x, tile_y, tw, tile_h, 10.5, pal.tile_bg);
-        stroke_rounded_rect(g, x, tile_y, tw, tile_h, 10.5, pal.tile_border, 0.9);
-        let mut db: *mut GpSolidFill = null_mut();
-        GdipCreateSolidFill(accent_dot, &mut db);
-        GdipFillEllipse(g, db as *mut GpBrush, x + 8.0, tile_y + 10.0, 5.2, 5.2);
-        GdipDeleteBrush(db as *mut GpBrush);
-    };
-
-    // Card 1: GPU
-    draw_tile_frame(tx0, pal.accent);
-    draw_text(
-        g,
-        "GPU",
-        fonts.badge,
-        pal.text_sec,
-        RectF { X: tx0 + 16.0, Y: tile_y + 6.5, Width: 34.0, Height: 13.0 },
-        false,
-    );
-    let gpu_t_txt = if data.gpu_temp_c > 1.0 {
-        format!("{:.0}°C", data.gpu_temp_c)
-    } else {
-        "—".into()
-    };
-    draw_text(
-        g,
-        &gpu_t_txt,
-        fonts.badge,
-        thermal_color_argb(data.gpu_temp_c, pal.light),
-        RectF { X: tx0 + tw - 44.0, Y: tile_y + 6.5, Width: 36.0, Height: 13.0 },
-        true,
-    );
-    let gpu_val = if tw >= 108.0 {
-        format!("{:.0}% · {:.0}W", data.gpu_util_pct, data.gpu_watts)
-    } else {
-        format!("{:.0}% {:.0}W", data.gpu_util_pct, data.gpu_watts)
-    };
-    draw_text(
-        g,
-        &gpu_val,
-        fonts.tile_val,
-        pal.text_primary,
-        RectF { X: tx0 + 8.0, Y: tile_y + 22.5, Width: tw - 16.0, Height: 16.0 },
-        false,
-    );
-    draw_progress_bar(g, tx0 + 8.0, tile_y + 42.5, tw - 16.0, 3.8, data.gpu_util_pct, pal.accent, pal.accent2, pal.light);
-
-    // Card 2: CPU
-    let cpu_c1 = 0xFF0A84FFu32;
-    let cpu_c2 = 0xFF38BDF8u32;
-    draw_tile_frame(tx1, cpu_c1);
-    draw_text(
-        g,
-        "CPU",
-        fonts.badge,
-        pal.text_sec,
-        RectF { X: tx1 + 16.0, Y: tile_y + 6.5, Width: 34.0, Height: 13.0 },
-        false,
-    );
-    let cpu_t_txt = if data.cpu_temp_c > 1.0 {
-        format!("{:.0}°C", data.cpu_temp_c)
-    } else {
-        "—".into()
-    };
-    draw_text(
-        g,
-        &cpu_t_txt,
-        fonts.badge,
-        thermal_color_argb(data.cpu_temp_c, pal.light),
-        RectF { X: tx1 + tw - 44.0, Y: tile_y + 6.5, Width: 36.0, Height: 13.0 },
-        true,
-    );
-    let cpu_val = if tw >= 108.0 {
-        format!("{:.0}% · {:.0}W", data.cpu_util_pct, data.cpu_watts)
-    } else {
-        format!("{:.0}% {:.0}W", data.cpu_util_pct, data.cpu_watts)
-    };
-    draw_text(
-        g,
-        &cpu_val,
-        fonts.tile_val,
-        pal.text_primary,
-        RectF { X: tx1 + 8.0, Y: tile_y + 22.5, Width: tw - 16.0, Height: 16.0 },
-        false,
-    );
-    draw_progress_bar(g, tx1 + 8.0, tile_y + 42.5, tw - 16.0, 3.8, data.cpu_util_pct, cpu_c1, cpu_c2, pal.light);
-
-    // Card 3: Total PC Watts + Today VND
-    let green = if pal.light { 0xFF15803D } else { 0xFF30D158 };
-    draw_tile_frame(tx2, green);
-    draw_text(
-        g,
-        "TỔNG PC",
-        fonts.badge,
-        pal.text_sec,
-        RectF { X: tx2 + 16.0, Y: tile_y + 6.5, Width: tw - 22.0, Height: 13.0 },
-        false,
-    );
-    draw_text(
-        g,
-        &fmt_watts_vi(data.wall_watts),
-        fonts.num,
-        pal.text_primary,
-        RectF { X: tx2 + 8.0, Y: tile_y + 20.5, Width: tw - 16.0, Height: 18.0 },
-        false,
-    );
-    draw_text(
-        g,
-        &fmt_vnd_vi(data.today_vnd),
-        fonts.sub,
-        green,
-        RectF { X: tx2 + 8.0, Y: tile_y + 37.5, Width: tw - 16.0, Height: 13.0 },
-        false,
-    );
-
-    // Compact Energy & Monthly Cost Footer
-    let yf = y0 + 96.0;
-    let mut div_b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(pal.divider, &mut div_b);
-    GdipFillRectangle(g, div_b as *mut GpBrush, 14.0, yf - 3.0, w - 28.0, 1.0);
-    GdipDeleteBrush(div_b as *mut GpBrush);
-
-    let cyan = if pal.light { 0xFF0284C7 } else { 0xFF38BDF8 };
-    let left_str = if w >= 390.0 {
-        format!("Hôm nay {} · {}", fmt_kwh_vi(data.today_kwh, false), fmt_vnd_vi(data.today_vnd))
-    } else {
-        format!("Nay {} · {}", fmt_kwh_vi(data.today_kwh, false), fmt_vnd_vi(data.today_vnd))
-    };
-    draw_text(
-        g,
-        &left_str,
-        fonts.tiny,
-        cyan,
-        RectF { X: 14.0, Y: yf + 4.0, Width: (w - 28.0) * 0.50, Height: 15.0 },
-        false,
-    );
-
-    let month_color: u32 = match data.budget_status.as_str() {
-        "exceeded" => if pal.light { 0xFFDC2626 } else { 0xFFFF453A },
-        "warning" => if pal.light { 0xFFC26B00 } else { 0xFFFF9F0A },
-        _ => green,
-    };
-    let right_str = format!(
-        "{}: {} · {}",
-        short_cycle_label(&data.cycle_label),
-        fmt_kwh_vi(data.month_kwh, false),
-        fmt_vnd_vi(data.month_vnd)
-    );
-    draw_text(
-        g,
-        &right_str,
-        fonts.tiny,
-        month_color,
-        RectF { X: 14.0 + (w - 28.0) * 0.48, Y: yf + 4.0, Width: (w - 28.0) * 0.52, Height: 15.0 },
-        true,
-    );
-
-    // Subtle secondary status line inside footer (RAM + Auto-Boost indicator)
-    let ram_txt = if data.ram_total_gb > 0.5 {
-        format!("RAM {:.1}/{:.0} GB", data.ram_used_gb, data.ram_total_gb).replace('.', ",")
-    } else {
-        "Hiệu năng tối đa".into()
-    };
-    draw_text(
-        g,
-        &ram_txt,
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: 14.0, Y: yf + 21.0, Width: (w - 28.0) * 0.50, Height: 13.5 },
-        false,
-    );
-    let boost_tag = if data.auto_boost_active {
-        match data.boost_reason.as_deref() {
-            Some(r) if !r.is_empty() => format!("Auto-Boost · {r}"),
-            _ => "Auto-Boost đang bật".to_string(),
+    let mode = if video {
+        if data.auto_boost_active && col1_w < 102.0 {
+            "Video · Boost"
+        } else if data.auto_boost_active {
+            "Video · Auto-Boost"
+        } else if col1_w < 118.0 {
+            "Video"
+        } else {
+            "Video · Toàn màn hình"
         }
-    } else if data.saved_watts_now >= 0.5 {
-        format!("Tiết kiệm -{:.0}W", data.saved_watts_now)
+    } else if data.mode_label.is_empty() {
+        "Công suất"
     } else {
-        format!("Chế độ {}", data.mode_label)
+        data.mode_label.as_str()
     };
-    draw_text(
-        g,
-        &boost_tag,
-        fonts.sub,
-        pal.accent,
-        RectF { X: 14.0 + (w - 28.0) * 0.50, Y: yf + 21.0, Width: (w - 28.0) * 0.50, Height: 13.5 },
-        true,
-    );
-}
-
-unsafe fn render_render_body(
-    g: *mut GpGraphics,
-    st: &mut HudWndState,
-    data: &HudRenderData,
-    pal: &Palette,
-    fonts: &HudFonts,
-    y0: f32,
-) {
-    let w = st.w_dip as f32;
-    let active_ui = st.awake || st.dragging;
-
-    draw_grip_dots(g, 12.0, y0 + 10.0, active_ui, pal.light, pal.accent);
-
-    let pill_x = mascot::RIGHT + 4.0;
-    let pill_y = y0 + 7.5;
-    let pill_w = 54.0f32;
-    fill_rounded_gradient_h(g, pill_x, pill_y, pill_w, 19.5, 9.75, pal.accent, pal.accent2);
-    draw_text_aligned(
-        g,
-        if data.mascot == super::HudMascot::Edit { "EDIT" } else { "RENDER" },
-        fonts.badge,
-        0xFFFFFFFF,
-        RectF { X: pill_x, Y: pill_y, Width: pill_w, Height: 19.5 },
-        1,
-        true,
-    );
-
-    draw_micro_actions_horizontal(g, st, y0 + 8.5, data.expanded, active_ui, pal.light, pal.text_sec);
-
-    let enc_chip = if data.gpu_encode_pct >= 10.0 {
-        format!("ENC {:.0}%", data.gpu_encode_pct)
-    } else {
-        data.power_plan_label.clone()
-    };
-    let chip_w = if data.gpu_encode_pct >= 10.0 { 52.0 } else { 68.0 };
-    let chip_x = w - 54.0 - chip_w;
-    draw_text_aligned(
-        g,
-        &enc_chip,
-        fonts.sub,
-        pal.accent2,
-        RectF { X: chip_x, Y: pill_y, Width: chip_w, Height: 19.0 },
-        2,
-        true,
-    );
-
-    let app_x = pill_x + pill_w + 6.0;
-    let app_w = (chip_x - app_x - 6.0).max(40.0);
-    let app_name = if !data.scene_app_name.is_empty() {
-        data.scene_app_name.as_str()
-    } else if !data.top_app_name.is_empty() {
-        data.top_app_name.as_str()
-    } else {
-        "Tác vụ dựng hình nặng"
-    };
-    draw_text_aligned(
-        g,
-        app_name,
-        if w < 380.0 { fonts.row } else { fonts.banner_title },
-        pal.text_primary,
-        RectF { X: app_x, Y: pill_y, Width: app_w, Height: 19.0 },
-        0,
-        true,
-    );
-
-    // 3 Workstation Telemetry Cards: CPU | GPU | RAM + PC Power
-    let tile_y = y0 + 37.0;
-    let tile_h = 56.0f32;
-    let gap = 6.0f32;
-    let inner_w = w - 26.0;
-    let tw = (inner_w - gap * 2.0) / 3.0;
-    let tx0 = 13.0f32;
-    let tx1 = tx0 + tw + gap;
-    let tx2 = tx1 + tw + gap;
-
-    let draw_tile = |x: f32, dot: u32| {
-        fill_rounded_rect(g, x, tile_y, tw, tile_h, 10.5, pal.tile_bg);
-        stroke_rounded_rect(g, x, tile_y, tw, tile_h, 10.5, pal.tile_border, 0.9);
-        let mut db: *mut GpSolidFill = null_mut();
-        GdipCreateSolidFill(dot, &mut db);
-        GdipFillEllipse(g, db as *mut GpBrush, x + 8.0, tile_y + 10.0, 5.2, 5.2);
-        GdipDeleteBrush(db as *mut GpBrush);
-    };
-
-    // Card 1: CPU
-    draw_tile(tx0, pal.accent);
-    draw_text(
-        g,
-        "CPU",
-        fonts.badge,
-        pal.text_sec,
-        RectF { X: tx0 + 16.0, Y: tile_y + 6.5, Width: 34.0, Height: 13.0 },
-        false,
-    );
-    let cpu_t = if data.cpu_temp_c > 1.0 { format!("{:.0}°C", data.cpu_temp_c) } else { "—".into() };
-    draw_text(
-        g,
-        &cpu_t,
-        fonts.badge,
-        thermal_color_argb(data.cpu_temp_c, pal.light),
-        RectF { X: tx0 + tw - 44.0, Y: tile_y + 6.5, Width: 36.0, Height: 13.0 },
-        true,
-    );
-    let cpu_val = if tw >= 108.0 {
-        format!("{:.0}% · {:.0}W", data.cpu_util_pct, data.cpu_watts)
-    } else {
-        format!("{:.0}% {:.0}W", data.cpu_util_pct, data.cpu_watts)
-    };
-    draw_text(
-        g,
-        &cpu_val,
-        fonts.tile_val,
-        pal.text_primary,
-        RectF { X: tx0 + 8.0, Y: tile_y + 23.0, Width: tw - 16.0, Height: 16.0 },
-        false,
-    );
-    draw_progress_bar(g, tx0 + 8.0, tile_y + 44.0, tw - 16.0, 3.8, data.cpu_util_pct, pal.accent, 0xFF6366F1, pal.light);
-
-    // Card 2: GPU
-    draw_tile(tx1, pal.accent2);
-    draw_text(
-        g,
-        "GPU",
-        fonts.badge,
-        pal.text_sec,
-        RectF { X: tx1 + 16.0, Y: tile_y + 6.5, Width: 34.0, Height: 13.0 },
-        false,
-    );
-    let gpu_t = if data.gpu_temp_c > 1.0 { format!("{:.0}°C", data.gpu_temp_c) } else { "—".into() };
-    draw_text(
-        g,
-        &gpu_t,
-        fonts.badge,
-        thermal_color_argb(data.gpu_temp_c, pal.light),
-        RectF { X: tx1 + tw - 44.0, Y: tile_y + 6.5, Width: 36.0, Height: 13.0 },
-        true,
-    );
-    let gpu_val = if tw >= 108.0 {
-        format!("{:.0}% · {:.0}W", data.gpu_util_pct, data.gpu_watts)
-    } else {
-        format!("{:.0}% {:.0}W", data.gpu_util_pct, data.gpu_watts)
-    };
-    draw_text(
-        g,
-        &gpu_val,
-        fonts.tile_val,
-        pal.text_primary,
-        RectF { X: tx1 + 8.0, Y: tile_y + 23.0, Width: tw - 16.0, Height: 16.0 },
-        false,
-    );
-    draw_progress_bar(g, tx1 + 8.0, tile_y + 44.0, tw - 16.0, 3.8, data.gpu_util_pct, pal.accent2, 0xFF0A84FF, pal.light);
-
-    // Card 3: RAM + Total Wall Watts
-    let green = if pal.light { 0xFF15803D } else { 0xFF30D158 };
-    draw_tile(tx2, green);
-    let ram_pct = if data.ram_total_gb > 0.5 {
-        (data.ram_used_gb / data.ram_total_gb * 100.0).clamp(0.0, 100.0)
+    let icon_width = if text_width(g, mode, fonts.sub) + 13.0 <= col1_w {
+        draw_glyph(g, data.mascot.glyph(), x, header + 26.0, 1.0, pal.accent);
+        13.0
     } else {
         0.0
     };
     draw_text(
         g,
-        "RAM",
-        fonts.badge,
-        pal.text_sec,
-        RectF { X: tx2 + 16.0, Y: tile_y + 6.5, Width: 30.0, Height: 13.0 },
-        false,
-    );
-    let ram_short = if data.ram_total_gb > 0.5 {
-        format!("{:.0}/{:.0}G", data.ram_used_gb, data.ram_total_gb)
-    } else {
-        "—".into()
-    };
-    draw_text(
-        g,
-        &ram_short,
-        fonts.badge,
-        pal.text_muted,
-        RectF { X: tx2 + tw - 54.0, Y: tile_y + 6.5, Width: 46.0, Height: 13.0 },
-        true,
-    );
-    draw_text(
-        g,
-        &fmt_watts_vi(data.wall_watts),
-        fonts.num,
-        pal.text_primary,
-        RectF { X: tx2 + 8.0, Y: tile_y + 21.5, Width: tw - 16.0, Height: 17.5 },
-        false,
-    );
-    draw_progress_bar(g, tx2 + 8.0, tile_y + 44.0, tw - 16.0, 3.8, ram_pct, green, pal.accent2, pal.light);
-
-    // Cost & Session Strip
-    let yf = y0 + 98.0;
-    let mut div_b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(pal.divider, &mut div_b);
-    GdipFillRectangle(g, div_b as *mut GpBrush, 14.0, yf - 3.0, w - 28.0, 1.0);
-    GdipDeleteBrush(div_b as *mut GpBrush);
-
-    let cyan = if pal.light { 0xFF0284C7 } else { 0xFF38BDF8 };
-    draw_text(
-        g,
-        &format!("Hôm nay {} · {}", fmt_kwh_vi(data.today_kwh, false), fmt_vnd_vi(data.today_vnd)),
-        fonts.tiny,
-        cyan,
-        RectF { X: 14.0, Y: yf + 4.0, Width: (w - 28.0) * 0.52, Height: 15.0 },
-        false,
-    );
-
-    let month_color: u32 = match data.budget_status.as_str() {
-        "exceeded" => if pal.light { 0xFFDC2626 } else { 0xFFFF453A },
-        "warning" => if pal.light { 0xFFC26B00 } else { 0xFFFF9F0A },
-        _ => green,
-    };
-    draw_text(
-        g,
-        &format!(
-            "{}: {} · {}",
-            short_cycle_label(&data.cycle_label),
-            fmt_kwh_vi(data.month_kwh, false),
-            fmt_vnd_vi(data.month_vnd)
-        ),
-        fonts.tiny,
-        month_color,
-        RectF { X: 14.0 + (w - 28.0) * 0.48, Y: yf + 4.0, Width: (w - 28.0) * 0.52, Height: 15.0 },
-        true,
-    );
-
-    draw_text(
-        g,
-        "Workstation · Theo dõi tải & chi phí",
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: 14.0, Y: yf + 21.0, Width: (w - 28.0) * 0.62, Height: 13.5 },
-        false,
-    );
-    let right_tag = if data.auto_boost_active {
-        "Auto-Boost Render".to_string()
-    } else {
-        format!("Chế độ {}", data.mode_label)
-    };
-    draw_text(
-        g,
-        &right_tag,
+        mode,
         fonts.sub,
         pal.accent,
-        RectF { X: 14.0 + (w - 28.0) * 0.60, Y: yf + 21.0, Width: (w - 28.0) * 0.40, Height: 13.5 },
-        true,
-    );
-}
-
-unsafe fn render_video_body(
-    g: *mut GpGraphics,
-    st: &mut HudWndState,
-    data: &HudRenderData,
-    pal: &Palette,
-    fonts: &HudFonts,
-    y0: f32,
-) {
-    let w = st.w_dip as f32;
-    let active_ui = st.awake || st.dragging;
-
-    draw_grip_dots(g, 13.0, y0 + 15.0, active_ui, pal.light, pal.accent);
-
-    let usable_right = w - 34.0;
-    let col1_x = mascot::RIGHT + 4.0;
-    let col3_w = (w * 0.215).clamp(74.0, 114.0);
-    let col2_w = (w * 0.2).clamp(68.0, 102.0);
-    let col3_x = usable_right - col3_w;
-    let col2_x = col3_x - col2_w - 8.0;
-    let col1_w = col2_x - col1_x - 8.0;
-
-    draw_text(
-        g,
-        &fmt_watts_vi(data.wall_watts),
-        if col1_w < 76.0 { fonts.num } else { fonts.watts },
-        pal.text_primary,
-        RectF { X: col1_x, Y: y0 + 9.0, Width: col1_w, Height: 20.0 },
+        rect(x + icon_width, header + 21.0, col1_w - icon_width, 19.0),
         false,
     );
-    draw_text(
-        g,
-        if col1_w < 102.0 {
-            if data.auto_boost_active { "Video · Boost" } else { "Video" }
-        } else if data.auto_boost_active {
-            "VIDEO · Auto-Boost"
-        } else {
-            "VIDEO · Toàn màn hình"
-        },
-        fonts.sub,
-        pal.accent,
-        RectF { X: col1_x, Y: y0 + 29.0, Width: col1_w, Height: 14.0 },
-        false,
-    );
+    for (left, width, value, label, color) in [
+        (col2_x, col2_w, fmt_kwh_vi(data.today_kwh, false), "Hôm nay", pal.energy),
+        (col3_x, col3_w, fmt_vnd_vi(data.today_vnd), "Tiền hôm nay", pal.green),
+    ] {
+        let font = if text_width(g, &value, fonts.num) <= width { fonts.num } else { fonts.tile_val };
+        draw_text(g, &value, font, color, rect(left, header, width, 22.0), true);
+        draw_text(g, label, fonts.sub, pal.text_sec, rect(left, header + 21.0, width, 19.0), true);
+    }
 
-    let mut div_b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(pal.divider, &mut div_b);
-    GdipFillRectangle(g, div_b as *mut GpBrush, col2_x - 4.0, y0 + 13.0, 1.0, 24.0);
-    GdipFillRectangle(g, div_b as *mut GpBrush, col3_x - 4.0, y0 + 13.0, 1.0, 24.0);
-
-    draw_text(
+    let y2 = y + 54.0 - offset;
+    let y3 = y + 83.0 - offset;
+    fill_rects(
         g,
-        &fmt_kwh_vi(data.today_kwh, false),
-        fonts.num,
-        if pal.light { 0xFF0284C7 } else { 0xFF38BDF8 },
-        RectF { X: col2_x, Y: y0 + 11.0, Width: col2_w, Height: 18.0 },
-        true,
+        &[rect(14.0, y2 - 4.0, w - 28.0, 1.0), rect(14.0, y3 - 4.0, w - 28.0, 1.0)],
+        pal.divider,
     );
-    draw_text(
-        g,
-        "Hôm nay",
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: col2_x, Y: y0 + 29.0, Width: col2_w, Height: 14.0 },
-        true,
-    );
-
-    let green = if pal.light { 0xFF15803D } else { 0xFF30D158 };
-    draw_text(
-        g,
-        &fmt_vnd_vi(data.today_vnd),
-        fonts.num,
-        green,
-        RectF { X: col3_x, Y: y0 + 11.0, Width: col3_w, Height: 18.0 },
-        true,
-    );
-    draw_text(
-        g,
-        "Tiền hôm nay",
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: col3_x, Y: y0 + 29.0, Width: col3_w, Height: 14.0 },
-        true,
-    );
-
-    draw_micro_actions_vertical(g, st, y0 + 5.0, data.expanded, active_ui, pal.light, pal.text_sec);
-
-    // Compact Row 2: Monthly total + Cinema app
-    let y2 = y0 + 53.0;
-    GdipFillRectangle(g, div_b as *mut GpBrush, 14.0, y2 - 4.0, w - 28.0, 1.0);
+    let month = format!("{} · {}", fmt_kwh_vi(data.month_kwh, false), fmt_vnd_vi(data.month_vnd));
+    let month_w = text_width(g, &month, fonts.row_bold).min(w - 132.0);
+    fill_rects(g, &[rect(15.0, y2 + 7.0, 4.0, 4.0)], pal.accent);
     draw_text(
         g,
         &format!("Tổng {}", data.cycle_label),
         fonts.row,
         pal.text_sec,
-        RectF { X: 14.0, Y: y2 + 1.0, Width: (w - 196.0).max(80.0), Height: 16.0 },
+        rect(25.0, y2, w - 45.0 - month_w, 18.0),
         false,
     );
-    let month_color: u32 = match data.budget_status.as_str() {
-        "exceeded" => if pal.light { 0xFFDC2626 } else { 0xFFFF453A },
-        "warning" => if pal.light { 0xFFC26B00 } else { 0xFFFF9F0A },
-        _ => green,
-    };
-    draw_text(
-        g,
-        &format!("{} · {}", fmt_kwh_vi(data.month_kwh, false), fmt_vnd_vi(data.month_vnd)),
-        fonts.row_bold,
-        month_color,
-        RectF { X: w - 186.0, Y: y2 + 1.0, Width: 172.0, Height: 16.0 },
-        true,
-    );
+    draw_text(g, &month, fonts.row_bold, pal.month, rect(w - 14.0 - month_w, y2, month_w, 18.0), true);
 
-    let y3 = y0 + 78.0;
-    let video_app = if !data.scene_app_name.is_empty() {
-        data.scene_app_name.as_str()
+    if video {
+        let app = if data.scene_app_name.is_empty() { "Video toàn màn hình" } else { &data.scene_app_name };
+        let hz = if data.refresh_hz >= 48 {
+            format!("{} · {} Hz", data.power_plan_label, data.refresh_hz)
+        } else {
+            data.power_plan_label.clone()
+        };
+        let hz_width = text_width(g, &hz, fonts.sub);
+        draw_text(
+            g,
+            &format!("Đang xem · {}", app),
+            fonts.row,
+            pal.text_sec,
+            rect(14.0, y3, w - 36.0 - hz_width, 18.0),
+            false,
+        );
+        draw_text(g, &hz, fonts.sub, pal.accent, rect(w - 14.0 - hz_width, y3, hz_width, 18.0), true);
+        return;
+    }
+
+    let saving = data.saved_watts_now >= 0.5;
+    let (badge, color) = if saving {
+        (format!("-{:.0} W", data.saved_watts_now), pal.green)
+    } else if data.auto_boost_active {
+        ("Auto-Boost".to_string(), pal.accent)
     } else {
-        "Video toàn màn hình"
+        (String::new(), pal.accent)
     };
-    draw_text(
-        g,
-        &format!("Đang xem · {}", video_app),
-        fonts.sub,
-        pal.text_muted,
-        RectF { X: 14.0, Y: y3, Width: (w - 130.0).max(90.0), Height: 14.0 },
-        false,
-    );
-    let right_hz = if data.refresh_hz >= 48 {
-        format!("{} · {}Hz", data.power_plan_label, data.refresh_hz)
+    let label_w = text_width(g, "Tiết kiệm", fonts.row);
+    fill_rects(g, &[rect(15.0, y3 + 7.0, 4.0, 4.0)], color);
+    draw_text(g, "Tiết kiệm", fonts.row, pal.text_sec, rect(25.0, y3, label_w, 18.0), false);
+    let badge_x = 30.0 + label_w;
+    let badge_w = if badge.is_empty() { 0.0 } else { text_width(g, &badge, fonts.badge) + 12.0 };
+    if !badge.is_empty() {
+        draw_badge(g, rect(badge_x, y3, badge_w, 18.0), &badge, fonts.badge, color, 1.0);
+    }
+
+    let (kwh, vnd) = if data.month_saved_kwh > data.today_saved_kwh + 0.005 {
+        (data.month_saved_kwh, data.month_saved_vnd)
+    } else {
+        (data.today_saved_kwh, data.today_saved_vnd)
+    };
+    let value = format!("{} · {}", fmt_kwh_vi(kwh, true), fmt_vnd_vi(vnd));
+    let left = badge_x + badge_w + 6.0;
+    let width = w - 14.0 - left;
+    let font = if text_width(g, &value, fonts.row_bold) <= width { fonts.row_bold } else { fonts.sub };
+    draw_text(g, &value, font, pal.green, rect(left, y3, width, 18.0), true);
+}
+
+unsafe fn render_workload_body(
+    g: *mut GpGraphics,
+    st: &mut HudWndState,
+    data: &HudRenderData,
+    pal: &Palette,
+    fonts: &HudFonts,
+    y: f32,
+) {
+    let w = st.w_dip as f32;
+    let game = data.scene == HudSceneKind::Game;
+    let edit = data.mascot == super::HudMascot::Edit;
+    draw_grip(g, 12.0, y + 10.0, st.awake || st.dragging, pal);
+    draw_micro_actions(g, st, y + 8.5, data.expanded, false, pal);
+
+    let label = if game && w < 380.0 {
+        "Game"
+    } else if game {
+        "Game Mode"
+    } else if edit {
+        "Edit"
+    } else {
+        "Render"
+    };
+    let badge_x = mascot::RIGHT + 4.0;
+    let badge_w = text_width(g, label, fonts.badge) + 12.0;
+    let header = y + 7.0;
+    draw_badge(g, rect(badge_x, header, badge_w, 20.0), label, fonts.badge, pal.accent, 1.0);
+
+    let spec = if game && data.refresh_hz >= 48 {
+        if w >= 412.0 {
+            format!("{} · {} Hz", data.power_plan_label, data.refresh_hz)
+        } else {
+            format!("{} Hz", data.refresh_hz)
+        }
+    } else if !game && data.gpu_encode_pct >= 10.0 {
+        format!("ENC {:.0}%", data.gpu_encode_pct)
     } else {
         data.power_plan_label.clone()
     };
+    let spec_w = text_width(g, &spec, fonts.sub);
+    let spec_x = w - 54.0 - spec_w;
+    draw_text(g, &spec, fonts.sub, pal.text_sec, rect(spec_x, header, spec_w, 20.0), true);
+    let app_x = badge_x + badge_w + 6.0;
+    let name = if !data.scene_app_name.is_empty() {
+        data.scene_app_name.as_str()
+    } else if !data.top_app_name.is_empty() {
+        data.top_app_name.as_str()
+    } else if game {
+        "Đang chơi game"
+    } else if edit {
+        "Dựng video"
+    } else {
+        "Tác vụ dựng hình nặng"
+    };
     draw_text(
         g,
-        &right_hz,
-        fonts.sub,
-        pal.accent,
-        RectF { X: w - 124.0, Y: y3, Width: 110.0, Height: 14.0 },
-        true,
+        name,
+        if w < 380.0 { fonts.sub } else { fonts.row },
+        pal.text_primary,
+        rect(app_x, header, spec_x - app_x - 4.0, 20.0),
+        false,
     );
 
-    GdipDeleteBrush(div_b as *mut GpBrush);
+    // Game prioritizes GPU. Render and Edit prioritize CPU and show RAM load.
+    let tile_y = y + 37.0;
+    let tile_h = if game { 54.0 } else { 56.0 };
+    let tw = (w - 38.0) / 3.0;
+    let cpu = ("CPU", data.cpu_util_pct, data.cpu_watts, data.cpu_temp_c);
+    let gpu = ("GPU", data.gpu_util_pct, data.gpu_watts, data.gpu_temp_c);
+    let metrics = if game { [gpu, cpu] } else { [cpu, gpu] };
+    for (i, (name, utilization, watts, temp)) in metrics.into_iter().enumerate() {
+        let left = (13.0 + i as f32 * (tw + 6.0)).round();
+        let right = (13.0 + i as f32 * (tw + 6.0) + tw).round();
+        let width = right - left;
+        let color = if i == 0 { pal.accent } else { pal.energy };
+        fill_plate(g, rect(left, tile_y, width, tile_h), pal.tile_bg);
+        fill_rects(g, &[rect(left + 8.0, tile_y + 12.0, 4.0, 4.0)], color);
+        let temp_text = if temp > 1.0 { format!("{:.0}°C", temp) } else { "—".into() };
+        draw_text(g, name, fonts.badge, pal.text_sec, rect(left + 16.0, tile_y + 5.0, 34.0, 17.0), false);
+        draw_text(
+            g,
+            &temp_text,
+            fonts.badge,
+            thermal_color_argb(temp, pal.light),
+            rect(right - 48.0, tile_y + 5.0, 40.0, 17.0),
+            true,
+        );
+        let value = if width >= 108.0 {
+            format!("{:.0}% · {:.0} W", utilization, watts)
+        } else {
+            format!("{:.0}% {:.0}W", utilization, watts)
+        };
+        draw_text(
+            g,
+            &value,
+            fonts.tile_val,
+            pal.text_primary,
+            rect(left + 8.0, tile_y + 21.0, width - 16.0, 19.0),
+            false,
+        );
+        draw_meter(
+            g,
+            rect(left + 8.0, tile_y + tile_h - 11.0, width - 16.0, 4.0),
+            (utilization / 100.0) as f32,
+            color,
+            pal.divider,
+            false,
+        );
+    }
+
+    let left = (w - 13.0 - tw).round();
+    let width = w - 13.0 - left;
+    fill_plate(g, rect(left, tile_y, width, tile_h), pal.tile_bg);
+    fill_rects(g, &[rect(left + 8.0, tile_y + 12.0, 4.0, 4.0)], pal.green);
+    draw_text(
+        g,
+        if game { "Tổng PC" } else { "RAM" },
+        fonts.badge,
+        pal.text_sec,
+        rect(left + 16.0, tile_y + 5.0, width - 24.0, 17.0),
+        false,
+    );
+    draw_text(
+        g,
+        &if game { fmt_watts_vi(data.wall_watts) } else if data.ram_total_gb > 0.5 {
+            format!("{:.1} GB", data.ram_used_gb).replace('.', ",")
+        } else { "—".into() },
+        fonts.num,
+        pal.text_primary,
+        rect(left + 8.0, tile_y + 20.0, width - 16.0, 19.0),
+        false,
+    );
+    if game {
+        draw_text(
+            g,
+            &fmt_vnd_vi(data.today_vnd),
+            fonts.sub,
+            pal.green,
+            rect(left + 8.0, tile_y + 36.0, width - 16.0, 16.0),
+            false,
+        );
+    } else {
+        let ram = if data.ram_total_gb > 0.5 {
+            format!("{:.0}%", data.ram_used_gb * 100.0 / data.ram_total_gb)
+        } else {
+            "—".into()
+        };
+        draw_text(
+            g,
+            &ram,
+            fonts.sub,
+            pal.text_sec,
+            rect(left + 47.0, tile_y + 5.0, width - 55.0, 17.0),
+            true,
+        );
+        let load = if data.ram_total_gb > 0.5 { data.ram_used_gb / data.ram_total_gb } else { 0.0 };
+        draw_meter(
+            g,
+            rect(left + 8.0, tile_y + tile_h - 11.0, width - 16.0, 4.0),
+            load as f32,
+            pal.green,
+            pal.divider,
+            false,
+        );
+    }
+
+    let footer = tile_y + tile_h + 5.0;
+    fill_rects(g, &[rect(14.0, footer - 2.0, w - 28.0, 1.0)], pal.divider);
+    let today = format!("Hôm nay {} · {}", fmt_kwh_vi(data.today_kwh, false), fmt_vnd_vi(data.today_vnd));
+    let month = format!(
+        "{}: {} · {}",
+        short_cycle_label(&data.cycle_label),
+        fmt_kwh_vi(data.month_kwh, false),
+        fmt_vnd_vi(data.month_vnd),
+    );
+    let energy_w = w - 34.0;
+    let month_w = text_width(g, &month, fonts.sub).min(energy_w * 0.56);
+    let today_w = energy_w - month_w;
+    let font = if text_width(g, &today, fonts.sub) <= today_w { fonts.sub } else { fonts.tiny };
+    draw_text(g, &today, font, pal.energy, rect(14.0, footer + 2.0, today_w, 18.0), false);
+    draw_text(g, &month, font, pal.month, rect(w - 14.0 - month_w, footer + 2.0, month_w, 18.0), true);
+
+    let status = if game && data.ram_total_gb > 0.5 {
+        format!("RAM {:.1}/{:.0} GB", data.ram_used_gb, data.ram_total_gb).replace('.', ",")
+    } else if game {
+        "Tải CPU và GPU".to_string()
+    } else {
+        format!("Tổng PC · {}", fmt_watts_vi(data.wall_watts))
+    };
+    let boost = if data.auto_boost_active {
+        if game {
+            match data.boost_reason.as_deref() {
+                Some(r) if !r.is_empty() => format!("Auto-Boost · {r}"),
+                _ => "Auto-Boost đang bật".to_string(),
+            }
+        } else {
+            if edit { "Auto-Boost · Dựng video" } else { "Auto-Boost · Render" }.to_string()
+        }
+    } else if game && data.saved_watts_now >= 0.5 {
+        format!("Tiết kiệm -{:.0}W", data.saved_watts_now)
+    } else {
+        format!("Chế độ {}", data.mode_label)
+    };
+    let right_w = text_width(g, &boost, fonts.sub).min(energy_w * 0.56);
+    draw_text(g, &status, fonts.sub, pal.text_sec, rect(14.0, footer + 21.0, energy_w - right_w, 18.0), false);
+    draw_text(g, &boost, fonts.sub, pal.accent, rect(w - 14.0 - right_w, footer + 21.0, right_w, 18.0), true);
 }
 
 unsafe fn render_expanded_drawer(
@@ -2395,73 +1729,53 @@ unsafe fn render_expanded_drawer(
     data: &HudRenderData,
     pal: &Palette,
     fonts: &HudFonts,
-    y_exp: f32,
+    y: f32,
 ) {
-    let mut div_b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(pal.divider, &mut div_b);
-    GdipFillRectangle(g, div_b as *mut GpBrush, 14.0, y_exp - 4.0, w - 28.0, 1.0);
-
-    let bar_x = 14.0f32;
     let bar_w = w - 28.0;
-    let tot = data.wall_watts.max(1.0);
-    let segs = [
-        (data.cat_compute, 0xFF0A84FFu32, "CPU/GPU"),
-        (data.cat_display, 0xFF38BDF8u32, "Màn hình"),
-        (data.cat_peripheral, 0xFFFF9F0Au32, "Ngoại vi"),
-        (data.cat_system, 0xFF8B5CF6u32, "PSU/Khác"),
+    let total = data.wall_watts.max(1.0);
+    let segments = [
+        (data.cat_compute, pal.energy, "CPU/GPU"),
+        (data.cat_display, if pal.light { 0xFF00717A } else { 0xFF55DBE2 }, "Màn hình"),
+        (data.cat_peripheral, if pal.light { 0xFF975000 } else { 0xFFFFD173 }, "Ngoại vi"),
+        (data.cat_system, if pal.light { 0xFF6C3EC1 } else { 0xFFBF99FF }, "PSU/Khác"),
     ];
-
-    // Clipped rounded stacked bar
-    let bar_path = create_rounded_rect_path(bar_x, y_exp + 2.0, bar_w, 6.0, 3.0);
-    GdipSetClipPath(g, bar_path, CombineModeReplace);
-    let mut cx = bar_x;
-    for (sw, col, _) in segs {
-        let frac = (sw / tot).clamp(0.0, 1.0) as f32;
-        let seg_w = (bar_w * frac).max(2.0);
-        let mut sb: *mut GpSolidFill = null_mut();
-        GdipCreateSolidFill(col, &mut sb);
-        GdipFillRectangle(g, sb as *mut GpBrush, cx, y_exp + 2.0, (seg_w - 1.5).max(1.0), 6.0);
-        GdipDeleteBrush(sb as *mut GpBrush);
-        cx += seg_w;
-    }
-    GdipResetClip(g);
-    GdipDeletePath(bar_path);
-
+    fill_rects(
+        g,
+        &[
+            rect(14.0, y - 4.0, bar_w, 1.0),
+            rect(14.0, y + 2.0, bar_w, 6.0),
+            rect(14.0, y + 48.0, bar_w, 1.0),
+        ],
+        pal.divider,
+    );
     let col_w = bar_w / 4.0;
-    for (i, (sw, col, lbl)) in segs.iter().enumerate() {
-        let x0 = bar_x + (i as f32) * col_w;
+    let mut cursor = 14.0;
+    for (i, (watts, color, label)) in segments.into_iter().enumerate() {
+        let end = (cursor + bar_w * (watts / total).clamp(0.0, 1.0) as f32).min(w - 14.0);
+        let width = end.round() - cursor.round();
+        if width >= 1.0 {
+            fill_rects(g, &[rect(cursor.round(), y + 2.0, (width - 1.0).max(1.0), 6.0)], color);
+        }
+        cursor = end;
+        let x = 14.0 + i as f32 * col_w;
+        draw_text(g, label, fonts.sub, color, rect(x, y + 10.0, col_w, 18.0), false);
         draw_text(
             g,
-            lbl,
-            fonts.tiny,
-            *col,
-            RectF { X: x0, Y: y_exp + 13.0, Width: col_w, Height: 14.0 },
-            false,
-        );
-        draw_text(
-            g,
-            &format!("{:.0}W", sw),
+            &format!("{:.0} W", watts),
             fonts.row_bold,
             pal.text_primary,
-            RectF { X: x0, Y: y_exp + 27.0, Width: col_w, Height: 16.0 },
+            rect(x, y + 27.0, col_w, 18.0),
             false,
         );
     }
 
-    GdipFillRectangle(g, div_b as *mut GpBrush, 14.0, y_exp + 48.0, bar_w, 1.0);
-    GdipDeleteBrush(div_b as *mut GpBrush);
-
-    let top_lbl = if data.top_app_name.is_empty() {
-        "Top app: —".to_string()
-    } else {
-        format!("Top app: {}", data.top_app_name)
-    };
+    let name = if data.top_app_name.is_empty() { "—" } else { &data.top_app_name };
     draw_text(
         g,
-        &top_lbl,
-        fonts.tiny,
+        &format!("Top app: {}", name),
+        fonts.sub,
         pal.text_sec,
-        RectF { X: 14.0, Y: y_exp + 53.0, Width: bar_w - 76.0, Height: 15.0 },
+        rect(14.0, y + 51.0, bar_w - 80.0, 18.0),
         false,
     );
     if data.top_app_watts > 0.05 {
@@ -2470,34 +1784,23 @@ unsafe fn render_expanded_drawer(
             &fmt_watts_vi(data.top_app_watts),
             fonts.row_bold,
             pal.text_primary,
-            RectF { X: w - 86.0, Y: y_exp + 52.0, Width: 72.0, Height: 15.0 },
+            rect(w - 90.0, y + 51.0, 76.0, 18.0),
             true,
         );
     }
 
-    let base_lbl = format!("Nếu không setup: {}", fmt_watts_vi(data.baseline_wall_watts));
-    draw_text(
-        g,
-        &base_lbl,
-        fonts.tiny,
-        pal.text_muted,
-        RectF { X: 14.0, Y: y_exp + 71.0, Width: (bar_w * 0.48).max(120.0), Height: 14.0 },
-        false,
-    );
-    let green = if pal.light { 0xFF15803D } else { 0xFF30D158 };
-    let sav_detail = format!(
+    let label = if w < 390.0 { "Mức gốc" } else { "Nếu không setup" };
+    let baseline = format!("{}: {}", label, fmt_watts_vi(data.baseline_wall_watts));
+    let detail = format!(
         "Hôm nay -{} · Tháng -{}",
         fmt_kwh_vi(data.today_saved_kwh, true),
-        fmt_vnd_vi(data.month_saved_vnd)
+        fmt_vnd_vi(data.month_saved_vnd),
     );
-    draw_text(
-        g,
-        &sav_detail,
-        fonts.tiny,
-        green,
-        RectF { X: 14.0 + bar_w * 0.45, Y: y_exp + 71.0, Width: bar_w * 0.55, Height: 14.0 },
-        true,
-    );
+    let base_w = text_width(g, &baseline, fonts.sub);
+    let width = bar_w - base_w - 6.0;
+    let font = if text_width(g, &detail, fonts.sub) <= width { fonts.sub } else { fonts.tiny };
+    draw_text(g, &baseline, fonts.sub, pal.text_sec, rect(14.0, y + 70.0, base_w, 17.0), false);
+    draw_text(g, &detail, font, pal.green, rect(w - 14.0 - width, y + 70.0, width, 17.0), true);
 }
 
 // ============================================================================
@@ -2552,29 +1855,50 @@ impl Surface {
         })
     }
 
-    unsafe fn draw_mascot(&mut self, clock: &mascot::Clock, now: Instant) {
+    unsafe fn draw_mascot(&mut self, clock: &mascot::Clock, now: Instant) -> bool {
         let _ = GdiFlush();
         let pixels = std::slice::from_raw_parts_mut(
             self.bits,
             self.width as usize * self.height as usize * 4,
         );
-        self.sprite.draw(pixels, clock, now);
+        self.sprite.draw(pixels, clock, now)
     }
 
-    unsafe fn present(&self, hwnd: HWND, x: i32, y: i32, opacity: f32) {
+    unsafe fn present(&self, hwnd: HWND, x: i32, y: i32, opacity: f32, dirty: Option<RECT>) {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
             SourceConstantAlpha: (opacity.clamp(0.15, 1.0) * 255.0).round() as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        let dest = POINT { x, y };
+        let size = SIZE { cx: self.width, cy: self.height };
+        let origin = POINT::default();
+        if let Some(bounds) = dirty {
+            // Keep the original window geometry and dimming. Only submit the
+            // sprite's physical pixels between full telemetry paints.
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                pptDst: &dest,
+                psize: &size,
+                hdcSrc: self.dc,
+                pptSrc: &origin,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &bounds,
+                ..Default::default()
+            };
+            if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
+                return;
+            }
+        }
         let _ = UpdateLayeredWindow(
             hwnd,
             HDC::default(),
-            Some(&POINT { x, y }),
-            Some(&SIZE { cx: self.width, cy: self.height }),
+            Some(&dest),
+            Some(&size),
             self.dc,
-            Some(&POINT::default()),
+            Some(&origin),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
@@ -2599,7 +1923,7 @@ unsafe fn render_hud(hwnd: HWND, st: &mut HudWndState) {
     if data.visible {
         paint_hud(st, &data, now);
         if let Some(surface) = &st.surface {
-            surface.present(hwnd, st.x, st.y, st.cur_opacity);
+            surface.present(hwnd, st.x, st.y, st.cur_opacity, None);
         }
     }
 }
@@ -2608,7 +1932,7 @@ unsafe fn paint_hud(st: &mut HudWndState, data: &HudRenderData, now: Instant) {
     let banner_state = st.banner_metrics(now);
     let banner_h = banner_state
         .as_ref()
-        .map(|(hf, _, _, _, _)| (BANNER_FULL_H_DIP * hf).max(0.0))
+        .map(|(hf, _, _)| (BANNER_FULL_H_DIP * hf).max(0.0))
         .unwrap_or(0.0);
 
     let scene_slide_y = st
@@ -2637,137 +1961,50 @@ unsafe fn paint_hud(st: &mut HudWndState, data: &HudRenderData, now: Instant) {
     if GdipCreateFromHDC(surface.dc, &mut g) != GdipOk || g.is_null() {
         return;
     }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetSmoothingMode(g, SmoothingModeNone);
     GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
     GdipGraphicsClear(g, 0x00000000);
     GdipScaleWorldTransform(g, st.scale, st.scale, MatrixOrderPrepend);
 
-    let is_light = data.light_theme;
-    let active_ui = st.awake || st.dragging;
-    let accent = st.cur_accent;
-    let accent2 = st.cur_accent2;
-
-    let pad = 3.5f32;
+    let pal = Palette::new(data);
+    let pad = 3.0;
     let wf = w as f32;
     let hf = h as f32;
     let pw = wf - pad * 2.0;
     let ph = hf - pad * 2.0;
-
-    // Soft layered outer shadow rings for depth
-    fill_rounded_rect(g, pad - 1.5, pad + 0.5, pw + 3.0, ph + 2.5, 19.0, if is_light { 0x16000000 } else { 0x26000000 });
-    fill_rounded_rect(g, pad - 0.5, pad + 0.5, pw + 1.0, ph + 1.0, 18.0, if is_light { 0x1C000000 } else { 0x36000000 });
-
-    // Scene-tailored glass surface gradient
-    let (bg_top, bg_bot) = match (data.scene, is_light) {
-        (HudSceneKind::Game, false) => (0xF7181217, 0xF70B090E),
-        (HudSceneKind::Game, true) => (0xF7FFFBF7, 0xF7F7EFE8),
-        (HudSceneKind::Render, false) => (0xF7131424, 0xF70A0B14),
-        (HudSceneKind::Render, true) => (0xF7FAF9FF, 0xF7EFEBF9),
-        (HudSceneKind::Video, false) => (0xF60E151E, 0xF6080C12),
-        (HudSceneKind::Video, true) => (0xF7F7FCFF, 0xF7EBF4FA),
-        (HudSceneKind::Standard, false) => (0xF7141620, 0xF70C0D13),
-        (HudSceneKind::Standard, true) => (0xF7FFFFFF, 0xF7F2F4FA),
-    };
-
-    let pill_path = create_rounded_rect_path(pad, pad, pw, ph, 17.5);
-    fill_rounded_gradient_v(g, pad, pad, pw, ph, 17.5, bg_top, bg_bot);
-
-    // Clip interior chrome, glows, banner, and body cleanly inside outer glass pill
-    GdipSetClipPath(g, pill_path, CombineModeReplace);
-
-    // Ambient top accent glow (stronger during Game/Render/Banner)
-    let glow_alpha: u8 = if banner_state.is_some() {
-        if is_light { 24 } else { 42 }
-    } else if data.scene != HudSceneKind::Standard {
-        if is_light { 18 } else { 32 }
-    } else if is_light {
-        10
+    let keyline = if st.awake || st.dragging {
+        st.cur_accent
+    } else if pal.light {
+        0xFF9CACBF
     } else {
-        18
+        0xFF45576E
     };
-    let glow_rect = RectF { X: pad, Y: pad, Width: pw, Height: 42.0 };
-    let mut gbr: *mut GpLineGradient = null_mut();
-    GdipCreateLineBrushFromRect(
-        &glow_rect,
-        with_alpha(accent, glow_alpha),
-        with_alpha(accent, 0),
-        LinearGradientModeVertical,
-        WrapModeTileFlipXY,
-        &mut gbr,
-    );
-    GdipFillRectangle(g, gbr as *mut GpBrush, pad, pad, pw, 42.0);
-    GdipDeleteBrush(gbr as *mut GpBrush);
+    let outer = stepped_path(rect(pad, pad, pw, ph), true);
+    fill_shape(g, outer, keyline);
+    GdipDeletePath(outer);
+    let inner = stepped_path(rect(pad + 1.0, pad + 1.0, pw - 2.0, ph - 2.0), true);
+    fill_shape(g, inner, if pal.light { 0xFFF8FAFC } else { 0xFF101826 });
+    GdipSetClipPath(g, inner, CombineModeReplace);
+    GdipDeletePath(inner);
 
-    // Sleek top energy blade (signature mode indicator)
-    let blade_w = if data.scene != HudSceneKind::Standard || banner_state.is_some() {
-        (pw * 0.56).min(240.0)
-    } else {
-        (pw * 0.30).min(130.0)
-    };
-    let blade_alpha: u8 = if banner_state.is_some() || data.scene != HudSceneKind::Standard {
-        220
-    } else if active_ui {
-        195
-    } else {
-        115
-    };
-    fill_rounded_gradient_h(
+    fill_rects(
         g,
-        pad + (pw - blade_w) * 0.5,
-        pad + 0.5,
-        blade_w,
-        2.3,
-        1.2,
-        with_alpha(accent, blade_alpha),
-        with_alpha(accent2, blade_alpha),
+        &[rect(16.0, 5.0, 3.0, 3.0), rect(21.0, 5.0, 3.0, 3.0), rect(26.0, 5.0, 3.0, 3.0)],
+        st.cur_accent,
     );
-
-    // Specular inner top glass rim highlight
-    let mut spec_pen: *mut GpPen = null_mut();
-    GdipCreatePen1(if is_light { 0xC0FFFFFF } else { 0x24FFFFFF }, 1.0, UnitPixel, &mut spec_pen);
-    GdipDrawLine(g, spec_pen, pad + 18.0, pad + 1.0, pad + pw - 18.0, pad + 1.0);
-    GdipDeletePen(spec_pen);
 
     let fonts = HudFonts::create();
-
-    // Dynamic Island notification strip (animates height 0 -> 56 -> 0 at top of HUD)
-    if let Some((_, content_alpha, rem, shimmer, ref banner)) = banner_state {
-        if banner_h > 4.0 {
-            draw_dynamic_island_banner(
-                g,
-                wf,
-                pad,
-                banner_h,
-                content_alpha,
-                rem,
-                shimmer,
-                banner,
-                is_light,
-                &fonts,
-            );
-            // Re-apply outer glass pill clip after inner banner clip reset
-            GdipSetClipPath(g, pill_path, CombineModeReplace);
-        }
+    if let (Some((_, alpha, remaining)), Some(banner)) = (banner_state, &st.active_banner) {
+        draw_banner(g, wf, pad, banner_h, alpha, remaining, banner, data, &pal, &fonts);
     }
-
-    let pal = Palette {
-        light: is_light,
-        text_primary: if is_light { 0xFF111114 } else { 0xFFF5F7FA },
-        text_sec: if is_light { 0xFF565966 } else { 0xFFA1A6B5 },
-        text_muted: if is_light { 0xFF6E7180 } else { 0xFF888D9C },
-        divider: if is_light { 0x16000000 } else { 0x1AFFFFFF },
-        tile_bg: if is_light { 0x0C000000 } else { 0x12FFFFFF },
-        tile_border: if is_light { 0x16000000 } else { 0x1AFFFFFF },
-        accent,
-        accent2,
-    };
-
-    let y_body = pad + banner_h + scene_slide_y;
+    let y_body = (pad + banner_h + scene_slide_y).round();
     match data.scene {
-        HudSceneKind::Standard => render_standard_body(g, st, data, &pal, &fonts, y_body),
-        HudSceneKind::Game => render_game_body(g, st, data, &pal, &fonts, y_body),
-        HudSceneKind::Render => render_render_body(g, st, data, &pal, &fonts, y_body),
-        HudSceneKind::Video => render_video_body(g, st, data, &pal, &fonts, y_body),
+        HudSceneKind::Standard | HudSceneKind::Video => {
+            render_compact_body(g, st, data, &pal, &fonts, y_body);
+        }
+        HudSceneKind::Game | HudSceneKind::Render => {
+            render_workload_body(g, st, data, &pal, &fonts, y_body);
+        }
     }
 
     if data.expanded {
@@ -2780,26 +2017,10 @@ unsafe fn paint_hud(st: &mut HudWndState, data: &HudRenderData, now: Instant) {
         let y_exp = y_body + exp_offset;
         if y_exp + 20.0 < hf {
             render_expanded_drawer(g, wf, data, &pal, &fonts, y_exp);
-            GdipSetClipPath(g, pill_path, CombineModeReplace);
         }
     }
 
     GdipResetClip(g);
-
-    // Outer glass rim border (accent-tinted during active/Game/Render/Banner)
-    let border_argb: u32 = if active_ui {
-        with_alpha(accent, 195)
-    } else if banner_state.is_some() {
-        with_alpha(accent, 165)
-    } else if data.scene != HudSceneKind::Standard {
-        with_alpha(accent, if is_light { 115 } else { 130 })
-    } else if is_light {
-        0x2C111114
-    } else {
-        0x2CFFFFFF
-    };
-    stroke_rounded_rect(g, pad, pad, pw, ph, 17.5, border_argb, 1.15);
-    GdipDeletePath(pill_path);
 
     fonts.destroy();
     GdipDeleteGraphics(g);
@@ -2844,15 +2065,17 @@ mod tests {
             ] {
                 for (width, scale, expanded, light_theme) in [
                     (340, 1.0, false, false),
+                    (340, 1.0, false, true),
                     (412, 1.25, true, true),
+                    (412, 1.0, true, false),
                     (540, 1.0, true, false),
+                    (540, 1.0, true, true),
                 ] {
                     let data = HudRenderData {
                         scene,
                         scene_app_name: app.into(),
                         mascot: HudMascot::for_scene(scene, mode, app),
                         mode_label: crate::automation::get_mode_meta(mode).name.to_string(),
-                        mode_accent_argb: crate::hud::scene::mode_accent_argb(mode),
                         width,
                         expanded,
                         light_theme,
@@ -2916,11 +2139,22 @@ mod tests {
                             }
                         }
                     }
-                    let name = format!("{:?}-{width}.png", data.mascot).to_lowercase();
+                    let theme = if light_theme { "light" } else { "dark" };
+                    let name = format!("{:?}-{width}-{theme}.png", data.mascot).to_lowercase();
                     let file = std::fs::File::create(output.join(name)).unwrap();
                     let mut encoder = png::Encoder::new(file, surface.width as u32, surface.height as u32);
                     encoder.set_color(png::ColorType::Rgba);
                     encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
+                    if width == 340 && !light_theme {
+                        // Raw DIB strip for reviewing every native frame at its real cadence.
+                        use std::io::Write;
+                        let name = format!("{:?}-{width}.bgra", data.mascot).to_lowercase();
+                        let mut frames = std::fs::File::create(output.join(name)).unwrap();
+                        for i in 0..12 {
+                            surface.draw_mascot(&st.mascot, now + Duration::from_millis(data.mascot.frame_ms() * i));
+                            frames.write_all(std::slice::from_raw_parts(surface.bits, rgba.len())).unwrap();
+                        }
+                    }
                 }
             }
             GdiplusShutdown(token);
@@ -2928,37 +2162,78 @@ mod tests {
     }
 
     #[test]
-    fn mascot_pauses_at_idle_and_animates_during_interaction_or_transitions() {
-        let data = HudRenderData {
-            visible: true,
-            ..Default::default()
+    fn banner_paints_only_on_transitions_or_countdown_boundaries() {
+        let mut data = HudRenderData { visible: true, ..Default::default() };
+        let shared = Arc::new(Mutex::new(data.clone()));
+        let mut st = HudWndState::new(shared, Arc::new(|_| {}), &data, 1.0, 0, 0);
+        let now = Instant::now();
+        let mut tracker = crate::hud::HudSceneTracker::new();
+        tracker.preview_power_art("eco", 0);
+        data.banner = tracker.latest_banner().cloned();
+        data.mascot = HudMascot::Eco;
+        st.client_animations = true;
+        st.sync_from_data(&data, now);
+        let mut t = 0;
+        let mut paints = 0;
+        loop {
+            let at = now + Duration::from_millis(t);
+            st.step_animations(&data, at);
+            let delay = st.next_paint_ms(&data, at);
+            if delay == 0 { break; }
+            t += u64::from(delay);
+            paints += 1;
+            assert!(t < 11_000);
+        }
+        assert!(t >= 10_000 && paints < 120);
+        assert_eq!(st.mascot_interval_ms(&data), HudMascot::Eco.frame_ms());
+        println!("10s preview: {paints} full timer paints, fixed 16ms: {}", t.div_ceil(16));
+
+        st.client_animations = false;
+        tracker.preview_power_art("freedom", 0);
+        data.banner = tracker.latest_banner().cloned();
+        st.sync_from_data(&data, now);
+        st.step_animations(&data, now);
+        assert_eq!(st.next_paint_ms(&data, now), 10_000);
+        assert_eq!(st.mascot_interval_ms(&data), 0);
+        let end = now + Duration::from_secs(10);
+        st.step_animations(&data, end);
+        assert_eq!(st.next_paint_ms(&data, end), 0);
+        assert!(st.active_banner.is_none());
+    }
+
+    #[test]
+    fn visible_mascot_keeps_looping_without_the_full_window_timer() {
+        let mut data = HudRenderData {
+            scene: HudSceneKind::Render, mascot: HudMascot::Edit, ..Default::default()
         };
         let shared = Arc::new(Mutex::new(data.clone()));
         let mut st = HudWndState::new(shared, Arc::new(|_| {}), &data, 1.0, 0, 0);
         st.client_animations = true;
-        let now = Instant::now();
-
-        // Settled idle HUD -> mascot rests at frame 0 (no idle timer)
-        assert!(!st.mascot_should_animate(&data, now));
-
-        // User wakes HUD (Alt+Click / interaction) -> animates
-        st.awake = true;
-        assert!(st.mascot_should_animate(&data, now));
-        st.awake = false;
-
-        // Dragging -> animates
-        st.dragging = true;
-        assert!(st.mascot_should_animate(&data, now));
-        st.dragging = false;
-
-        // Scene transition -> animates until transition finishes
-        st.scene_transition_started = Some(now);
-        assert!(st.mascot_should_animate(&data, now));
-        st.scene_transition_started = None;
-
-        // Reduced motion / animations disabled -> never animates
+        let start = Instant::now();
+        for activity in [HudMascot::Edit, HudMascot::Render, HudMascot::Game,
+            HudMascot::Video, HudMascot::Balanced, HudMascot::Freedom, HudMascot::Eco, HudMascot::Ultra]
+        {
+            data.mascot = activity;
+            st.sync_from_data(&data, start);
+            st.cur_accent = activity.accent(data.light_theme);
+            let ms = st.mascot_interval_ms(&data);
+            assert_eq!(ms, activity.frame_ms());
+            assert!(st.mascot.set(activity.row(), ms, start));
+            for t in [1500, 10_500, 30_000, 60_500] {
+                let now = start + Duration::from_millis(t);
+                st.sync_from_data(&data, now);
+                assert_eq!(st.next_paint_ms(&data, now), 0);
+                let interval = st.mascot_interval_ms(&data);
+                assert!(!st.mascot.set(activity.row(), interval, now));
+                assert_eq!(st.mascot.frame(now), (t / ms % 12) as usize);
+                assert_ne!(st.mascot.frame(now), st.mascot.frame(now + Duration::from_millis(ms)));
+            }
+        }
+        data.visible = false;
+        assert_eq!(st.mascot_interval_ms(&data), 0);
+        data.visible = true;
         st.client_animations = false;
         st.awake = true;
-        assert!(!st.mascot_should_animate(&data, now));
+        assert_eq!(st.mascot_interval_ms(&data), 0);
     }
 }

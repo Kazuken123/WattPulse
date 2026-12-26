@@ -44,7 +44,6 @@ pub struct HudRenderData {
     pub month_kwh: f64,
     pub month_vnd: f64,
     pub cycle_label: String,
-    pub mode_accent_argb: u32,
     pub budget_status: String,
 
     pub saved_watts_now: f64,
@@ -97,7 +96,6 @@ impl Default for HudRenderData {
             month_kwh: 0.0,
             month_vnd: 0.0,
             cycle_label: "Tháng này".into(),
-            mode_accent_argb: 0xFF0A84FF,
             budget_status: "safe".into(),
             saved_watts_now: 0.0,
             baseline_wall_watts: 0.0,

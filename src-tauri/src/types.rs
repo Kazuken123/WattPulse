@@ -500,6 +500,8 @@ pub struct AutomationLiveState {
     pub hud_scene: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hud_scene_app_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hud_preview_id: Option<String>,
     pub active_power_plan: String, // high | balanced | saver
     pub current_refresh_hz: u32,
     pub supported_refresh_rates: Vec<u32>,

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type {
   AppSettings,
   HistoryPayload,
@@ -16,6 +16,7 @@ import {
 } from '../lib/enterpriseClient';
 import { EVN_5_TIER_2026, EVN_6_TIER_LEGACY, getCurrentBillingCycle } from '../lib/tariff';
 import { DEFAULT_SMART_PLUG_SETTINGS } from '../lib/powerModes';
+import { ActivityArt, ActivityIcon } from '../components/ActivityArt';
 import { formatVnd } from '../lib/format';
 import { SelectDropdown } from '../components/SelectDropdown';
 import { EnterpriseUnenrollModal } from '../components/EnterpriseUnenrollModal';
@@ -35,6 +36,7 @@ import {
 type SettingsSectionId = 'tariff' | 'hud' | 'devices' | 'system' | 'data' | 'account';
 
 interface SettingsViewProps {
+  previewScene?: HudPreviewId | null;
   settings: AppSettings;
   history: HistoryPayload;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
@@ -57,11 +59,14 @@ const heading = 'text-[16px] font-semibold';
 const hint = 'text-[12px] leading-relaxed text-[var(--text-secondary)]';
 const range = 'w-full cursor-pointer accent-[var(--accent-energy)]';
 const HUD_PREVIEWS = [
-  { id: 'standard', label: 'Thường' },
-  { id: 'game', label: 'Chơi game' },
-  { id: 'edit', label: 'Dựng video' },
-  { id: 'render', label: 'Render' },
-  { id: 'video', label: 'Xem video' },
+  { id: 'balanced', label: 'Cân bằng', row: 0 },
+  { id: 'freedom', label: 'Tự do', row: 1 },
+  { id: 'eco', label: 'Tiết kiệm', row: 2 },
+  { id: 'ultra', label: 'Siêu tiết kiệm', row: 3 },
+  { id: 'game', label: 'Chơi game', row: 4 },
+  { id: 'edit', label: 'Dựng video', row: 6 },
+  { id: 'render', label: 'Render', row: 5 },
+  { id: 'video', label: 'Xem video', row: 7 },
 ] as const;
 
 function FixedPrice({
@@ -133,6 +138,7 @@ function FixedPrice({
 }
 
 export function SettingsView({
+  previewScene,
   settings,
   history,
   onUpdateSettings,
@@ -153,12 +159,6 @@ export function SettingsView({
   const [syncBusy, setSyncBusy] = useState<'quick' | 'srum' | null>(null);
   const [syncMsg, setSyncMsg] = useState('');
   const [hudMsg, setHudMsg] = useState('');
-  const [previewScene, setPreviewScene] = useState<HudPreviewId | null>(null);
-  useEffect(() => {
-    if (!previewScene) return;
-    const timer = window.setTimeout(() => setPreviewScene(null), 10_000);
-    return () => window.clearTimeout(timer);
-  }, [previewScene]);
   const [plugDraft, setPlugDraft] = useState<Partial<SmartPlugSettings> | null>(null);
   const [plugTesting, setPlugTesting] = useState(false);
   const [plugTestMsg, setPlugTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -266,14 +266,13 @@ export function SettingsView({
 
   const triggerHudPreview = async (scene: HudPreviewId) => {
     setHudMsg('');
-    setPreviewScene(null);
     try {
       if (!window.wattpulse?.previewHudScene) {
         setHudMsg('Chỉ khả dụng trên ứng dụng WattPulse desktop.');
         return;
       }
-      await window.wattpulse.previewHudScene(scene);
-      setPreviewScene(scene);
+      const result = await window.wattpulse.previewHudScene(scene);
+      if (!result.ok) setHudMsg('Không thể xem thử hiệu ứng HUD lúc này.');
     } catch {
       setHudMsg('Không thể xem thử hiệu ứng HUD lúc này.');
     }
@@ -474,30 +473,44 @@ export function SettingsView({
             );
           })}
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--border-hairline)] pt-4">
-          <div>
-            <div className="font-medium">Xem thử hoạt hoạ trên HUD</div>
-            <p className={hint} role="status">
-              {!settings.hudVisible
-                ? 'Bật Hiển thị HUD để xem thử.'
-                : previewScene && previewScene !== 'standard'
-                  ? `Đang xem thử “${HUD_PREVIEWS.find(item => item.id === previewScene)?.label}” trong 10 giây. Chế độ nguồn vẫn giữ nguyên.`
-                  : 'Mèo robot hoạt động khi chuyển cảnh hoặc thao tác, tự nghỉ tiết kiệm CPU khi HUD chờ.'}
-            </p>
+        <div className="space-y-2.5 border-t border-[var(--border-hairline)] pt-4">
+          <div className="flex items-center justify-between">
+            <h3 className="font-medium">Xem thử hoạt họa trên HUD</h3>
+            {previewScene && settings.hudVisible && (
+              <button type="button" className="text-xs text-[var(--text-secondary)] underline underline-offset-2"
+                onClick={() => triggerHudPreview('standard')}>Dừng xem thử</button>
+            )}
           </div>
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Xem thử chế độ HUD">
-            {HUD_PREVIEWS.map((item) => (
-              <ChoiceChip
-                key={item.id}
-                size="sm"
-                disabled={!settings.hudVisible}
-                active={previewScene === item.id}
-                onClick={() => triggerHudPreview(item.id)}
-              >
-                {item.label}
-              </ChoiceChip>
-            ))}
+          <div className="grid grid-cols-4 gap-2" role="group" aria-label="Xem thử chế độ HUD">
+            {HUD_PREVIEWS.map((item) => {
+              const row = item.row;
+              const active = settings.hudVisible && previewScene === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-activity={row}
+                  disabled={!settings.hudVisible}
+                  aria-pressed={active}
+                  onClick={() => triggerHudPreview(item.id)}
+                  className="pixel-preview min-w-0 rounded-[6px] border p-1.5 text-xs font-semibold"
+                >
+                  <ActivityArt row={row} animate={active} />
+                  <span className="mt-2 flex items-center justify-center gap-1.5">
+                    <span className="text-[var(--pixel-accent)]"><ActivityIcon row={row} size={14} /></span>
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
           </div>
+          <p className={hint} role="status">
+            {!settings.hudVisible
+              ? 'Bật Hiển thị HUD để xem thử.'
+              : previewScene && previewScene !== 'standard'
+                ? `Đang xem thử “${HUD_PREVIEWS.find(item => item.id === previewScene)?.label}” trong 10 giây. Chế độ nguồn vẫn giữ nguyên.`
+                : 'Mèo robot hoạt động liên tục theo chế độ hiện tại. Hoạt ảnh tạm dừng khi ẩn HUD hoặc bật giảm chuyển động.'}
+          </p>
         </div>
       </SurfaceCard>
       )}

@@ -3,6 +3,19 @@ import { getHudMascot, shouldAnimateHudMascot } from '../src/lib/hudMascot';
 import type { HudSceneId, PowerModeId } from '../src/types/telemetry';
 
 describe('HUD mascot', () => {
+  it('previews a different activity without replacing the selected power profile', () => {
+    expect(getHudMascot('standard', 'balanced', '', 'ultra').row).toBe(3);
+    expect(getHudMascot('standard', 'balanced', '', null).row).toBe(0);
+    expect(getHudMascot('render', 'eco', 'Blender', 'edit').row).toBe(6);
+    expect(getHudMascot('render', 'eco', 'Blender', null).row).toBe(5);
+  });
+
+  it('uses the current power mode or workload once a preview expires', () => {
+    expect(getHudMascot('standard', 'freedom', '', 'ultra').row).toBe(3);
+    expect(getHudMascot('standard', 'freedom', '').row).toBe(1);
+    expect(getHudMascot('game', 'freedom', 'Game', null).row).toBe(4);
+  });
+
   it.each<[HudSceneId, PowerModeId, string, number, number]>([
     ['standard', 'balanced', '', 0, 200],
     ['standard', 'freedom', '', 1, 125],
@@ -32,47 +45,12 @@ describe('HUD mascot', () => {
     },
   );
 
-  it('pauses mascot animation when HUD is idle or reduced motion is enabled, and animates on interaction/transitions', () => {
-    expect(
-      shouldAnimateHudMascot({
-        awake: false,
-        dragging: false,
-        bannerVisible: false,
-        transitioning: false,
-      }),
-    ).toBe(false);
-    expect(
-      shouldAnimateHudMascot({
-        awake: true,
-        dragging: false,
-        bannerVisible: false,
-        transitioning: false,
-      }),
-    ).toBe(true);
-    expect(
-      shouldAnimateHudMascot({
-        awake: false,
-        dragging: false,
-        bannerVisible: true,
-        transitioning: false,
-      }),
-    ).toBe(true);
-    expect(
-      shouldAnimateHudMascot({
-        awake: false,
-        dragging: false,
-        bannerVisible: false,
-        transitioning: true,
-      }),
-    ).toBe(true);
-    expect(
-      shouldAnimateHudMascot({
-        awake: true,
-        dragging: true,
-        bannerVisible: true,
-        transitioning: true,
-        reducedMotion: true,
-      }),
-    ).toBe(false);
+  it.each([
+    [true, true, true],
+    [true, false, false],
+    [false, true, false],
+    [false, false, false],
+  ])('loops for HUD visibility %s and document visibility %s: %s', (hudVisible, documentVisible, running) => {
+    expect(shouldAnimateHudMascot(hudVisible, documentVisible)).toBe(running);
   });
 });

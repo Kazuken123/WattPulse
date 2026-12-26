@@ -93,6 +93,7 @@ impl AppCore {
                 auto.current_refresh_hz = hz;
                 auto.hud_scene = Some(self.hud_scene.current_scene().as_str().to_string());
                 auto.hud_scene_app_name = Some(self.hud_scene.current_app_name().to_string());
+                auto.hud_preview_id = None;
             }
         }
 
@@ -297,15 +298,6 @@ fn register_protocol_and_aumid() {
 #[cfg(not(target_os = "windows"))]
 fn register_protocol_and_aumid() {}
 
-fn mode_accent_argb(mode: &str) -> u32 {
-    match mode {
-        "freedom" => 0xFFFF9F0A,
-        "eco" => 0xFF30D158,
-        "ultra" => 0xFF38BDF8,
-        _ => 0xFF0A84FF,
-    }
-}
-
 fn short_plan_label_for_hud(plan: &str) -> &'static str {
     match plan {
         "high" => "High Perf",
@@ -344,7 +336,7 @@ fn build_hud_render_data(
         saved_pos: settings.hud_position.as_ref().map(|p| (p.x, p.y)),
         scene,
         scene_app_name: app_name.to_string(),
-        mascot: hud::HudMascot::for_scene(scene, mode_id, app_name),
+        mascot: hud::HudMascot::for_scene(scene, hud_scene.preview_mode().unwrap_or(mode_id), app_name),
         mode_label: mode_meta.name.to_string(),
         auto_boost_active: snap
             .and_then(|s| s.automation.as_ref().map(|a| a.game_boost_active))
@@ -354,7 +346,6 @@ fn build_hud_render_data(
         power_plan_label: short_plan_label_for_hud(plan_raw).to_string(),
         refresh_hz,
         banner: hud_scene.latest_banner().cloned(),
-        mode_accent_argb: mode_accent_argb(mode_id),
         gpu_encode_pct,
         ..Default::default()
     };
@@ -593,22 +584,39 @@ fn apply_power_mode(
 
 #[tauri::command]
 fn preview_hud_scene(
+    app: AppHandle,
     state: tauri::State<'_, SharedState>,
     scene: String,
 ) -> Result<OkResult, String> {
-    let hud_data = {
+    let (hud_data, snapshot) = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         let now_ms = Local::now().timestamp_millis();
         let mode_id = core.store.settings().power_automation.active_mode.clone();
         let plan = core.automation.active_power_plan().to_string();
         let hz = core.automation.current_refresh_hz();
         let AppCore { latest_snapshot, hud_scene, .. } = &mut *core;
-        let apps = latest_snapshot.as_ref().map(|s| s.apps.as_slice()).unwrap_or_default();
-        let (target, top_app) = hud::scene::preview_target(&scene, apps);
-        hud_scene.trigger_preview(target, now_ms, &mode_id, &plan, hz, top_app);
-        core.build_hud()
+        if matches!(scene.as_str(), "balanced" | "freedom" | "eco" | "ultra") {
+            hud_scene.preview_power_art(&scene, now_ms);
+        } else {
+            let apps = latest_snapshot.as_ref().map(|s| s.apps.as_slice()).unwrap_or_default();
+            let (target, top_app) = hud::scene::preview_target(&scene, apps);
+            hud_scene.trigger_preview(target, now_ms, &mode_id, &plan, hz, top_app);
+        }
+        if let Some(auto) = latest_snapshot.as_mut().and_then(|s| s.automation.as_mut()) {
+            auto.hud_scene = Some(hud_scene.current_scene().as_str().into());
+            auto.hud_scene_app_name = Some(hud_scene.current_app_name().into());
+            auto.hud_preview_id = hud_scene.preview_id().map(str::to_owned);
+        }
+        let mut snapshot = latest_snapshot.clone();
+        if let Some(s) = &mut snapshot {
+            core.store.strip_sent_icons_from_snapshot(s);
+        }
+        (core.build_hud(), snapshot)
     };
     state.hud.update(hud_data);
+    if let Some(s) = snapshot {
+        let _ = app.emit("wattpulse:tick", &s);
+    }
     Ok(OkResult { ok: true })
 }
 
@@ -1887,6 +1895,7 @@ fn main() {
                                 auto_state.hud_scene = Some(scene_res.scene.as_str().to_string());
                                 auto_state.hud_scene_app_name =
                                     Some(scene_res.scene_app_name.clone());
+                                auto_state.hud_preview_id = hud_scene.preview_id().map(str::to_owned);
                             }
 
                             let hd = build_hud_render_data(

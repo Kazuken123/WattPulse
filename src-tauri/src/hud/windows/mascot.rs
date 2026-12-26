@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 use std::time::Instant;
+use windows::Win32::Foundation::RECT;
 
 const FRAME_WIDTH: usize = 28;
 const FRAME_HEIGHT: usize = 16;
@@ -80,6 +81,7 @@ pub(super) struct Sprite {
     height: usize,
     stride: usize,
     background: Vec<u8>,
+    drawn: Option<(usize, usize)>,
 }
 
 impl Sprite {
@@ -91,6 +93,7 @@ impl Sprite {
         self.stride = width * 4;
         self.offset = y * self.stride + x * 4;
         self.background.clear();
+        self.drawn = None;
         if x + self.width > width || (y + self.height) * self.stride > pixels.len() {
             return;
         }
@@ -101,12 +104,27 @@ impl Sprite {
         }
     }
 
-    pub(super) fn draw(&self, pixels: &mut [u8], clock: &Clock, now: Instant) {
-        let Some(atlas) = atlas() else { return };
-        if clock.row >= ROWS || self.background.is_empty() {
-            return;
+    pub(super) fn bounds(&self) -> Option<RECT> {
+        if self.background.is_empty() {
+            return None;
         }
-        let frame_x = clock.frame(now) * FRAME_WIDTH;
+        let left = (self.offset % self.stride / 4) as i32;
+        let top = (self.offset / self.stride) as i32;
+        Some(RECT { left, top, right: left + self.width as i32, bottom: top + self.height as i32 })
+    }
+
+    pub(super) fn draw(&mut self, pixels: &mut [u8], clock: &Clock, now: Instant) -> bool {
+        let Some(atlas) = atlas() else { return false };
+        let frame = clock.frame(now);
+        if clock.row >= ROWS || self.background.is_empty() {
+            return false;
+        }
+        // A telemetry paint can already have rendered the pending timer frame.
+        if self.drawn == Some((clock.row, frame)) {
+            return false;
+        }
+        self.drawn = Some((clock.row, frame));
+        let frame_x = frame * FRAME_WIDTH;
         for (y, background) in self.background.chunks_exact(self.width * 4).enumerate() {
             let start = self.offset + y * self.stride;
             let line = &mut pixels[start..start + self.width * 4];
@@ -120,6 +138,7 @@ impl Sprite {
                 }
             }
         }
+        true
     }
 }
 
@@ -141,6 +160,28 @@ mod tests {
         assert_eq!(clock.frame(later), 0);
         assert!(clock.set(4, 0, later));
         assert_eq!(clock.frame(later + Duration::from_secs(5)), 0);
+    }
+
+    #[test]
+    fn submits_only_new_frames_and_invalidates_the_cache_on_a_fresh_background() {
+        let mut sprite = Sprite::default();
+        let mut pixels = vec![0; 535 * 155 * 4];
+        let now = Instant::now();
+        let mut clock = Clock::new(now);
+        clock.set(2, 250, now);
+        assert!(sprite.bounds().is_none());
+        sprite.capture(&pixels, 535, 1.25, 11.0);
+        let r = sprite.bounds().unwrap();
+        assert_eq!((r.left, r.top, r.right, r.bottom), (28, 14, 98, 54));
+        assert!(sprite.draw(&mut pixels, &clock, now));
+        assert!(!sprite.draw(&mut pixels, &clock, now + Duration::from_millis(230)));
+        assert!(sprite.draw(&mut pixels, &clock, now + Duration::from_millis(250)));
+        pixels.fill(0);
+        sprite.capture(&pixels, 535, 1.25, 11.0);
+        assert!(sprite.draw(&mut pixels, &clock, now + Duration::from_millis(260)));
+        sprite.capture(&pixels, 535, 1.25, 150.0);
+        assert!(sprite.bounds().is_none());
+        assert!(!sprite.draw(&mut pixels, &clock, now));
     }
 
     #[test]

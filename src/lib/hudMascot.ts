@@ -1,7 +1,7 @@
 import editorAliases from '../assets/hud-editors.json';
-import type { HudSceneId, PowerModeId } from '../types/telemetry';
+import type { HudPreviewId, HudSceneId, PowerModeId } from '../types/telemetry';
 
-const activities = {
+export const hudActivities = {
   balanced: { row: 0, frameMs: 200 },
   freedom: { row: 1, frameMs: 125 },
   eco: { row: 2, frameMs: 250 },
@@ -24,23 +24,15 @@ export function getHudMascot(
   scene: HudSceneId,
   mode: PowerModeId,
   appName: string,
+  preview?: HudPreviewId | null,
 ) {
   const activity = scene === 'render' && isVideoEditor(appName) ? 'edit' : scene;
-  const sprite = activity === 'standard' ? activities[mode] : activities[activity];
-  return { activity, ...(sprite ?? activities.balanced) } as const;
+  const sprite = preview && preview !== 'standard'
+    ? hudActivities[preview]
+    : hudActivities[activity === 'standard' ? mode : activity];
+  return { activity, ...(sprite ?? hudActivities.balanced) } as const;
 }
 
-/**
- * Mascot animates during scene/mode transitions, Dynamic Island banners, or user interaction,
- * and rests on frame 0 when the HUD is idle to maintain zero idle background timer/CPU overhead.
- */
-export function shouldAnimateHudMascot(state: {
-  awake: boolean;
-  dragging: boolean;
-  bannerVisible: boolean;
-  transitioning: boolean;
-  reducedMotion?: boolean;
-}): boolean {
-  if (state.reducedMotion) return false;
-  return state.awake || state.dragging || state.bannerVisible || state.transitioning;
+export function shouldAnimateHudMascot(hudVisible: boolean, documentVisible: boolean): boolean {
+  return hudVisible && documentVisible;
 }
