@@ -20,7 +20,7 @@
     "tauri:build": "tauri build",
     "build": "npm run build:native && npm run build:icon && npm run build:electron && npm run build:renderer",
     "dev:renderer": "vite",
-    "test": "vitest run tests",
+    "test": "vitest run --dir tests",
     "pack:win": "npm run build && electron-builder --win portable dir"
   },
   "dependencies": {
