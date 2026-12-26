@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a bug in WattPulse Desktop, Floating HUD, Hardware Sensors, or Enterprise Server
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in as much detail as possible so we can reproduce and fix it.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System & Form Factor
+      options:
+        - Windows 11 (Desktop PC)
+        - Windows 11 (Laptop)
+        - Windows 10 (Desktop PC)
+        - Windows 10 (Laptop)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (Desktop PC)
+        - Linux (Laptop)
+        - Enterprise Server (Docker / Node.js)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: WattPulse Version
+      description: e.g. v2.0.0 or commit SHA
+      placeholder: v2.0.0
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware (CPU / GPU / PSU or Laptop Model)
+      placeholder: e.g. Ryzen 7 7800X3D + RTX 4070 / MacBook Pro M3
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open WattPulse
+        2. Go to ...
+        3. Observe ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Screenshots
+      description: Paste any console output, Tauri/Rust logs, or screenshots (remember to redact private tokens or IPs).

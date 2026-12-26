@@ -2,7 +2,10 @@
 name = "wattpulse"
 version = "2.0.0"
 description = "WattPulse — Real-time PC Power, EVN Electricity Cost, Native Win32 HUD & Smart Automation"
-authors = ["WattPulse"]
+authors = ["Kazuken123", "WattPulse Contributors"]
+license = "MIT"
+repository = "https://github.com/Kazuken123/WattPulse"
+readme = "../README.md"
 edition = "2021"
 default-run = "wattpulse"
 

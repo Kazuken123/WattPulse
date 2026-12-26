@@ -110,6 +110,16 @@ npm run tauri:build
 
 ---
 
-## Giấy phép
+## Đóng góp & Bảo mật / Contributing & Security
 
-Phát hành theo giấy phép [MIT License](LICENSE). Nếu thấy WattPulse hữu ích, hãy tặng repo một **⭐ Star** để nhiều người biết tới hơn!
+Mọi đóng góp mã nguồn, báo lỗi hoặc đề xuất tính năng đều được hoan nghênh!
+
+- Hướng dẫn thiết lập môi trường và gửi Pull Request: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Quy tắc ứng xử cộng đồng: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- Báo cáo lỗ hổng bảo mật riêng tư: [SECURITY.md](SECURITY.md)
+
+---
+
+## Giấy phép / License
+
+Phát hành theo giấy phép [MIT License](LICENSE). Thông tin giấy phép các thành phần bên thứ ba (bao gồm module PawnIO LGPL-2.1) được ghi nhận tại [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Nếu thấy WattPulse hữu ích, hãy tặng repo một **⭐ Star** để nhiều người biết tới hơn!

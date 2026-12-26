@@ -7,7 +7,23 @@
     "type": "git",
     "url": "https://github.com/Kazuken123/WattPulse.git"
   },
+  "bugs": {
+    "url": "https://github.com/Kazuken123/WattPulse/issues"
+  },
   "homepage": "https://github.com/Kazuken123/WattPulse#readme",
+  "keywords": [
+    "wattpulse",
+    "power-monitor",
+    "energy-efficiency",
+    "evn",
+    "electricity-cost",
+    "tauri",
+    "rust",
+    "react",
+    "windows",
+    "linux",
+    "macos"
+  ],
   "author": "Kazuken123",
   "main": "dist-electron/electron/main.js",
   "scripts": {
