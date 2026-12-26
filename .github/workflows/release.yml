@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    name: Prepare GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_BODY: |
+            ## ⚡ WattPulse — Đa nền tảng (Windows / macOS / Linux / Laptop)
+
+            ### Tải về theo hệ điều hành
+            - **Windows 10/11 (PC & Laptop, x64):** `WattPulse_*_x64-setup.exe` (bộ cài đặt) hoặc `WattPulse-*-Windows-x64-Portable.exe` (chạy ngay không cần cài).
+            - **macOS (Apple Silicon M1–M4 & Intel):** `WattPulse_*_universal.dmg` (bản Universal).
+            - **Linux (PC & Laptop, x64):** `WattPulse_*_amd64.deb` (Ubuntu/Debian/Mint/Pop!_OS) hoặc `WattPulse_*_amd64.AppImage` (mọi distro).
+
+            ### Điểm mới nổi bật
+            - **Đa nền tảng + Hỗ trợ Laptop thực:** Đọc công suất pin & sạc thực trên Windows (`IOCTL_BATTERY_QUERY_STATUS`), Linux (`/sys/class/power_supply/BAT*` + RAPL + NVML/DRM) và macOS (`AppleSmartBattery` + `SystemPowerIn`).
+            - **UI Bundle dùng chung kế thừa (`src/ui/`):** Đồng bộ Dropdown Portal, Switch spring, Popover, Modal, Motion và bộ Icon dùng chung trên toàn bộ 5 trang.
+            - **Theo dõi chi phí & ứng dụng:** Biểu giá EVN 5 bậc (QĐ 2892), 6 bậc (QĐ 1279), Giá cố định, biểu đồ tròn danh mục ứng dụng, 4 chế độ tiết kiệm + Smart Auto-Boost và tùy chọn ổ cắm thông minh LAN (Shelly / Tapo / Tasmota).
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "WattPulse $TAG" \
+              --notes "$RELEASE_BODY"
+          fi
+
+  publish-tauri:
+    name: Build & Release (${{ matrix.platform }})
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: '--bundles nsis'
+          - platform: ubuntu-22.04
+            args: '--bundles deb,appimage'
+          - platform: macos-latest
+            args: '--target universal-apple-darwin --bundles dmg'
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libgtk-3-dev libssl-dev
+
+      - name: Install frontend dependencies & verify tests
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm test
+
+      - name: Build frontend & run Rust unit tests
+        run: |
+          npm run build:renderer
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build & upload Tauri Release artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NO_STRIP: 'true'
+        with:
+          tagName: ${{ needs.prepare-release.outputs.tag }}
+          releaseName: 'WattPulse ${{ needs.prepare-release.outputs.tag }}'
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
+
+      - name: Upload Windows Portable single-file binary
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $portable = "WattPulse-$env:RELEASE_TAG-Windows-x64-Portable.exe"
+          Copy-Item "src-tauri/target/release/wattpulse.exe" $portable -Force
+          gh release upload $env:RELEASE_TAG $portable --clobber

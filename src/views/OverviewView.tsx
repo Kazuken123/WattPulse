@@ -1,0 +1,874 @@
+import { useCallback, useEffect, useRef, useMemo, useState } from 'react';
+import type {
+  AppSettings,
+  CategoryWatts,
+  DayRecord,
+  HistoryPayload,
+  LiveSnapshot,
+} from '../types/telemetry';
+import {
+  calculatePcElectricityCost,
+  computeForecast,
+  getCurrentBillingCycle,
+  getMarginalRateVndPerKwh,
+  kwhToVnd,
+} from '../lib/tariff';
+import {
+  formatKwh,
+  formatLocalDateKey,
+  formatShortDayLabel,
+  formatVnd,
+  formatWatts,
+} from '../lib/format';
+import { AnimatedNumber } from '../components/AnimatedNumber';
+import {
+  ScreenTimeChart,
+  chartColors,
+  type ChartBarDatum,
+  type MetricMode,
+} from '../components/ScreenTimeChart';
+import {
+  AppUsageList,
+  type AppSortMode,
+  aggregateAppUsage,
+} from '../components/AppUsageList';
+import { LiveRunningAppsCard } from '../components/LiveRunningAppsCard';
+import { DailyHistoryCard } from '../components/DailyHistoryCard';
+import { DayCalendarPicker } from '../components/DayCalendarPicker';
+import { ForecastCard } from '../components/ForecastCard';
+import { SavingsComparisonCard } from '../components/SavingsComparisonCard';
+import {
+  formatDayStepperLabel,
+  parseLocalDateKey,
+  shiftDateKey,
+} from '../lib/dailyHistory';
+import {
+  Button,
+  NoticeBanner,
+  Popover,
+  ProgressBar,
+  SegmentedControl,
+  UiIcon,
+} from '../ui';
+
+export type TimeframeMode = 'today' | 'hourly' | 'daily' | 'month';
+type OverviewAppScope = 'hour' | 'today' | 'month' | 'year';
+
+interface OverviewViewProps {
+  snapshot: LiveSnapshot | null;
+  history: HistoryPayload;
+  settings: AppSettings;
+  metricMode: MetricMode;
+  onMetricModeChange: (m: MetricMode) => void;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onNavigate: (tab: 'overview' | 'power' | 'hardware' | 'apps' | 'settings') => void;
+}
+
+export function OverviewView({
+  snapshot,
+  history,
+  settings,
+  metricMode,
+  onMetricModeChange,
+  onUpdateSettings,
+  onNavigate,
+}: OverviewViewProps) {
+  const [timeframe, setTimeframe] = useState<TimeframeMode>('today');
+  const [appSort, setAppSort] = useState<AppSortMode>('power');
+  const [appScope, setAppScope] = useState<OverviewAppScope>('today');
+  const [drilledDate, setDrilledDate] = useState<string | null>(null);
+  const [dayPickerOpen, setDayPickerOpen] = useState(false);
+  const [syncMenuOpen, setSyncMenuOpen] = useState(false);
+  const [syncingMode, setSyncingMode] = useState<'quick' | 'srum' | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  const syncTriggerRef = useRef<HTMLButtonElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    if (!syncNotice) return;
+    const timeout = setTimeout(() => setSyncNotice(null), 6000);
+    return () => clearTimeout(timeout);
+  }, [syncNotice]);
+
+  const syncHistory = async (mode: 'quick' | 'srum') => {
+    setSyncMenuOpen(false);
+    setSyncNotice(null);
+    setSyncingMode(mode);
+    try {
+      if (!window.wattpulse) throw new Error();
+      if (mode === 'quick') {
+        const result = await window.wattpulse.syncTaskManagerQuick();
+        setSyncNotice(result.message || 'Đã đồng bộ lịch sử Windows.');
+      } else {
+        const result = await window.wattpulse.syncTaskManagerSrum();
+        setSyncNotice(result.ok ? result.status?.message || 'Đã đồng bộ lịch sử ứng dụng.' :
+          result.error || 'Không thể nhập lịch sử ứng dụng.');
+      }
+    } catch {
+      setSyncNotice('Không thể đồng bộ lịch sử Windows. Vui lòng thử lại.');
+    } finally {
+      setSyncingMode(null);
+    }
+  };
+
+  const todayKey = formatLocalDateKey(new Date());
+  const curHour = new Date().getHours();
+  const billingCycle = useMemo(
+    () => getCurrentBillingCycle(new Date(), settings.billingStartDay),
+    [todayKey, settings.billingStartDay]
+  );
+
+  const todayRecord: DayRecord | undefined = useMemo(() => {
+    return history.days.find((d) => d.date === todayKey);
+  }, [history.days, todayKey]);
+
+  const isViewingPastDay = drilledDate !== null && drilledDate !== todayKey;
+  const drilledRecord: DayRecord | undefined = useMemo(() => {
+    if (!isViewingPastDay || !drilledDate) return undefined;
+    return history.days.find((d) => d.date === drilledDate);
+  }, [history.days, isViewingPastDay, drilledDate]);
+
+  const hasSelectedDayData =
+    !isViewingPastDay ||
+    Boolean(drilledRecord && (drilledRecord.kwh > 0.0001 || drilledRecord.activeSec >= 10));
+
+  const handleSelectDailyDate = useCallback(
+    (dateKey: string) => {
+      setDayPickerOpen(false);
+      if (dateKey === todayKey) {
+        setDrilledDate(null);
+        setTimeframe('today');
+      } else if (dateKey < todayKey) {
+        setDrilledDate(dateKey);
+      }
+    },
+    [todayKey]
+  );
+
+  const activeDayKeyForStepper = isViewingPastDay && drilledDate ? drilledDate : todayKey;
+
+  const handleStepDay = useCallback(
+    (delta: -1 | 1) => {
+      setDayPickerOpen(false);
+      const next = shiftDateKey(activeDayKeyForStepper, delta);
+      if (next >= todayKey) {
+        setDrilledDate(null);
+        setTimeframe('today');
+      } else {
+        setDrilledDate(next);
+      }
+    },
+    [activeDayKeyForStepper, todayKey]
+  );
+
+  const handleToggleDayPicker = useCallback(() => {
+    setSyncMenuOpen(false);
+    setDayPickerOpen((v) => !v);
+  }, []);
+
+  const handleCloseDayPicker = useCallback(() => {
+    setDayPickerOpen(false);
+  }, []);
+
+  // Compute exact current billing cycle (starts day 1 of every month) energy & cost
+  const { monthKwhTotal, monthCostTotal } = useMemo(() => {
+    const sum = history.days
+      .filter((d) => d.date >= billingCycle.startDateKey && d.date <= billingCycle.endDateKey)
+      .reduce((acc, d) => acc + d.kwh, 0);
+    const totalKwh = Math.max(sum, snapshot?.monthKwh ?? 0);
+    const bill = calculatePcElectricityCost(totalKwh, settings);
+    return { monthKwhTotal: totalKwh, monthCostTotal: bill.totalVnd };
+  }, [history.days, billingCycle.startDateKey, billingCycle.endDateKey, snapshot?.monthKwh, settings]);
+
+  const effectiveRate = useMemo(() => {
+    if (monthKwhTotal > 0.01) {
+      return calculatePcElectricityCost(monthKwhTotal, settings).effectiveRateVndPerKwh;
+    }
+    return getMarginalRateVndPerKwh(monthKwhTotal, settings);
+  }, [monthKwhTotal, settings]);
+
+  // Forecast & Averages
+  const forecast = useMemo(() => {
+    const completed = history.days.filter((d) => d.date < todayKey);
+    const earliestTrackedDateKey =
+      history.days
+        .filter((d) => d.kwh > 0.005 || d.activeSec >= 60)
+        .map((d) => d.date)
+        .sort()[0] ?? null;
+    const todayAvgW =
+      todayRecord && todayRecord.samples > 0
+        ? todayRecord.sumWatts / todayRecord.samples
+        : snapshot?.wallWatts ?? 0;
+
+    return computeForecast({
+      completedDays: completed,
+      todayKwh: snapshot?.todayKwh ?? todayRecord?.kwh ?? 0,
+      todayActiveSec: snapshot?.todayActiveSec ?? todayRecord?.activeSec ?? 0,
+      todayAvgWatts: todayAvgW,
+      liveWallWatts: snapshot?.wallWatts ?? 0,
+      settings,
+      daysInCycle: billingCycle.daysInCycle,
+      billingCycle,
+      actualMonthKwh: monthKwhTotal,
+      earliestTrackedDateKey,
+    });
+  }, [history.days, todayKey, todayRecord, snapshot, settings, billingCycle, monthKwhTotal]);
+
+  const catToCost = (c: CategoryWatts): CategoryWatts => ({
+    compute: kwhToVnd(c.compute, effectiveRate),
+    display: kwhToVnd(c.display, effectiveRate),
+    peripheral: kwhToVnd(c.peripheral, effectiveRate),
+    system: kwhToVnd(c.system, effectiveRate),
+  });
+
+  // Build chart data based on timeframe (or drilled day)
+  const { chartData, chartTitle, heroKwh, heroVnd, heroAvgWatts, avgLineValue, unitKind, activeCatKwh } =
+    useMemo(() => {
+      const targetDay = isViewingPastDay ? drilledRecord : todayRecord;
+
+      // 1. TODAY or DRILLED PAST DAY -> 24 hourly bars (0h..23h)
+      if (timeframe === 'today' || isViewingPastDay) {
+        const isLiveToday = !isViewingPastDay && snapshot !== null;
+        const liveExtraKwh =
+          isLiveToday && targetDay
+            ? Math.max(0, (snapshot?.todayKwh ?? 0) - targetDay.kwh)
+            : isLiveToday && !targetDay
+              ? snapshot?.todayKwh ?? 0
+              : 0;
+
+        const bars: ChartBarDatum[] = [];
+        for (let h = 0; h < 24; h++) {
+          const hb = targetDay?.hours[h];
+          const isCur = !isViewingPastDay && h === curHour;
+          const kwh = (hb?.kwh ?? 0) + (isCur ? liveExtraKwh : 0);
+          const cost = kwhToVnd(kwh, effectiveRate);
+          const avgW =
+            hb && hb.samples > 0
+              ? hb.sumWatts / hb.samples
+              : isCur && isLiveToday
+                ? snapshot?.wallWatts ?? 0
+                : 0;
+          const baseCat = hb?.categoryKwh ?? { compute: 0, display: 0, peripheral: 0, system: 0 };
+          const wallSum = Math.max(1, snapshot?.wallWatts ?? 1);
+          const cKwh: CategoryWatts =
+            isCur && liveExtraKwh > 0 && snapshot
+              ? {
+                  compute: baseCat.compute + liveExtraKwh * (snapshot.categoryWatts.compute / wallSum),
+                  display: baseCat.display + liveExtraKwh * (snapshot.categoryWatts.display / wallSum),
+                  peripheral: baseCat.peripheral + liveExtraKwh * (snapshot.categoryWatts.peripheral / wallSum),
+                  system: baseCat.system + liveExtraKwh * (snapshot.categoryWatts.system / wallSum),
+                }
+              : baseCat;
+
+          bars.push({
+            key: `h-${h}`,
+            label: `${String(h).padStart(2, '0')}h`,
+            fullTitle: `${String(h).padStart(2, '0')}:00 – ${String(h).padStart(2, '0')}:59`,
+            kwh,
+            costVnd: cost,
+            avgWatts: avgW,
+            peakWatts: Math.max(hb?.peakWatts ?? 0, isCur ? snapshot?.wallWatts ?? 0 : 0),
+            activeSec: hb?.activeSec ?? 0,
+            categoryKwh: cKwh,
+            categoryCostVnd: catToCost(cKwh),
+            isCurrent: isCur,
+            clickable: false,
+          });
+        }
+
+        const nonZero = bars.filter((b) => b.kwh > 0);
+        const avgKwh =
+          nonZero.length > 0 ? nonZero.reduce((a, b) => a + b.kwh, 0) / nonZero.length : 0;
+        const totalKwh = isLiveToday
+          ? Math.max(targetDay?.kwh ?? 0, snapshot?.todayKwh ?? 0)
+          : targetDay?.kwh ?? 0;
+        const totalVnd = isLiveToday
+          ? snapshot?.todayCostVnd ?? kwhToVnd(totalKwh, effectiveRate)
+          : kwhToVnd(totalKwh, effectiveRate);
+        const avgW =
+          targetDay && targetDay.samples > 0
+            ? targetDay.sumWatts / targetDay.samples
+            : isLiveToday
+              ? snapshot?.wallWatts ?? 0
+              : 0;
+
+        const pastLabel =
+          isViewingPastDay && drilledDate
+            ? formatDayStepperLabel(drilledDate, todayKey)
+            : null;
+        return {
+          chartData: bars,
+          chartTitle: isViewingPastDay
+            ? pastLabel
+            : 'Hôm nay',
+          heroKwh: totalKwh,
+          heroVnd: totalVnd,
+          heroAvgWatts: avgW,
+          avgLineValue: metricMode === 'cost' ? kwhToVnd(avgKwh, effectiveRate) : avgKwh,
+          unitKind: 'kwh' as const,
+          activeCatKwh: bars.reduce((sum, bar) => ({
+            compute: sum.compute + bar.categoryKwh.compute,
+            display: sum.display + bar.categoryKwh.display,
+            peripheral: sum.peripheral + bar.categoryKwh.peripheral,
+            system: sum.system + bar.categoryKwh.system,
+          }), { compute: 0, display: 0, peripheral: 0, system: 0 }),
+        };
+      }
+
+      // 2. HOURLY LIVE (Last 60 minutes rolling per-minute bars!)
+      if (timeframe === 'hourly') {
+        const currentMinute = Math.floor(Date.now() / 60000);
+        const mins = history.recentMinutes.filter(m => Math.floor(m.ts / 60000) > currentMinute - 60).slice(-60);
+        const bars: ChartBarDatum[] = mins.map((m, i) => {
+          const kwh = m.kwh;
+          const cost = kwhToVnd(kwh, effectiveRate);
+          const cw = m.categoryWatts;
+          const sumW = Math.max(0.1, cw.compute + cw.display + cw.peripheral + cw.system);
+          const cKwh: CategoryWatts = {
+            compute: (cw.compute / sumW) * kwh,
+            display: (cw.display / sumW) * kwh,
+            peripheral: (cw.peripheral / sumW) * kwh,
+            system: (cw.system / sumW) * kwh,
+          };
+          return {
+            key: `m-${m.label}-${i}`,
+            label: m.label,
+            fullTitle: `Phút ${m.label}`,
+            kwh,
+            costVnd: cost,
+            avgWatts: m.watts,
+            peakWatts: m.watts,
+            activeSec: 60,
+            categoryKwh: cKwh,
+            categoryCostVnd: catToCost(cKwh),
+            isCurrent: i === mins.length - 1,
+            clickable: false,
+          };
+        });
+
+        // If fewer than 12 minutes recorded, pad leading empty slots so bars look clean & structured
+        while (bars.length < 12) {
+          bars.unshift({
+            key: `pad-${bars.length}`,
+            label: '',
+            fullTitle: 'Chưa có dữ liệu',
+            kwh: 0,
+            costVnd: 0,
+            avgWatts: 0,
+            peakWatts: 0,
+            activeSec: 0,
+            categoryKwh: { compute: 0, display: 0, peripheral: 0, system: 0 },
+            categoryCostVnd: { compute: 0, display: 0, peripheral: 0, system: 0 },
+            clickable: false,
+          });
+        }
+
+        const activeBars = bars.filter((b) => b.avgWatts > 0);
+        const totalKwh = activeBars.reduce((a, b) => a + b.kwh, 0);
+        const totalVnd = kwhToVnd(totalKwh, effectiveRate);
+        const avgW =
+          activeBars.length > 0
+            ? activeBars.reduce((a, b) => a + b.avgWatts, 0) / activeBars.length
+            : snapshot?.wallWatts ?? 0;
+        const avgBarCost =
+          activeBars.length > 0 ? totalVnd / activeBars.length : 0;
+
+        const cSum: CategoryWatts = { compute: 0, display: 0, peripheral: 0, system: 0 };
+        for (const b of activeBars) {
+          cSum.compute += b.categoryKwh.compute;
+          cSum.display += b.categoryKwh.display;
+          cSum.peripheral += b.categoryKwh.peripheral;
+          cSum.system += b.categoryKwh.system;
+        }
+
+        return {
+          chartData: bars,
+          chartTitle: '60 phút qua',
+          heroKwh: totalKwh,
+          heroVnd: totalVnd,
+          heroAvgWatts: avgW,
+          avgLineValue: metricMode === 'cost' ? avgBarCost : avgW,
+          unitKind: 'watts' as const,
+          activeCatKwh: cSum,
+        };
+      }
+
+      // Daily bars use the same live total and category split as the detail view.
+      const isMonth = timeframe === 'month';
+      const dateKeys = isMonth ? billingCycle.dateKeys :
+        Array.from({ length: 7 }, (_, i) => shiftDateKey(todayKey, i - 6));
+      const dayMap = new Map(history.days.map(d => [d.date, d]));
+      const categories: CategoryWatts = { compute: 0, display: 0, peripheral: 0, system: 0 };
+      let samples = 0;
+      let sumWatts = 0;
+      const bars = dateKeys.map((key): ChartBarDatum => {
+        const rec = dayMap.get(key);
+        const today = key === todayKey;
+        const { weekday, dayMonth } = formatShortDayLabel(key);
+        const kwh = Math.max(rec?.kwh ?? 0, today ? snapshot?.todayKwh ?? 0 : 0);
+        const extra = kwh - (rec?.kwh ?? 0);
+        const split = { compute: 0, display: 0, peripheral: 0, system: 0 };
+        for (const name of Object.keys(split) as (keyof CategoryWatts)[]) {
+          const liveShare = snapshot && snapshot.wallWatts > 0 ? snapshot.categoryWatts[name] / snapshot.wallWatts : 0;
+          split[name] = (rec?.categoryKwh[name] ?? 0) + extra * liveShare;
+          categories[name] += split[name];
+        }
+        samples += rec?.samples ?? 0;
+        sumWatts += rec?.sumWatts ?? 0;
+        return {
+          key,
+          label: isMonth ? key.slice(8) : `${weekday} ${dayMonth}`,
+          fullTitle: `${weekday}, ${dayMonth}`,
+          kwh,
+          costVnd: kwhToVnd(kwh, effectiveRate),
+          avgWatts: rec?.samples ? rec.sumWatts / rec.samples : today ? snapshot?.wallWatts ?? 0 : 0,
+          peakWatts: Math.max(rec?.peakWatts ?? 0, today ? snapshot?.wallWatts ?? 0 : 0),
+          activeSec: rec?.activeSec ?? 0,
+          categoryKwh: split,
+          categoryCostVnd: catToCost(split),
+          isCurrent: today,
+          clickable: kwh > 0,
+        };
+      });
+      const count = bars.filter(d => d.kwh > 0).length;
+      const totalKwh = isMonth ? monthKwhTotal : bars.reduce((sum, bar) => sum + bar.kwh, 0);
+      const avgDayKwh = count ? totalKwh / count : 0;
+      return {
+        chartData: bars,
+        chartTitle: isMonth ? billingCycle.fullLabel : '7 ngày qua',
+        heroKwh: totalKwh,
+        heroVnd: isMonth ? monthCostTotal : kwhToVnd(totalKwh, effectiveRate),
+        heroAvgWatts: samples ? sumWatts / samples : snapshot?.wallWatts ?? 0,
+        avgLineValue: metricMode === 'cost' ? kwhToVnd(avgDayKwh, effectiveRate) : avgDayKwh,
+        unitKind: 'kwh' as const,
+        activeCatKwh: categories,
+      };
+    }, [timeframe, isViewingPastDay, drilledDate, drilledRecord, todayRecord, history.recentMinutes, history.days, effectiveRate, curHour, metricMode, snapshot, billingCycle, monthKwhTotal, monthCostTotal, todayKey, settings.billingStartDay]);
+
+  const appRows = useMemo(() => {
+    const start = appScope === 'year' ? todayKey.slice(0, 4)
+      : appScope === 'month' ? billingCycle.startDateKey : todayKey;
+    const buckets = isViewingPastDay ? [drilledRecord?.apps ?? {}]
+      : appScope === 'hour' ? [todayRecord?.hours[curHour]?.apps ?? {}]
+      : history.days.filter(d => d.date >= start && d.date <= todayKey).map(d => d.apps);
+    return aggregateAppUsage(buckets, isViewingPastDay ? [] : snapshot?.apps ?? [], history.appIcons, effectiveRate);
+  }, [appScope, todayKey, billingCycle.startDateKey, isViewingPastDay, drilledRecord, todayRecord,
+    curHour, history.days, history.appIcons, snapshot?.apps, effectiveRate]);
+
+  const colors = chartColors(metricMode);
+  const categories = [
+    ['compute', 'CPU & GPU'], ['display', 'Màn hình'],
+    ['peripheral', 'Ngoại vi'], ['system', 'Hệ thống'],
+  ] as const;
+  const hasReadings = chartData.some(bar => bar.kwh > 0 || bar.avgWatts > 0);
+  const peak = Math.max(0, ...chartData.map(bar => bar.peakWatts));
+
+  const activePeripheralCount = (snapshot?.components ?? []).filter(
+    (c) => c.category === 'peripheral' && c.status !== 'disconnected'
+  ).length;
+
+  const liveTodayKwhQuant = Math.round((snapshot?.todayKwh ?? 0) * 1000) / 1000;
+  const liveTodayCostQuant = Math.round(snapshot?.todayCostVnd ?? 0);
+  const liveTodayActiveMinQuant = Math.floor((snapshot?.todayActiveSec ?? 0) / 60) * 60;
+  const liveTodayFallbackWatts =
+    todayRecord && todayRecord.samples > 0 ? 0 : Math.round(snapshot?.wallWatts ?? 0);
+
+  const selectedPastFullDate = useMemo(() => {
+    if (!isViewingPastDay || !drilledDate) return '';
+    const dt = parseLocalDateKey(drilledDate);
+    const dd = String(dt.getDate()).padStart(2, '0');
+    const mm = String(dt.getMonth() + 1).padStart(2, '0');
+    const wd = formatShortDayLabel(drilledDate).weekday;
+    return `${wd}, ${dd}/${mm}/${dt.getFullYear()}`;
+  }, [isViewingPastDay, drilledDate]);
+
+  return (
+    <div className="space-y-4 pb-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 ref={headingRef} tabIndex={-1} className="text-[24px] font-semibold tracking-tight outline-none">Tổng quan</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          <DayCalendarPicker
+            activeDateKey={activeDayKeyForStepper}
+            todayKey={todayKey}
+            isViewingPastDay={isViewingPastDay}
+            days={history.days}
+            effectiveRateVndPerKwh={effectiveRate}
+            liveTodayKwh={liveTodayKwhQuant}
+            liveTodayCostVnd={liveTodayCostQuant}
+            isOpen={dayPickerOpen}
+            onToggleOpen={handleToggleDayPicker}
+            onClose={handleCloseDayPicker}
+            onSelectDate={handleSelectDailyDate}
+            onStepDay={handleStepDay}
+          />
+          <div className="relative">
+            <Button
+              ref={syncTriggerRef}
+              variant="subtle"
+              size="sm"
+              aria-expanded={syncMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => {
+                setDayPickerOpen(false);
+                setSyncMenuOpen((v) => !v);
+              }}
+              disabled={syncingMode !== null}
+              title="Nhập lịch sử Windows"
+              className="h-[36px] rounded-[11px] px-2.5 text-[12px]"
+            >
+              <UiIcon
+                name="sync"
+                size={13}
+                weight="bold"
+                spin={Boolean(syncingMode)}
+                color={syncingMode ? 'var(--accent-energy)' : 'var(--cat-display)'}
+              />
+              <span>
+                {syncingMode === 'srum'
+                  ? 'Đang đọc SRUM...'
+                  : syncingMode === 'quick'
+                    ? 'Đang đồng bộ...'
+                    : 'Đồng bộ'}
+              </span>
+            </Button>
+
+            <Popover
+              open={syncMenuOpen}
+              anchorRef={syncTriggerRef}
+              onClose={(returnFocus) => {
+                setSyncMenuOpen(false);
+                if (returnFocus) syncTriggerRef.current?.focus({ preventScroll: true });
+              }}
+              role="menu"
+              ariaLabel="Lấy lịch sử trước đó từ Windows"
+              align="right"
+              offset={8}
+              width={308}
+              maxWidth={320}
+              estimatedWidth={308}
+              estimatedHeight={200}
+              className="p-2.5 space-y-1.5"
+            >
+              <div className="px-2 py-1 text-[11px] font-semibold text-[var(--ui-text-muted)]">
+                Lấy lịch sử trước đó từ Windows
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => syncHistory('quick')}
+                className="w-full rounded-[11px] p-2.5 text-left hover:bg-[var(--ui-surface-hover)] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-[12.5px] font-semibold text-[var(--ui-text)]">
+                  <span>Đồng bộ nhanh</span>
+                  <span className="rounded-full bg-[var(--accent-cost-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-cost)]">
+                    Windows
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[var(--ui-text-muted)] leading-snug">
+                  Lấy lịch sử bật, tắt máy từ nhật ký Windows trong 30 ngày qua.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => syncHistory('srum')}
+                className="w-full rounded-[11px] p-2.5 text-left hover:bg-[var(--ui-surface-hover)] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-[12.5px] font-semibold text-[var(--ui-text)]">
+                  <span className="inline-flex items-center gap-1">
+                    <UiIcon name="shield" size={14} weight="fill" color="var(--accent-energy)" />
+                    Nhập lịch sử ứng dụng
+                  </span>
+                  <span className="rounded-full bg-[var(--accent-energy-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-energy)]">
+                    UAC
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[var(--ui-text-muted)] leading-snug">
+                  Đọc dữ liệu SRUM trong 30 ngày qua. Cần quyền quản trị viên.
+                </p>
+              </button>
+            </Popover>
+          </div>
+
+        </div>
+      </div>
+
+      <NoticeBanner
+        visible={Boolean(syncNotice)}
+        tone="info"
+        onDismiss={() => setSyncNotice(null)}
+      >
+        {syncNotice}
+      </NoticeBanner>
+
+      <section className="ios-card p-5 min-[1180px]:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {isViewingPastDay ? (
+            <button type="button" className="title-action px-2" onClick={() => setDrilledDate(null)}>
+              <UiIcon name="arrow.left" size={15} weight="bold" />
+              {timeframe === 'month' ? billingCycle.shortLabel : timeframe === 'daily' ? '7 ngày qua' :
+                timeframe === 'hourly' ? '60 phút qua' : 'Hôm nay'}
+            </button>
+          ) : (
+          <SegmentedControl<TimeframeMode>
+            id="timeframe-tabs"
+            size="sm"
+            value={timeframe}
+            onChange={(val) => {
+              setDayPickerOpen(false);
+              setDrilledDate(null);
+              setTimeframe(val);
+            }}
+            options={[
+              { value: 'today', label: 'Hôm nay', icon: 'timeframe.today' },
+              { value: 'hourly', label: '60 phút', icon: 'timeframe.hourly' },
+              { value: 'daily', label: '7 ngày', icon: 'timeframe.daily' },
+              { value: 'month', label: settings.billingStartDay > 1 ? 'Kỳ này' : 'Tháng này', icon: 'timeframe.month' },
+            ]}
+          />
+          )}
+          <SegmentedControl<MetricMode>
+            id="metric-mode-switch"
+            size="sm"
+            value={metricMode}
+            onChange={onMetricModeChange}
+            options={[
+              {
+                value: 'energy',
+                label: 'Điện năng',
+                icon: 'metric.energy',
+                accentColor: 'var(--accent-energy)',
+              },
+              {
+                value: 'cost',
+                label: 'Tiền điện',
+                icon: 'metric.cost',
+                accentColor: 'var(--accent-cost)',
+              },
+            ]}
+          />
+        </div>
+        <div className="my-5 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xs font-medium text-[var(--text-secondary)]">
+              {metricMode === 'cost' ? 'Tiền điện ước tính' : 'Điện tiêu thụ'} · {chartTitle}
+            </h2>
+            <div className="mt-1 flex items-baseline gap-3">
+              {hasReadings || heroKwh > 0 ? <>
+                <AnimatedNumber key={metricMode} value={metricMode === 'cost' ? heroVnd : heroKwh}
+                  formatter={metricMode === 'cost' ? formatVnd : formatKwh}
+                  className="text-[32px] font-semibold tracking-tight leading-tight" />
+                <span className="text-sm font-medium text-[var(--text-secondary)]">
+                  ≈ {metricMode === 'cost' ? formatKwh(heroKwh, true) : formatVnd(heroVnd)}
+                </span>
+              </> : <span className="font-semibold text-xl">Chưa có dữ liệu</span>}
+            </div>
+          </div>
+          {hasReadings && (
+            <dl className="flex gap-6 text-right">
+              <div>
+                <dt className="text-xs text-[var(--text-secondary)]">Công suất trung bình</dt>
+                <dd className="mt-1 text-lg font-semibold">{formatWatts(heroAvgWatts)}</dd>
+              </div>
+              {peak > 0 && <div className="pl-6 border-l border-[var(--border-hairline)]">
+                <dt className="text-xs text-[var(--text-secondary)]">{!isViewingPastDay && timeframe === 'hourly' ? 'Đỉnh theo phút' : 'Cao nhất'}</dt>
+                <dd className="mt-1 text-lg font-semibold">{formatWatts(peak)}</dd>
+              </div>}
+            </dl>
+          )}
+        </div>
+        {hasReadings ? (
+            <ScreenTimeChart
+              key={`${timeframe}-${drilledDate}`}
+              data={chartData}
+              metricMode={metricMode}
+              viewKey={`${timeframe}-${drilledDate ?? 'root'}`}
+              averageValue={avgLineValue}
+              unitKind={unitKind}
+              selectedBarKey={drilledDate}
+              onBarClick={(bar) => {
+                if ((timeframe === 'daily' || timeframe === 'month') && bar.clickable) {
+                  handleSelectDailyDate(bar.key);
+                }
+              }}
+            />
+        ) : (
+          <div className="h-48 rounded-lg bg-[var(--bg-subtle)] flex flex-col items-center justify-center gap-3 text-sm text-[var(--text-secondary)]">
+            <UiIcon name="timeframe.daily" size={28} weight="duotone" />
+            {isViewingPastDay ? `Không có số liệu ngày ${selectedPastFullDate}.` :
+              snapshot ? 'Chưa có số liệu trong khoảng thời gian này.' : 'Đang chờ dữ liệu từ cảm biến.'}
+            {isViewingPastDay && <button className="text-[var(--accent-energy)]" onClick={() => handleSelectDailyDate(todayKey)}>Về hôm nay</button>}
+          </div>
+        )}
+        {hasReadings && (
+          <div className="mt-3 pt-3 border-t border-[var(--border-hairline)] grid grid-cols-4 gap-2">
+            {categories.map(([key, label]) => (
+              <button key={key} type="button" title="Xem phần cứng" onClick={() => onNavigate('hardware')}
+                className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-1.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)]">
+                <span className="size-2.5 shrink-0 rounded-[3px]" style={{background: colors[key]}} />
+                {label}
+                <strong className="font-semibold text-[var(--text-primary)]">
+                  {metricMode === 'cost' ? formatVnd(kwhToVnd(activeCatKwh[key], effectiveRate)) : formatKwh(activeCatKwh[key], true)}
+                </strong>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <DailyHistoryCard
+        days={history.days}
+        todayKey={todayKey}
+        selectedDateKey={isViewingPastDay ? drilledDate : null}
+        effectiveRateVndPerKwh={effectiveRate}
+        metricMode={metricMode}
+        liveTodayKwh={liveTodayKwhQuant}
+        liveTodayCostVnd={liveTodayCostQuant}
+        liveTodayActiveSec={liveTodayActiveMinQuant}
+        liveTodayFallbackWatts={liveTodayFallbackWatts}
+        onSelectDate={(date) => {
+          handleSelectDailyDate(date);
+          headingRef.current?.focus({ preventScroll: true });
+          headingRef.current?.closest('main')?.scrollTo(0, 0);
+        }}
+      />
+
+      <div className="grid grid-cols-1 min-[1160px]:grid-cols-12 gap-4 items-start">
+        <div className="min-[1160px]:col-span-7 space-y-5">
+
+          <LiveRunningAppsCard
+            apps={snapshot?.apps ?? []}
+            appIcons={history.appIcons}
+            effectiveRateVndPerKwh={effectiveRate}
+            metricMode={metricMode}
+            compact
+            onViewAll={() => onNavigate('apps')}
+          />
+
+          <AppUsageList
+            apps={appRows}
+            metricMode={metricMode}
+            sortMode={appSort}
+            onSortChange={setAppSort}
+            title={
+              isViewingPastDay && drilledDate
+                ? `Ứng dụng ngày ${formatShortDayLabel(drilledDate).weekday}, ${formatShortDayLabel(drilledDate).dayMonth}`
+                : 'Mức sử dụng theo ứng dụng'
+            }
+            emptyMessage={
+              isViewingPastDay && !hasSelectedDayData
+                ? 'Chưa có dữ liệu ứng dụng'
+                : undefined
+            }
+            headerExtra={
+              !isViewingPastDay ? (
+                <SegmentedControl<OverviewAppScope>
+                  id="overview-app-scope"
+                  size="sm"
+                  value={appScope}
+                  onChange={setAppScope}
+                  options={[
+                    { value: 'hour', label: 'Giờ này' },
+                    { value: 'today', label: 'Hôm nay' },
+                    { value: 'month', label: settings.billingStartDay > 1 ? 'Kỳ này' : 'Tháng này' },
+                    { value: 'year', label: 'Năm nay' },
+                  ]}
+                />
+              ) : undefined
+            }
+            maxItems={8}
+            onViewAll={() => onNavigate('apps')}
+          />
+        </div>
+
+        <div className="min-[1160px]:col-span-5 space-y-4">
+          {(snapshot || history.days.length > 0) && <ForecastCard
+            forecast={forecast}
+            settings={settings}
+            billingCycle={billingCycle}
+            monthKwh={monthKwhTotal}
+            monthCostVnd={monthCostTotal}
+            todayActiveSec={snapshot?.todayActiveSec ?? todayRecord?.activeSec ?? 0}
+            peakWattsToday={Math.max(todayRecord?.peakWatts ?? 0, snapshot?.wallWatts ?? 0)}
+            onUpdateSettings={onUpdateSettings}
+          />}
+
+          <SavingsComparisonCard
+            snapshot={snapshot}
+            history={history}
+            compact
+            onOpenDetails={() => onNavigate('power')}
+          />
+
+          {snapshot?.budget?.enabled && (
+            <button
+              type="button"
+              onClick={() => onNavigate('power')}
+              className="w-full ios-card p-4 text-left hover:border-[var(--border-strong)] transition-colors cursor-pointer space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  Hạn mức hôm nay ({Math.round(snapshot.budget.todayPct)}%)
+                </span>
+                <span
+                  className="font-mono-num text-[12px] font-bold"
+                  style={{
+                    color:
+                      snapshot.budget.status === 'exceeded'
+                        ? 'var(--accent-danger)'
+                        : snapshot.budget.status === 'warning'
+                          ? 'var(--cat-peripheral)'
+                          : 'var(--accent-cost)',
+                  }}
+                >
+                  {formatVnd(snapshot.budget.todaySpentVnd)} / {formatVnd(snapshot.budget.dailyCapVnd)}
+                </span>
+              </div>
+              <ProgressBar
+                value={snapshot.budget.todayPct}
+                size="sm"
+                color={
+                  snapshot.budget.status === 'exceeded'
+                    ? 'var(--accent-danger)'
+                    : snapshot.budget.status === 'warning'
+                      ? 'var(--cat-peripheral)'
+                      : 'var(--accent-cost)'
+                }
+              />
+              <div className="flex items-center justify-between text-[11.5px] text-[var(--text-secondary)]">
+                <span>
+                  {snapshot.automation && snapshot.automation.detectedWasteApps.length > 0
+                    ? `${snapshot.automation.detectedWasteApps.length} ứng dụng nền tiêu thụ nhiều điện`
+                    : 'Đang theo dõi hạn mức'}
+                </span>
+                <span className="font-semibold text-[var(--accent-energy)]">Tối ưu →</span>
+              </div>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onNavigate('hardware')}
+            className="w-full ios-card p-4 flex items-center justify-between text-left hover:border-[var(--border-strong)] transition-colors cursor-pointer"
+          >
+            <div>
+              <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                Linh kiện và thiết bị
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                {snapshot?.cpuSensorReal ? 'Cảm biến CPU' : 'CPU ước tính'} ·{' '}
+                {snapshot?.gpuSensorReal ? 'Cảm biến GPU' : 'GPU ước tính'} ·{' '}
+                {activePeripheralCount} ngoại vi hoạt động
+              </div>
+            </div>
+            <span className="text-[12.5px] font-semibold text-[var(--accent-energy)] shrink-0 pl-3">
+              Chi tiết →
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

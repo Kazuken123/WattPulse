@@ -1,0 +1,95 @@
+{
+  "name": "wattpulse",
+  "version": "2.0.0",
+  "description": "WattPulse — Real-time PC & Laptop power consumption, electricity cost (EVN), hardware breakdown, and smart energy automation for Windows, Linux, and macOS",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Kazuken123/WattPulse.git"
+  },
+  "homepage": "https://github.com/Kazuken123/WattPulse#readme",
+  "author": "Kazuken123",
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "build:native": "powershell -ExecutionPolicy Bypass -File scripts/build-native.ps1",
+    "build:icon": "powershell -ExecutionPolicy Bypass -File scripts/generate-icon.ps1",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build:renderer": "vite build",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "build": "npm run build:native && npm run build:icon && npm run build:electron && npm run build:renderer",
+    "dev:renderer": "vite",
+    "test": "vitest run",
+    "pack:win": "npm run build && electron-builder --win portable dir"
+  },
+  "dependencies": {
+    "@fontsource/be-vietnam-pro": "^5.2.5",
+    "@fontsource/jetbrains-mono": "^5.2.5",
+    "@phosphor-icons/react": "^2.1.10",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "motion": "^12.12.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.8",
+    "@types/node": "^22.15.29",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "@vitejs/plugin-react": "^4.5.2",
+    "electron": "^36.3.2",
+    "electron-builder": "^26.0.12",
+    "tailwindcss": "^4.1.8",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4"
+  },
+  "build": {
+    "appId": "com.wattpulse.pcenergy",
+    "productName": "WattPulse",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "native/bin/WattPulseSensor.exe",
+        "to": "native/WattPulseSensor.exe"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "compression": "normal",
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "WattPulse-${version}-Portable.exe",
+      "signExecutable": false
+    }
+  }
+}

@@ -1,0 +1,92 @@
+//! Cross-platform floating HUD seam.
+//! - Windows (`windows.rs`): Pure Native Win32 + GDI+ `UpdateLayeredWindow` (0 WebView2).
+//! - Linux & macOS (`cross_platform.rs`): Tauri floating always-on-top transparent `hud.html` window.
+
+#[derive(Debug, Clone)]
+pub struct HudRenderData {
+    pub visible: bool,
+    pub expanded: bool,
+    pub click_through: bool,
+    pub light_theme: bool,
+    pub idle_opacity: f64,
+    pub active_opacity: f64,
+    pub width: i32,
+    pub saved_pos: Option<(i32, i32)>,
+
+    pub wall_watts: f64,
+    pub today_kwh: f64,
+    pub today_vnd: f64,
+    pub month_kwh: f64,
+    pub month_vnd: f64,
+    pub cycle_label: String,
+    pub mode_accent_argb: u32,
+    pub budget_status: String,
+
+    pub saved_watts_now: f64,
+    pub baseline_wall_watts: f64,
+    pub today_saved_kwh: f64,
+    pub today_saved_vnd: f64,
+    pub month_saved_kwh: f64,
+    pub month_saved_vnd: f64,
+
+    pub cat_compute: f64,
+    pub cat_display: f64,
+    pub cat_peripheral: f64,
+    pub cat_system: f64,
+    pub top_app_name: String,
+    pub top_app_watts: f64,
+}
+
+impl Default for HudRenderData {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            expanded: false,
+            click_through: true,
+            light_theme: false,
+            idle_opacity: 0.35,
+            active_opacity: 0.96,
+            width: 412,
+            saved_pos: None,
+            wall_watts: 0.0,
+            today_kwh: 0.0,
+            today_vnd: 0.0,
+            month_kwh: 0.0,
+            month_vnd: 0.0,
+            cycle_label: "Tháng này".into(),
+            mode_accent_argb: 0xFF0A84FF,
+            budget_status: "safe".into(),
+            saved_watts_now: 0.0,
+            baseline_wall_watts: 0.0,
+            today_saved_kwh: 0.0,
+            today_saved_vnd: 0.0,
+            month_saved_kwh: 0.0,
+            month_saved_vnd: 0.0,
+            cat_compute: 0.0,
+            cat_display: 0.0,
+            cat_peripheral: 0.0,
+            cat_system: 0.0,
+            top_app_name: String::new(),
+            top_app_watts: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum HudEvent {
+    OpenDashboard,
+    PositionSaved(i32, i32),
+    WidthChanged(i32),
+    ToggleExpanded(bool),
+    ToggleVisibleHotkey,
+}
+
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::NativeHudHandle;
+
+#[cfg(not(target_os = "windows"))]
+mod cross_platform;
+#[cfg(not(target_os = "windows"))]
+pub use cross_platform::NativeHudHandle;
