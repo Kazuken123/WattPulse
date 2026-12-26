@@ -20,6 +20,11 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm test
       - run: npm run build:renderer
+      - name: Enterprise Server Build & Test
+        run: |
+          npm --prefix enterprise/server ci
+          npm --prefix enterprise/server run build
+          npm --prefix enterprise/server test
 
   rust-tests:
     name: Rust Tests (${{ matrix.os }})
