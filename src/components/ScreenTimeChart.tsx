@@ -22,12 +22,76 @@ export interface ChartBarDatum {
   clickable?: boolean;
 }
 
+export type ChartUnitKind = 'kwh' | 'watts';
+
+export function getChartBarValue(
+  bar: Pick<ChartBarDatum, 'kwh' | 'costVnd' | 'avgWatts'>,
+  metricMode: MetricMode,
+  unitKind: ChartUnitKind
+): number {
+  return metricMode === 'cost' ? bar.costVnd : unitKind === 'watts' ? bar.avgWatts : bar.kwh;
+}
+
+export function hasChartBarData(
+  bar: Pick<ChartBarDatum, 'label' | 'kwh' | 'costVnd' | 'avgWatts'>,
+  metricMode: MetricMode,
+  unitKind: ChartUnitKind
+): boolean {
+  if (!bar.label) return false;
+  return getChartBarValue(bar, metricMode, unitKind) > 0;
+}
+
+export function findDefaultInteractiveBarIndex(
+  data: ChartBarDatum[],
+  metricMode: MetricMode,
+  unitKind: ChartUnitKind,
+  selectedBarKey?: string | null
+): number {
+  if (selectedBarKey) {
+    const selectedIdx = data.findIndex(
+      (b) => b.key === selectedBarKey && hasChartBarData(b, metricMode, unitKind)
+    );
+    if (selectedIdx >= 0) return selectedIdx;
+  }
+  const currentIdx = data.findIndex(
+    (b) => b.isCurrent && hasChartBarData(b, metricMode, unitKind)
+  );
+  if (currentIdx >= 0) return currentIdx;
+  return data.findIndex((b) => hasChartBarData(b, metricMode, unitKind));
+}
+
+export function findNextInteractiveBarIndex(
+  data: ChartBarDatum[],
+  metricMode: MetricMode,
+  unitKind: ChartUnitKind,
+  currentIdx: number,
+  action: 'prev' | 'next' | 'first' | 'last'
+): number {
+  const interactiveIndices: number[] = [];
+  for (let i = 0; i < data.length; i++) {
+    if (hasChartBarData(data[i], metricMode, unitKind)) {
+      interactiveIndices.push(i);
+    }
+  }
+  if (interactiveIndices.length === 0) return -1;
+  if (action === 'first') return interactiveIndices[0];
+  if (action === 'last') return interactiveIndices[interactiveIndices.length - 1];
+  if (action === 'next') {
+    const next = interactiveIndices.find((i) => i > currentIdx);
+    return next ?? interactiveIndices[interactiveIndices.length - 1];
+  }
+  for (let i = interactiveIndices.length - 1; i >= 0; i--) {
+    if (interactiveIndices[i] < currentIdx) return interactiveIndices[i];
+  }
+  return interactiveIndices[0];
+}
+
 interface ScreenTimeChartProps {
   data: ChartBarDatum[];
   metricMode: MetricMode;
   viewKey: string;
   averageValue: number;
-  unitKind: 'kwh' | 'watts'; // hourly-live can show Watts or kWh
+  unitKind: ChartUnitKind; // hourly-live can show Watts or kWh
   onBarClick?: (bar: ChartBarDatum) => void;
   selectedBarKey?: string | null;
 }
@@ -75,9 +139,7 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
   }, []);
 
   const { maxVal, yTicks } = useMemo(() => {
-    const vals = data.map((d) =>
-      metricMode === 'cost' ? d.costVnd : unitKind === 'watts' ? d.avgWatts : d.kwh
-    );
+    const vals = data.map((d) => getChartBarValue(d, metricMode, unitKind));
     const rawMax = Math.max(...vals, averageValue, 0);
     // Clean nice ceiling (handles both Day-1 tiny Wh readings and full-week kWh/VND cleanly)
     let ceil = rawMax * 1.22;
@@ -127,20 +189,32 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
 
   const avgY = chartBottom - Math.min(1, averageValue / maxVal) * chartHeight;
 
-  const hoveredItem = hoveredIdx !== null ? data[hoveredIdx] : null;
+  const hoveredItem =
+    hoveredIdx !== null &&
+    data[hoveredIdx] &&
+    hasChartBarData(data[hoveredIdx], metricMode, unitKind)
+      ? data[hoveredIdx]
+      : null;
+  const effectiveHoveredIdx = hoveredItem ? hoveredIdx : null;
   const TOOLTIP_WIDTH = 316;
 
-  const getBarValue = (bar: ChartBarDatum) =>
-    metricMode === 'cost' ? bar.costVnd : unitKind === 'watts' ? bar.avgWatts : bar.kwh;
+  const handleClearHover = () => {
+    setHoveredIdx(null);
+    setTooltipPos(null);
+  };
 
   const handleBarHover = (idx: number) => {
-    setHoveredIdx(idx);
     const bar = data[idx];
+    if (!bar || !hasChartBarData(bar, metricMode, unitKind)) {
+      handleClearHover();
+      return;
+    }
+    setHoveredIdx(idx);
     const svg = svgRef.current;
     const wrapper = wrapperRef.current;
-    if (!bar || !svg || !wrapper) return;
+    if (!svg || !wrapper) return;
 
-    const totalVal = getBarValue(bar);
+    const totalVal = getChartBarValue(bar, metricMode, unitKind);
     const totalH = totalVal > 0 ? Math.max(4, (totalVal / maxVal) * chartHeight) : 0;
     const cx = plotLeft + idx * slotWidth + slotWidth / 2;
     const barTopY = chartBottom - totalH;
@@ -174,30 +248,24 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
     });
   };
 
-  const handleClearHover = () => {
-    setHoveredIdx(null);
-    setTooltipPos(null);
-  };
-
-  const defaultTabIdx = useMemo(() => {
-    const selectedIdx = selectedBarKey ? data.findIndex((b) => b.key === selectedBarKey) : -1;
-    if (selectedIdx >= 0) return selectedIdx;
-    const currentIdx = data.findIndex((b) => b.isCurrent);
-    if (currentIdx >= 0) return currentIdx;
-    const firstNonEmpty = data.findIndex((b) => b.kwh > 0 || b.avgWatts > 0);
-    return firstNonEmpty >= 0 ? firstNonEmpty : 0;
-  }, [data, selectedBarKey]);
+  const defaultTabIdx = useMemo(
+    () => findDefaultInteractiveBarIndex(data, metricMode, unitKind, selectedBarKey),
+    [data, metricMode, unitKind, selectedBarKey]
+  );
 
   const activeTabIdx =
-    focusedIdx !== null && focusedIdx >= 0 && focusedIdx < data.length
+    focusedIdx !== null &&
+    focusedIdx >= 0 &&
+    focusedIdx < data.length &&
+    hasChartBarData(data[focusedIdx], metricMode, unitKind)
       ? focusedIdx
       : defaultTabIdx;
 
   const focusBarAt = (nextIdx: number) => {
-    const clamped = Math.max(0, Math.min(data.length - 1, nextIdx));
-    setFocusedIdx(clamped);
-    barRefs.current[clamped]?.focus({ preventScroll: true });
-    handleBarHover(clamped);
+    if (nextIdx < 0 || nextIdx >= data.length) return;
+    setFocusedIdx(nextIdx);
+    barRefs.current[nextIdx]?.focus({ preventScroll: true });
+    handleBarHover(nextIdx);
   };
 
   return (
@@ -363,12 +431,8 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
         {data.map((bar, idx) => {
           const cx = plotLeft + idx * slotWidth + slotWidth / 2;
           const bx = cx - barWidth / 2;
-          const totalVal =
-            metricMode === 'cost'
-              ? bar.costVnd
-              : unitKind === 'watts'
-                ? bar.avgWatts
-                : bar.kwh;
+          const hasData = hasChartBarData(bar, metricMode, unitKind);
+          const totalVal = getChartBarValue(bar, metricMode, unitKind);
 
           const rawTotalH = totalVal > 0 ? Math.max(4, (totalVal / maxVal) * chartHeight) : 0;
           // Snap to 0.5px so tiny 0.00004 kWh 1-second ticks do NOT restart 120 Framer Motion SVG loops every second!
@@ -392,9 +456,9 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
             }
           }
 
-          const isHovered = hoveredIdx === idx;
+          const isHovered = effectiveHoveredIdx === idx;
           const isSelected = selectedBarKey === bar.key;
-          const dimmed = hoveredIdx !== null && !isHovered;
+          const dimmed = effectiveHoveredIdx !== null && !isHovered;
 
           const labelStep = unitKind === 'watts' ? Math.max(1, Math.ceil(count / 7)) :
             count === 24 ? 3 : count <= 10 ? 1 : 5;
@@ -412,37 +476,45 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
               ref={(el) => {
                 barRefs.current[idx] = el;
               }}
-              className={bar.clickable ? 'cursor-pointer outline-none' : 'cursor-default outline-none'}
-              role={bar.clickable ? 'button' : 'img'}
-              aria-label={`${bar.fullTitle}, ${formatKwh(bar.kwh, true)}, ${formatVnd(bar.costVnd)}`}
-              tabIndex={idx === activeTabIdx ? 0 : -1}
-              onFocus={() => {
-                setFocusedIdx(idx);
-                handleBarHover(idx);
-              }}
-              onBlur={handleClearHover}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  handleClearHover();
-                } else if (e.key === 'ArrowRight') {
-                  e.preventDefault();
-                  focusBarAt(idx + 1);
-                } else if (e.key === 'ArrowLeft') {
-                  e.preventDefault();
-                  focusBarAt(idx - 1);
-                } else if (e.key === 'Home') {
-                  e.preventDefault();
-                  focusBarAt(0);
-                } else if (e.key === 'End') {
-                  e.preventDefault();
-                  focusBarAt(data.length - 1);
-                } else if (bar.clickable && (e.key === 'Enter' || e.key === ' ')) {
-                  e.preventDefault();
-                  onBarClick?.(bar);
-                }
-              }}
-              onMouseEnter={() => bar.label && handleBarHover(idx)}
-              onClick={() => bar.clickable && onBarClick?.(bar)}
+              className={hasData && bar.clickable ? 'cursor-pointer outline-none' : 'cursor-default outline-none'}
+              role={hasData ? (bar.clickable ? 'button' : 'img') : undefined}
+              aria-label={hasData ? `${bar.fullTitle}, ${formatKwh(bar.kwh, true)}, ${formatVnd(bar.costVnd)}` : undefined}
+              tabIndex={hasData && idx === activeTabIdx ? 0 : -1}
+              onFocus={
+                hasData
+                  ? () => {
+                      setFocusedIdx(idx);
+                      handleBarHover(idx);
+                    }
+                  : undefined
+              }
+              onBlur={hasData ? handleClearHover : undefined}
+              onKeyDown={
+                hasData
+                  ? (e) => {
+                      if (e.key === 'Escape') {
+                        handleClearHover();
+                      } else if (e.key === 'ArrowRight') {
+                        e.preventDefault();
+                        focusBarAt(findNextInteractiveBarIndex(data, metricMode, unitKind, idx, 'next'));
+                      } else if (e.key === 'ArrowLeft') {
+                        e.preventDefault();
+                        focusBarAt(findNextInteractiveBarIndex(data, metricMode, unitKind, idx, 'prev'));
+                      } else if (e.key === 'Home') {
+                        e.preventDefault();
+                        focusBarAt(findNextInteractiveBarIndex(data, metricMode, unitKind, idx, 'first'));
+                      } else if (e.key === 'End') {
+                        e.preventDefault();
+                        focusBarAt(findNextInteractiveBarIndex(data, metricMode, unitKind, idx, 'last'));
+                      } else if (bar.clickable && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        onBarClick?.(bar);
+                      }
+                    }
+                  : undefined
+              }
+              onMouseEnter={() => (hasData ? handleBarHover(idx) : handleClearHover())}
+              onClick={() => hasData && bar.clickable && onBarClick?.(bar)}
             >
               {/* Hover column backdrop */}
               <rect
