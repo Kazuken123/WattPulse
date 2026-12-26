@@ -4,8 +4,10 @@ import {
   buildDayPickerOptions,
   buildMonthCalendarGrid,
   buildPreviousDaysList,
+  findEarliestRecordedDateKey,
   formatDayStepperLabel,
   getEarliestRecordedDateKey,
+  getEmptyDayStatusLabel,
   getMinWeekOffset,
   getMondayOfWeek,
   shiftDateKey,
@@ -181,11 +183,20 @@ describe('dailyHistory weekly & previous-days helpers', () => {
     expect(cells[0].dateKey).toBe('2026-11-30');
     expect(cells[0].inCurrentMonth).toBe(false);
 
-    // Dec 14 has no data -> past empty day ("Máy tính chưa xuất hiện")
+    // Dec 14 has no data -> past empty day BEFORE earliest recorded day (Dec 15) -> "Máy tính chưa xuất hiện"
     const dec14 = cells.find((c) => c.dateKey === '2026-12-14')!;
     expect(dec14.inCurrentMonth).toBe(true);
     expect(dec14.hasData).toBe(false);
     expect(dec14.isFuture).toBe(false);
+    expect(dec14.isBeforeFirstRecord).toBe(true);
+    expect(getEmptyDayStatusLabel(dec14)).toBe('Máy tính chưa xuất hiện');
+
+    // Dec 20 is a gap AFTER earliest recorded day (Dec 15) -> "Chưa có dữ liệu"
+    const dec20 = cells.find((c) => c.dateKey === '2026-12-20')!;
+    expect(dec20.hasData).toBe(false);
+    expect(dec20.isBeforeFirstRecord).toBe(false);
+    expect(getEmptyDayStatusLabel(dec20)).toBe('Chưa có dữ liệu');
+    expect(findEarliestRecordedDateKey([makeDay('2026-12-15', 1.5), makeDay('2026-12-25', 2.0)])).toBe('2026-12-15');
 
     // Dec 25 has data
     const dec25 = cells.find((c) => c.dateKey === '2026-12-25')!;
@@ -203,5 +214,6 @@ describe('dailyHistory weekly & previous-days helpers', () => {
     const dec27 = cells.find((c) => c.dateKey === '2026-12-27')!;
     expect(dec27.isFuture).toBe(true);
     expect(dec27.hasData).toBe(false);
+    expect(getEmptyDayStatusLabel(dec27)).toBe('Chưa tới');
   });
 });

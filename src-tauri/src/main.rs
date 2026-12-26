@@ -3,6 +3,7 @@
 mod app_catalog;
 mod automation;
 mod db;
+mod enterprise;
 mod hud;
 mod savings;
 mod sensors;
@@ -38,9 +39,13 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
-use automation::{PowerAutomationEngine, WindowsSystemController};
+use automation::{get_mode_meta, PowerAutomationEngine, WindowsSystemController};
 use db::EnergyStore;
-use hud::{HudEvent, HudRenderData, NativeHudHandle};
+use enterprise::{
+    apply_policy_to_settings, build_heartbeat_payload, enroll_with_server, normalize_server_url,
+    send_heartbeat, unenroll_with_server, EnrollRequest, EnterpriseActionResult, UnenrollRequest,
+};
+use hud::{HudEvent, HudRenderData, HudSceneTracker, NativeHudHandle};
 use sensors::TelemetryCollector;
 use smart_plug::{poll_smart_plug, to_live_status, SmartPlugTestResult};
 use types::{
@@ -51,8 +56,53 @@ use types::{
 struct AppCore {
     store: EnergyStore,
     automation: PowerAutomationEngine,
+    hud_scene: HudSceneTracker,
+    last_gpu_encode_pct: f64,
     latest_snapshot: Option<LiveSnapshot>,
     latest_smart_plug: Option<SmartPlugLiveStatus>,
+}
+
+impl AppCore {
+    fn build_hud(&self) -> HudRenderData {
+        build_hud_render_data(
+            self.store.settings(),
+            self.latest_snapshot.as_ref(),
+            &self.hud_scene,
+            self.last_gpu_encode_pct,
+        )
+    }
+
+    fn apply_user_power_mode(&mut self, mode: &str) -> (AppSettings, HudRenderData, Option<LiveSnapshot>) {
+        self.store.settings_mut().power_automation.active_mode = mode.to_string();
+        self.store.save_settings();
+        let settings_clone = self.store.settings().clone();
+        let cancelled_boost = self.automation.apply_manual_mode(mode, &settings_clone);
+        let plan = self.automation.active_power_plan().to_string();
+        let hz = self.automation.current_refresh_hz();
+        self.hud_scene
+            .on_manual_mode_change(mode, cancelled_boost, &plan, hz);
+
+        // Immediately sync latest_snapshot so Dashboard top bar & HUD reflect the change with 0ms lag
+        if let Some(ref mut snap) = self.latest_snapshot {
+            if let Some(ref mut auto) = snap.automation {
+                auto.active_mode = mode.to_string();
+                auto.effective_mode = mode.to_string();
+                auto.game_boost_active = false;
+                auto.boost_reason = None;
+                auto.active_power_plan = plan;
+                auto.current_refresh_hz = hz;
+                auto.hud_scene = Some(self.hud_scene.current_scene().as_str().to_string());
+                auto.hud_scene_app_name = Some(self.hud_scene.current_app_name().to_string());
+            }
+        }
+
+        let hd = self.build_hud();
+        let snap_for_emit = self.latest_snapshot.clone().map(|mut s| {
+            self.store.strip_sent_icons_from_snapshot(&mut s);
+            s
+        });
+        (settings_clone, hd, snap_for_emit)
+    }
 }
 
 struct SharedState {
@@ -256,10 +306,32 @@ fn mode_accent_argb(mode: &str) -> u32 {
     }
 }
 
-fn build_hud_render_data(settings: &AppSettings, snap: Option<&LiveSnapshot>) -> HudRenderData {
+fn short_plan_label_for_hud(plan: &str) -> &'static str {
+    match plan {
+        "high" => "High Perf",
+        "saver" => "Power Saver",
+        _ => "Balanced",
+    }
+}
+
+fn build_hud_render_data(
+    settings: &AppSettings,
+    snap: Option<&LiveSnapshot>,
+    hud_scene: &HudSceneTracker,
+    gpu_encode_pct: f64,
+) -> HudRenderData {
     let mode_id = snap
         .and_then(|s| s.automation.as_ref().map(|a| a.effective_mode.as_str()))
         .unwrap_or(settings.power_automation.active_mode.as_str());
+    let mode_meta = get_mode_meta(mode_id);
+    let plan_raw = snap
+        .and_then(|s| s.automation.as_ref().map(|a| a.active_power_plan.as_str()))
+        .unwrap_or(mode_meta.windows_plan);
+    let refresh_hz = snap
+        .and_then(|s| s.automation.as_ref().map(|a| a.current_refresh_hz))
+        .unwrap_or(60);
+    let scene = hud_scene.current_scene();
+    let app_name = hud_scene.current_app_name();
 
     let mut d = HudRenderData {
         visible: settings.hud_visible,
@@ -270,12 +342,33 @@ fn build_hud_render_data(settings: &AppSettings, snap: Option<&LiveSnapshot>) ->
         active_opacity: settings.hud_opacity,
         width: settings.hud_width.clamp(340, 540),
         saved_pos: settings.hud_position.as_ref().map(|p| (p.x, p.y)),
+        scene,
+        scene_app_name: app_name.to_string(),
+        mascot: hud::HudMascot::for_scene(scene, mode_id, app_name),
+        mode_label: mode_meta.name.to_string(),
+        auto_boost_active: snap
+            .and_then(|s| s.automation.as_ref().map(|a| a.game_boost_active))
+            .unwrap_or(false),
+        boost_reason: snap
+            .and_then(|s| s.automation.as_ref().and_then(|a| a.boost_reason.clone())),
+        power_plan_label: short_plan_label_for_hud(plan_raw).to_string(),
+        refresh_hz,
+        banner: hud_scene.latest_banner().cloned(),
         mode_accent_argb: mode_accent_argb(mode_id),
+        gpu_encode_pct,
         ..Default::default()
     };
 
     if let Some(s) = snap {
         d.wall_watts = s.wall_watts;
+        d.cpu_watts = s.cpu_watts;
+        d.cpu_util_pct = s.cpu_util_pct;
+        d.cpu_temp_c = s.cpu_temp_c;
+        d.gpu_watts = s.gpu_watts;
+        d.gpu_util_pct = s.gpu_util_pct;
+        d.gpu_temp_c = s.gpu_temp_c;
+        d.ram_used_gb = s.ram_used_gb;
+        d.ram_total_gb = s.ram_total_gb;
         d.today_kwh = s.today_kwh;
         d.today_vnd = s.today_cost_vnd;
         d.month_kwh = s.month_kwh;
@@ -462,7 +555,7 @@ fn update_settings(
     let (saved, hud_data) = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         let saved = core.store.update_settings_from_value(patch);
-        let hud_data = build_hud_render_data(&saved, core.latest_snapshot.as_ref());
+        let hud_data = core.build_hud();
         (saved, hud_data)
     };
     if startup_changed {
@@ -486,18 +579,37 @@ fn apply_power_mode(
     state: tauri::State<'_, SharedState>,
     mode: String,
 ) -> Result<ModeResult, String> {
-    let (saved, hud_data) = {
+    let (saved, hud_data, snap_emit) = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-        core.store.settings_mut().power_automation.active_mode = mode.clone();
-        core.store.save_settings();
-        let settings_clone = core.store.settings().clone();
-        core.automation.apply_mode(&mode, &settings_clone, None);
-        let hd = build_hud_render_data(&settings_clone, core.latest_snapshot.as_ref());
-        (settings_clone, hd)
+        core.apply_user_power_mode(&mode)
     };
     state.hud.update(hud_data);
     let _ = app.emit("wattpulse:settings", &saved);
+    if let Some(s) = snap_emit {
+        let _ = app.emit("wattpulse:tick", &s);
+    }
     Ok(ModeResult { ok: true, mode })
+}
+
+#[tauri::command]
+fn preview_hud_scene(
+    state: tauri::State<'_, SharedState>,
+    scene: String,
+) -> Result<OkResult, String> {
+    let hud_data = {
+        let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+        let now_ms = Local::now().timestamp_millis();
+        let mode_id = core.store.settings().power_automation.active_mode.clone();
+        let plan = core.automation.active_power_plan().to_string();
+        let hz = core.automation.current_refresh_hz();
+        let AppCore { latest_snapshot, hud_scene, .. } = &mut *core;
+        let apps = latest_snapshot.as_ref().map(|s| s.apps.as_slice()).unwrap_or_default();
+        let (target, top_app) = hud::scene::preview_target(&scene, apps);
+        hud_scene.trigger_preview(target, now_ms, &mode_id, &plan, hz, top_app);
+        core.build_hud()
+    };
+    state.hud.update(hud_data);
+    Ok(OkResult { ok: true })
 }
 
 #[derive(Serialize)]
@@ -871,7 +983,7 @@ fn toggle_hud(
         core.store.settings_mut().hud_visible = next;
         core.store.save_settings();
         let s = core.store.settings().clone();
-        let hd = build_hud_render_data(&s, core.latest_snapshot.as_ref());
+        let hd = core.build_hud();
         (s, hd)
     };
     state.hud.update(hud_data);
@@ -886,7 +998,7 @@ fn snap_hud_top_right(app: AppHandle, state: tauri::State<'_, SharedState>) -> R
         core.store.settings_mut().hud_position = None;
         core.store.save_settings();
         let s = core.store.settings().clone();
-        let hd = build_hud_render_data(&s, core.latest_snapshot.as_ref());
+        let hd = core.build_hud();
         (s, hd)
     };
     state.hud.update(hud_data);
@@ -901,6 +1013,37 @@ fn set_hud_awake(state: tauri::State<'_, SharedState>, awake: bool) {
 }
 
 #[tauri::command]
+fn hud_drag_start(state: tauri::State<'_, SharedState>) {
+    state.hud.start_drag();
+}
+
+#[tauri::command]
+fn hud_drag_end(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+    moved: bool,
+) -> Result<Option<HudPosition>, String> {
+    if !moved {
+        return Ok(None);
+    }
+    let Some((x, y)) = state.hud.finish_drag() else {
+        return Ok(None);
+    };
+    let pos = HudPosition { x, y };
+    let (saved, hud_data) = {
+        let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+        core.store.settings_mut().hud_position = Some(pos.clone());
+        core.store.save_settings();
+        let s = core.store.settings().clone();
+        let hd = core.build_hud();
+        (s, hd)
+    };
+    state.hud.update(hud_data);
+    let _ = app.emit("wattpulse:settings", &saved);
+    Ok(Some(pos))
+}
+
+#[tauri::command]
 fn set_hud_width(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
@@ -912,7 +1055,7 @@ fn set_hud_width(
         core.store.settings_mut().hud_width = clamped;
         core.store.save_settings();
         let s = core.store.settings().clone();
-        let hd = build_hud_render_data(&s, core.latest_snapshot.as_ref());
+        let hd = core.build_hud();
         (s, hd)
     };
     state.hud.update(hud_data);
@@ -931,7 +1074,7 @@ fn set_hud_click_through(
         core.store.settings_mut().hud_click_through = enabled;
         core.store.save_settings();
         let s = core.store.settings().clone();
-        let hd = build_hud_render_data(&s, core.latest_snapshot.as_ref());
+        let hd = core.build_hud();
         (s, hd)
     };
     state.hud.update(hud_data);
@@ -950,7 +1093,7 @@ fn set_hud_expanded(
         core.store.settings_mut().hud_expanded = expanded;
         core.store.save_settings();
         let s = core.store.settings().clone();
-        let hd = build_hud_render_data(&s, core.latest_snapshot.as_ref());
+        let hd = core.build_hud();
         (s, hd)
     };
     state.hud.update(hud_data);
@@ -1031,6 +1174,342 @@ fn reset_history(app: AppHandle, state: tauri::State<'_, SharedState>) -> Result
 }
 
 // ============================================================================
+// Enterprise Mode Commands (Personal / Employee Lock / Admin Portal Gate)
+// ============================================================================
+
+#[tauri::command]
+fn set_app_mode_personal(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+) -> Result<EnterpriseActionResult, String> {
+    let saved = {
+        let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+        if core.store.settings().enterprise.app_mode == "enterprise_employee"
+            && core.store.settings().enterprise.policy.require_admin_to_unenroll
+        {
+            return Ok(EnterpriseActionResult {
+                ok: false,
+                settings: Some(core.store.settings().clone()),
+                error: Some(
+                    "Máy đang thuộc quản lý Doanh nghiệp. Cần xác thực Quản trị viên hoặc Mã gỡ (Unenroll OTP) để đổi chế độ."
+                        .into(),
+                ),
+                requires_totp: None,
+            });
+        }
+        core.store.settings_mut().enterprise.app_mode = "personal".into();
+        core.store.save_settings();
+        core.store.settings().clone()
+    };
+    let _ = app.emit("wattpulse:settings", &saved);
+    Ok(EnterpriseActionResult {
+        ok: true,
+        settings: Some(saved),
+        error: None,
+        requires_totp: None,
+    })
+}
+
+#[tauri::command]
+fn open_mode_selector(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+) -> Result<EnterpriseActionResult, String> {
+    let saved = {
+        let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+        if core.store.settings().enterprise.app_mode == "enterprise_employee"
+            && core.store.settings().enterprise.policy.require_admin_to_unenroll
+        {
+            return Ok(EnterpriseActionResult {
+                ok: false,
+                settings: Some(core.store.settings().clone()),
+                error: Some(
+                    "Chế độ Nhân viên đang được khóa bởi chính sách công ty. Hãy dùng mục Rời khỏi Doanh nghiệp với mã xác thực của Admin."
+                        .into(),
+                ),
+                requires_totp: None,
+            });
+        }
+        core.store.settings_mut().enterprise.app_mode = "unset".into();
+        core.store.save_settings();
+        core.store.settings().clone()
+    };
+    let _ = app.emit("wattpulse:settings", &saved);
+    Ok(EnterpriseActionResult {
+        ok: true,
+        settings: Some(saved),
+        error: None,
+        requires_totp: None,
+    })
+}
+
+#[tauri::command]
+fn set_app_mode_admin_portal(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+    server_url: Option<String>,
+) -> Result<EnterpriseActionResult, String> {
+    let saved = {
+        let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+        if core.store.settings().enterprise.app_mode == "enterprise_employee"
+            && core.store.settings().enterprise.policy.require_admin_to_unenroll
+        {
+            return Ok(EnterpriseActionResult {
+                ok: false,
+                settings: Some(core.store.settings().clone()),
+                error: Some(
+                    "Máy nhân viên đang bị khóa không thể chuyển sang cổng Quản trị."
+                        .into(),
+                ),
+                requires_totp: None,
+            });
+        }
+        if let Some(url) = server_url {
+            if let Ok(clean) = normalize_server_url(&url) {
+                core.store.settings_mut().enterprise.server_url = clean;
+            }
+        }
+        core.store.settings_mut().enterprise.app_mode = "enterprise_admin".into();
+        core.store.save_settings();
+        core.store.settings().clone()
+    };
+    let _ = app.emit("wattpulse:settings", &saved);
+    Ok(EnterpriseActionResult {
+        ok: true,
+        settings: Some(saved),
+        error: None,
+        requires_totp: None,
+    })
+}
+
+#[tauri::command]
+async fn enterprise_enroll(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+    req: EnrollRequest,
+) -> Result<EnterpriseActionResult, String> {
+    let core_arc = state.core.clone();
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let snap_opt = core_arc
+            .lock()
+            .ok()
+            .and_then(|c| c.latest_snapshot.clone());
+
+        match enroll_with_server(&req, snap_opt.as_ref()) {
+            Ok((base_url, resp)) => {
+                let now_ms = Local::now().timestamp_millis();
+                let (saved, hb_payload_opt) = {
+                    let mut core = match core_arc.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return EnterpriseActionResult {
+                                ok: false,
+                                settings: None,
+                                error: Some("Lock error".into()),
+                                requires_totp: None,
+                            }
+                        }
+                    };
+                    core.store.set_enterprise_device_token(&resp.device_token);
+                    {
+                        let s = core.store.settings_mut();
+                        s.enterprise.app_mode = "enterprise_employee".into();
+                        s.enterprise.server_url = base_url.clone();
+                        s.enterprise.org_id = resp.org_id.clone();
+                        s.enterprise.org_name = resp.org_name.clone();
+                        s.enterprise.department = resp.department.clone();
+                        s.enterprise.device_id = resp.device_id.clone();
+                        s.enterprise.device_name = if req.display_name.trim().is_empty() {
+                            enterprise::detect_hostname()
+                        } else {
+                            req.display_name.trim().to_string()
+                        };
+                        s.enterprise.enrolled_at = Some(now_ms);
+                        s.enterprise.last_sync_ts = Some(now_ms);
+                        s.enterprise.last_sync_error = None;
+                        apply_policy_to_settings(s, &resp.policy);
+                    }
+                    core.store.save_settings();
+                    let s_clone = core.store.settings().clone();
+                    let hb = core
+                        .latest_snapshot
+                        .as_ref()
+                        .map(|snap| build_heartbeat_payload(snap, &s_clone));
+                    (s_clone, hb)
+                };
+
+                if let Some(hb) = hb_payload_opt {
+                    let _ = send_heartbeat(&base_url, &resp.device_token, &hb);
+                }
+
+                let _ = app_clone.emit("wattpulse:settings", &saved);
+                EnterpriseActionResult {
+                    ok: true,
+                    settings: Some(saved),
+                    error: None,
+                    requires_totp: None,
+                }
+            }
+            Err(err) => EnterpriseActionResult {
+                ok: false,
+                settings: None,
+                error: Some(err),
+                requires_totp: None,
+            },
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn enterprise_unenroll(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+    req: UnenrollRequest,
+) -> Result<EnterpriseActionResult, String> {
+    let core_arc = state.core.clone();
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (server_url, token_opt) = {
+            let core = match core_arc.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return EnterpriseActionResult {
+                        ok: false,
+                        settings: None,
+                        error: Some("Lock error".into()),
+                        requires_totp: None,
+                    }
+                }
+            };
+            (
+                core.store.settings().enterprise.server_url.clone(),
+                core.store.enterprise_device_token(),
+            )
+        };
+
+        let Some(device_token) = token_opt else {
+            return EnterpriseActionResult {
+                ok: false,
+                settings: None,
+                error: Some("Không tìm thấy token thiết bị đang hoạt động.".into()),
+                requires_totp: None,
+            };
+        };
+
+        match unenroll_with_server(&server_url, &device_token, &req) {
+            Ok(()) => {
+                let saved = {
+                    let mut core = match core_arc.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return EnterpriseActionResult {
+                                ok: false,
+                                settings: None,
+                                error: Some("Lock error".into()),
+                                requires_totp: None,
+                            }
+                        }
+                    };
+                    core.store.clear_enterprise_device_token();
+                    core.store.settings_mut().enterprise = crate::types::EnterpriseSettings::default();
+                    core.store.save_settings();
+                    core.store.settings().clone()
+                };
+                let _ = app_clone.emit("wattpulse:settings", &saved);
+                EnterpriseActionResult {
+                    ok: true,
+                    settings: Some(saved),
+                    error: None,
+                    requires_totp: None,
+                }
+            }
+            Err((msg, req_totp)) => EnterpriseActionResult {
+                ok: false,
+                settings: None,
+                error: Some(msg),
+                requires_totp: if req_totp { Some(true) } else { None },
+            },
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn enterprise_sync_now(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+) -> Result<EnterpriseActionResult, String> {
+    let core_arc = state.core.clone();
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let work = core_arc.lock().ok().and_then(|core| {
+            if core.store.settings().enterprise.app_mode != "enterprise_employee" {
+                return None;
+            }
+            let token = core.store.enterprise_device_token()?;
+            let snap = core.latest_snapshot.clone()?;
+            let url = core.store.settings().enterprise.server_url.clone();
+            let payload = build_heartbeat_payload(&snap, core.store.settings());
+            Some((url, token, payload))
+        });
+
+        let Some((url, token, payload)) = work else {
+            return EnterpriseActionResult {
+                ok: false,
+                settings: None,
+                error: Some("Máy chưa kích hoạt chế độ Nhân viên hoặc chưa có dữ liệu đo.".into()),
+                requires_totp: None,
+            };
+        };
+
+        let now_ms = Local::now().timestamp_millis();
+        match send_heartbeat(&url, &token, &payload) {
+            Ok(resp) => {
+                let saved = {
+                    let mut core = core_arc.lock().unwrap();
+                    let s = core.store.settings_mut();
+                    s.enterprise.last_sync_ts = Some(now_ms);
+                    s.enterprise.last_sync_error = None;
+                    if let Some(pol) = resp.policy {
+                        apply_policy_to_settings(s, &pol);
+                    }
+                    core.store.save_settings();
+                    core.store.settings().clone()
+                };
+                let _ = app_clone.emit("wattpulse:settings", &saved);
+                EnterpriseActionResult {
+                    ok: true,
+                    settings: Some(saved),
+                    error: None,
+                    requires_totp: None,
+                }
+            }
+            Err(err) => {
+                let saved = {
+                    let mut core = core_arc.lock().unwrap();
+                    core.store.settings_mut().enterprise.last_sync_error = Some(err.clone());
+                    core.store.save_settings();
+                    core.store.settings().clone()
+                };
+                let _ = app_clone.emit("wattpulse:settings", &saved);
+                EnterpriseActionResult {
+                    ok: false,
+                    settings: Some(saved),
+                    error: Some(err),
+                    requires_totp: None,
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+// ============================================================================
 // Main Entry Point
 // ============================================================================
 
@@ -1053,6 +1532,8 @@ fn main() {
     let core = Arc::new(Mutex::new(AppCore {
         store,
         automation,
+        hud_scene: HudSceneTracker::new(),
+        last_gpu_encode_pct: 0.0,
         latest_snapshot: None,
         latest_smart_plug: None,
     }));
@@ -1081,7 +1562,7 @@ fn main() {
             // 1. Spawn Native Win32/GDI+ Floating HUD (Zero WebView2!)
             let init_hud_data = {
                 let g = core_for_setup.lock().unwrap();
-                build_hud_render_data(g.store.settings(), None)
+                g.build_hud()
             };
             let core_hud_cb = core_for_setup.clone();
             let app_hud_cb = app_handle.clone();
@@ -1109,7 +1590,7 @@ fn main() {
                             c.store.settings_mut().hud_expanded = exp;
                             c.store.save_settings();
                             let s = c.store.settings().clone();
-                            let hd = build_hud_render_data(&s, c.latest_snapshot.as_ref());
+                            let hd = c.build_hud();
                             drop(c);
                             if let Some(st) = app_hud_cb.try_state::<SharedState>() {
                                 st.hud.update(hd);
@@ -1123,7 +1604,7 @@ fn main() {
                             c.store.settings_mut().hud_visible = next;
                             c.store.save_settings();
                             let s = c.store.settings().clone();
-                            let hd = build_hud_render_data(&s, c.latest_snapshot.as_ref());
+                            let hd = c.build_hud();
                             drop(c);
                             if let Some(st) = app_hud_cb.try_state::<SharedState>() {
                                 st.hud.update(hd);
@@ -1171,17 +1652,15 @@ fn main() {
                     "mode_freedom" | "mode_balanced" | "mode_eco" | "mode_ultra" => {
                         let mode = ev.id().as_ref().trim_start_matches("mode_").to_string();
                         if let Some(st) = app.try_state::<SharedState>() {
-                            let (saved, hd) = {
+                            let (saved, hd, snap_emit) = {
                                 let mut c = st.core.lock().unwrap();
-                                c.store.settings_mut().power_automation.active_mode = mode.clone();
-                                c.store.save_settings();
-                                let sc = c.store.settings().clone();
-                                c.automation.apply_mode(&mode, &sc, None);
-                                let hd = build_hud_render_data(&sc, c.latest_snapshot.as_ref());
-                                (sc, hd)
+                                c.apply_user_power_mode(&mode)
                             };
                             st.hud.update(hd);
                             let _ = app.emit("wattpulse:settings", &saved);
+                            if let Some(s) = snap_emit {
+                                let _ = app.emit("wattpulse:tick", &s);
+                            }
                         }
                     }
                     "toggle_hud" => {
@@ -1192,7 +1671,7 @@ fn main() {
                                 c.store.settings_mut().hud_visible = next;
                                 c.store.save_settings();
                                 let sc = c.store.settings().clone();
-                                let hd = build_hud_render_data(&sc, c.latest_snapshot.as_ref());
+                                let hd = c.build_hud();
                                 (sc, hd)
                             };
                             st.hud.update(hd);
@@ -1206,7 +1685,7 @@ fn main() {
                                 c.store.settings_mut().hud_position = None;
                                 c.store.save_settings();
                                 let sc = c.store.settings().clone();
-                                let hd = build_hud_render_data(&sc, c.latest_snapshot.as_ref());
+                                let hd = c.build_hud();
                                 (sc, hd)
                             };
                             st.hud.update(hd);
@@ -1271,6 +1750,64 @@ fn main() {
                 });
             }
 
+            // 3b. Dedicated Enterprise Employee Telemetry Heartbeat Thread (Zero UI blocking!)
+            {
+                let core_ent = core_for_setup.clone();
+                let quit_ent = quitting_for_setup.clone();
+                let app_ent = app_handle.clone();
+                thread::spawn(move || {
+                    while !quit_ent.load(Ordering::Relaxed) {
+                        let work = core_ent.lock().ok().and_then(|c| {
+                            let ent = &c.store.settings().enterprise;
+                            if ent.app_mode != "enterprise_employee" || ent.server_url.is_empty() {
+                                return None;
+                            }
+                            let token = c.store.enterprise_device_token()?;
+                            let snap = c.latest_snapshot.as_ref()?;
+                            let payload = build_heartbeat_payload(snap, c.store.settings());
+                            let interval = ent.policy.telemetry_interval_sec.clamp(15, 600) as u64;
+                            Some((ent.server_url.clone(), token, payload, interval))
+                        });
+
+                        if let Some((url, token, payload, interval_sec)) = work {
+                            let now_ms = Local::now().timestamp_millis();
+                            match send_heartbeat(&url, &token, &payload) {
+                                Ok(resp) => {
+                                    if let Ok(mut c) = core_ent.lock() {
+                                        let s = c.store.settings_mut();
+                                        s.enterprise.last_sync_ts = Some(now_ms);
+                                        s.enterprise.last_sync_error = None;
+                                        if let Some(pol) = resp.policy {
+                                            apply_policy_to_settings(s, &pol);
+                                        }
+                                        c.store.save_settings();
+                                        let sc = c.store.settings().clone();
+                                        let _ = app_ent.emit("wattpulse:settings", &sc);
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Ok(mut c) = core_ent.lock() {
+                                        c.store.settings_mut().enterprise.last_sync_error =
+                                            Some(err);
+                                        c.store.save_settings();
+                                        let sc = c.store.settings().clone();
+                                        let _ = app_ent.emit("wattpulse:settings", &sc);
+                                    }
+                                }
+                            }
+                            for _ in 0..interval_sec {
+                                if quit_ent.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_secs(1));
+                            }
+                        } else {
+                            thread::sleep(Duration::from_secs(4));
+                        }
+                    }
+                });
+            }
+
             // 4. Main Pure-Rust Win32 Telemetry + Automation Loop
             {
                 let core_t = core_for_setup.clone();
@@ -1298,9 +1835,13 @@ fn main() {
                             let AppCore {
                                 ref mut store,
                                 ref mut automation,
+                                ref mut hud_scene,
+                                ref mut last_gpu_encode_pct,
                                 ref mut latest_snapshot,
                                 ref latest_smart_plug,
                             } = *core;
+
+                            *last_gpu_encode_pct = raw.gpu_video_encode_pct;
 
                             let sp_fresh = latest_smart_plug.clone().filter(|sp| {
                                 sp.enabled
@@ -1336,7 +1877,24 @@ fn main() {
                             snap.budget = Some(auto_out.budget);
                             snap.savings = Some(savings_summary);
 
-                            let hd = build_hud_render_data(store.settings(), Some(&snap));
+                            let scene_res = hud_scene.observe_tick(
+                                &raw,
+                                &snap,
+                                store.settings(),
+                                auto_out.boost_transition.as_ref(),
+                            );
+                            if let Some(ref mut auto_state) = snap.automation {
+                                auto_state.hud_scene = Some(scene_res.scene.as_str().to_string());
+                                auto_state.hud_scene_app_name =
+                                    Some(scene_res.scene_app_name.clone());
+                            }
+
+                            let hd = build_hud_render_data(
+                                store.settings(),
+                                Some(&snap),
+                                hud_scene,
+                                *last_gpu_encode_pct,
+                            );
                             let backfill_meta = if !initial_backfill_done {
                                 Some((snap.wall_watts, snap.category_watts.clone()))
                             } else {
@@ -1438,15 +1996,24 @@ fn main() {
             open_dashboard,
             toggle_hud,
             snap_hud_top_right,
+            hud_drag_start,
+            hud_drag_end,
             set_hud_awake,
             set_hud_width,
             set_hud_click_through,
             set_hud_expanded,
+            preview_hud_scene,
             window_minimize,
             window_maximize,
             window_close_to_tray,
             export_history_csv,
             reset_history,
+            set_app_mode_personal,
+            open_mode_selector,
+            set_app_mode_admin_portal,
+            enterprise_enroll,
+            enterprise_unenroll,
+            enterprise_sync_now,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build WattPulse Tauri application");

@@ -177,8 +177,17 @@ impl EnergyStore {
     }
 
     fn load_or_migrate(&mut self) -> Result<(), String> {
-        // 1. Load settings from SQLite meta, fallback to legacy settings.json
+        // 1. Load settings from SQLite meta, fallback to legacy settings.json.
+        // Upgrade compatibility: existing Personal users (who already had a saved settings row
+        // without the new `enterprise` key) keep `personal` mode automatically, while brand-new
+        // downloads start in `unset` mode so the 2-branch Onboarding screen appears.
+        let mut had_saved_settings = false;
+        let mut raw_had_enterprise = false;
         if let Some(raw_s) = self.read_meta("settings") {
+            had_saved_settings = true;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_s) {
+                raw_had_enterprise = val.get("enterprise").is_some();
+            }
             if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw_s) {
                 self.settings = parsed;
             }
@@ -186,11 +195,20 @@ impl EnergyStore {
             let legacy_settings = self.base_dir.join("settings.json");
             if legacy_settings.exists() {
                 if let Ok(text) = fs::read_to_string(&legacy_settings) {
+                    had_saved_settings = true;
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                        raw_had_enterprise = val.get("enterprise").is_some();
+                    }
                     if let Ok(parsed) = serde_json::from_str::<AppSettings>(&text) {
                         self.settings = parsed;
                     }
                 }
             }
+        }
+        if had_saved_settings && !raw_had_enterprise && self.settings.enterprise.app_mode == "unset" {
+            self.settings.enterprise.app_mode = "personal".into();
+        }
+        if !had_saved_settings || !raw_had_enterprise {
             if let Ok(s) = serde_json::to_string(&self.settings) {
                 self.write_meta("settings", &s);
             }
@@ -429,7 +447,21 @@ impl EnergyStore {
         }
     }
 
-    pub fn update_settings_from_value(&mut self, patch: serde_json::Value) -> AppSettings {
+    pub fn update_settings_from_value(&mut self, mut patch: serde_json::Value) -> AppSettings {
+        // Security invariant: generic `update_settings` IPC can NEVER overwrite `enterprise` mode/policy,
+        // and cannot tamper with company-managed electricity pricing while locked in Employee mode.
+        if let Some(obj) = patch.as_object_mut() {
+            obj.remove("enterprise");
+            if self.settings.enterprise.app_mode == "enterprise_employee"
+                && self.settings.enterprise.policy.lock_employee_settings
+            {
+                obj.remove("tariffMode");
+                obj.remove("fixedRateVnd");
+                obj.remove("vatPercent");
+                obj.remove("billingStartDay");
+            }
+        }
+
         if let Ok(mut cur_val) = serde_json::to_value(&self.settings) {
             merge_json(&mut cur_val, patch);
             if let Ok(updated) = serde_json::from_value::<AppSettings>(cur_val) {
@@ -440,6 +472,22 @@ impl EnergyStore {
             self.write_meta("settings", &s);
         }
         self.settings.clone()
+    }
+
+    pub fn enterprise_device_token(&self) -> Option<String> {
+        self.read_meta("enterprise_device_token")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_enterprise_device_token(&self, token: &str) {
+        self.write_meta("enterprise_device_token", token.trim());
+    }
+
+    pub fn clear_enterprise_device_token(&self) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM meta WHERE k = 'enterprise_device_token'", []);
     }
 
     pub fn save_settings(&self) {
@@ -2073,6 +2121,55 @@ mod tests {
         let snap_ac = store.record_tick(&tick_ac, None);
         assert!((snap_ac.wall_watts - 40.0).abs() < 0.2);
         assert!((snap_ac.psu_efficiency - 0.90).abs() < 0.01);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fresh_install_starts_unset_and_employee_mode_blocks_ipc_tariff_and_mode_tampering() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wattpulse-ent-lock-test-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut store = EnergyStore::open(&tmp).unwrap();
+        assert_eq!(store.settings().enterprise.app_mode, "unset");
+
+        // Enroll into locked enterprise_employee mode
+        store.settings_mut().enterprise.app_mode = "enterprise_employee".into();
+        store.settings_mut().enterprise.org_name = "Acme Corp".into();
+        store.settings_mut().enterprise.policy.lock_employee_settings = true;
+        store.settings_mut().tariff_mode = "fixed".into();
+        store.settings_mut().fixed_rate_vnd = 4000.0;
+        store.settings_mut().vat_percent = 10.0;
+        store.set_enterprise_device_token("wp_dev_secret_token");
+        store.save_settings();
+
+        // Attempt to tamper via generic update_settings IPC patch
+        let after = store.update_settings_from_value(serde_json::json!({
+            "tariffMode": "evn-5-tier",
+            "fixedRateVnd": 500.0,
+            "vatPercent": 0.0,
+            "theme": "light",
+            "enterprise": {
+                "appMode": "enterprise_admin",
+                "orgName": "Hacked"
+            }
+        }));
+
+        // Theme update allowed, but enterprise mode and company tariff MUST remain locked!
+        assert_eq!(after.theme, "light");
+        assert_eq!(after.enterprise.app_mode, "enterprise_employee");
+        assert_eq!(after.enterprise.org_name, "Acme Corp");
+        assert_eq!(after.tariff_mode, "fixed");
+        assert_eq!(after.fixed_rate_vnd, 4000.0);
+        assert_eq!(after.vat_percent, 10.0);
+        // Device token stays private in meta, never inside AppSettings JSON
+        let serialized_settings = serde_json::to_string(&after).unwrap();
+        assert!(!serialized_settings.contains("wp_dev_secret_token"));
+        assert_eq!(
+            store.enterprise_device_token().as_deref(),
+            Some("wp_dev_secret_token")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

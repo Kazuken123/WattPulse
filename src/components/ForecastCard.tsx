@@ -2,9 +2,10 @@ import type { AppSettings } from '../types/telemetry';
 import type { BillingCycleRange, ForecastSummary } from '../lib/tariff';
 import { AnimatedNumber } from './AnimatedNumber';
 import { formatDurationVi, formatKwh, formatVnd, formatWatts } from '../lib/format';
-import { ProgressBar, UiIcon } from '../ui';
+import { ProgressBar, SurfaceCard, UiIcon } from '../ui';
 
 interface ForecastCardProps {
+  id?: string;
   forecast: ForecastSummary;
   settings: AppSettings;
   billingCycle: BillingCycleRange;
@@ -16,6 +17,7 @@ interface ForecastCardProps {
 }
 
 export function ForecastCard({
+  id,
   forecast,
   settings,
   billingCycle,
@@ -40,7 +42,8 @@ export function ForecastCard({
   const hasPartialMonthData = forecast.untrackedDaysBeforeStart > 0 && Boolean(trackedStartShort);
 
   return (
-    <div className="ios-card p-5 flex flex-col justify-between gap-4">
+    <div id={id}>
+      <SurfaceCard padding="md" className="flex flex-col justify-between gap-4">
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
@@ -226,6 +229,7 @@ export function ForecastCard({
           />
         </div>
       )}
+      </SurfaceCard>
     </div>
   );
 }

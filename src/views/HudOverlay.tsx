@@ -1,18 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AppSettings, LiveSnapshot } from '../types/telemetry';
+import type { AppSettings, HudPreviewId, HudSceneId, LiveSnapshot } from '../types/telemetry';
 import { DEFAULT_SETTINGS } from '../lib/tariff';
 import { getPowerModeProfile } from '../lib/powerModes';
 import { formatKwh, formatVnd, formatWatts } from '../lib/format';
+import { getHudMascot, shouldAnimateHudMascot } from '../lib/hudMascot';
+import './HudMascot.css';
 
 /**
- * Ultra-lean zero-animation-loop HUD overlay (no motion/react, no backdrop-blur GPU shader,
- * no 180Hz keyframe animations). Only repaints when telemetry ticks arrive or user clicks/drags.
+ * Ultra-lean cross-platform HUD overlay (Linux / macOS) with workload-adaptive layouts
+ * (Standard / Game Mode / Render / Video) and brief Dynamic Island mode banner.
  */
 export function HudOverlay() {
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [awake, setAwake] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [banner, setBanner] = useState<{
+    badge: string;
+    title: string;
+    subtitle: string;
+    accent: string;
+  } | null>(null);
+  const prevSceneRef = useRef<HudPreviewId>('standard');
+  const prevBoostRef = useRef(false);
+  const prevMascotRowRef = useRef<number | null>(null);
+  const bannerTimerRef = useRef<number | null>(null);
+  const mascotTransitionTimerRef = useRef<number | null>(null);
+  const [mascotTransitioning, setMascotTransitioning] = useState(false);
 
   const awakeRef = useRef(false);
   const sleepTimerRef = useRef<number | null>(null);
@@ -67,9 +81,79 @@ export function HudOverlay() {
       if (sleepTimerRef.current !== null) {
         window.clearTimeout(sleepTimerRef.current);
       }
+      if (bannerTimerRef.current !== null) {
+        window.clearTimeout(bannerTimerRef.current);
+      }
+      if (mascotTransitionTimerRef.current !== null) {
+        window.clearTimeout(mascotTransitionTimerRef.current);
+      }
       window.wattpulse?.setHudAwake(false);
     };
   }, []);
+
+  const hudScene: HudSceneId = snapshot?.automation?.hudScene ?? 'standard';
+  const hudSceneApp = snapshot?.automation?.hudSceneAppName?.trim() || snapshot?.apps?.[0]?.name || '';
+  const boostActive = Boolean(snapshot?.automation?.gameBoostActive);
+  const modeId = snapshot?.automation?.effectiveMode ?? settings.powerAutomation?.activeMode ?? 'balanced';
+  const mascot = getHudMascot(hudScene, modeId, hudSceneApp);
+  const { activity } = mascot;
+
+  useEffect(() => {
+    if (prevMascotRowRef.current === null) {
+      prevMascotRowRef.current = mascot.row;
+      return;
+    }
+    if (prevMascotRowRef.current === mascot.row) return;
+    prevMascotRowRef.current = mascot.row;
+    setMascotTransitioning(true);
+    if (mascotTransitionTimerRef.current !== null) {
+      window.clearTimeout(mascotTransitionTimerRef.current);
+    }
+    mascotTransitionTimerRef.current = window.setTimeout(() => {
+      setMascotTransitioning(false);
+      mascotTransitionTimerRef.current = null;
+    }, 2400);
+  }, [mascot.row]);
+
+  const mascotActive = shouldAnimateHudMascot({
+    awake,
+    dragging,
+    bannerVisible: Boolean(banner),
+    transitioning: mascotTransitioning,
+  });
+
+  useEffect(() => {
+    const enteredScene = activity !== prevSceneRef.current && activity !== 'standard';
+    const enteredBoost = boostActive && !prevBoostRef.current;
+    prevSceneRef.current = activity;
+    prevBoostRef.current = boostActive;
+    if (activity === 'standard' && !boostActive) {
+      if (bannerTimerRef.current !== null) window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+      setBanner(null);
+      return;
+    }
+    if (!enteredScene && !enteredBoost) return;
+
+    const cfg = {
+      standard: { badge: 'AUTO-BOOST', title: 'Hiệu năng tối đa', accent: '#0A84FF' },
+      game: { badge: 'GAME MODE', title: boostActive ? 'Auto-Boost · Đã bật' : 'Giao diện chơi game', accent: '#FF8A1F' },
+      edit: { badge: 'EDIT', title: 'Dựng video', accent: '#8B5CF6' },
+      render: { badge: 'RENDER BOOST', title: 'Chế độ xử lý nặng', accent: '#8B5CF6' },
+      video: { badge: 'VIDEO BOOST', title: 'Video toàn màn hình', accent: '#38BDF8' },
+    }[activity];
+    setBanner({
+      badge: cfg.badge,
+      title: cfg.title,
+      subtitle: hudSceneApp || 'Tối ưu theo tác vụ',
+      accent: cfg.accent,
+    });
+    if (bannerTimerRef.current !== null) window.clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = window.setTimeout(() => {
+      setBanner(null);
+      bannerTimerRef.current = null;
+    }, 4500);
+  }, [activity, boostActive, hudSceneApp]);
 
   const wallW = snapshot?.wallWatts ?? 0;
   const todayKwh = snapshot?.todayKwh ?? 0;
@@ -92,16 +176,35 @@ export function HudOverlay() {
   const idleOpacity = settings.hudIdleOpacity ?? 0.35;
   const activeOpacity = settings.hudOpacity ?? 0.96;
 
-  // Transparent when idle; ONLY brightens when clicked or dragged (NEVER on hover!)
-  const visualOpacity = awake || dragging ? activeOpacity : idleOpacity;
+  // Transparent when idle; brightens on click/drag or briefly during Dynamic Island notification
+  const visualOpacity = awake || dragging || banner ? activeOpacity : idleOpacity;
 
-  const bgStyle = isLight ? 'rgba(248, 248, 252, 0.96)' : 'rgba(14, 15, 20, 0.96)';
+  const sceneAccent =
+    hudScene === 'game'
+      ? '#FF8A1F'
+      : hudScene === 'render'
+        ? '#8B5CF6'
+        : hudScene === 'video'
+          ? '#38BDF8'
+          : '#0A84FF';
+
+  const bgStyle = isLight
+    ? hudScene === 'game'
+      ? 'linear-gradient(180deg, rgba(255,251,247,0.97), rgba(247,239,232,0.97))'
+      : hudScene === 'render'
+        ? 'linear-gradient(180deg, rgba(250,249,255,0.97), rgba(239,235,249,0.97))'
+        : 'linear-gradient(180deg, rgba(255,255,255,0.97), rgba(242,244,250,0.97))'
+    : hudScene === 'game'
+      ? 'linear-gradient(180deg, rgba(24,18,23,0.97), rgba(11,9,14,0.97))'
+      : hudScene === 'render'
+        ? 'linear-gradient(180deg, rgba(19,20,36,0.97), rgba(10,11,20,0.97))'
+        : 'linear-gradient(180deg, rgba(20,22,32,0.97), rgba(12,13,19,0.97))';
   const borderStyle = isLight
-    ? dragging || awake
-      ? '1px solid rgba(10, 132, 255, 0.55)'
+    ? dragging || awake || banner || hudScene !== 'standard'
+      ? `1px solid ${sceneAccent}88`
       : '1px solid rgba(17, 17, 20, 0.16)'
-    : dragging || awake
-      ? '1px solid rgba(10, 132, 255, 0.65)'
+    : dragging || awake || banner || hudScene !== 'standard'
+      ? `1px solid ${sceneAccent}99`
       : '1px solid rgba(255, 255, 255, 0.16)';
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -121,7 +224,6 @@ export function HudOverlay() {
     };
 
     wakeBriefly(6000);
-    window.wattpulse?.hudDragStart();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -132,6 +234,7 @@ export function HudOverlay() {
     if (!st.moved && dist >= 4) {
       st.moved = true;
       setDragging(true);
+      void window.wattpulse?.hudDragStart();
     }
 
     if (st.moved && !rafMovePending.current) {
@@ -190,8 +293,14 @@ export function HudOverlay() {
     wakeBriefly(6000);
   };
 
-  const modeId = snapshot?.automation?.effectiveMode ?? settings.powerAutomation?.activeMode ?? 'balanced';
   const modeProfile = getPowerModeProfile(modeId);
+  const showWorkload = hudScene === 'game' || hudScene === 'render';
+  const gpuTempText =
+    typeof snapshot?.gpuTempC === 'number' && Number.isFinite(snapshot.gpuTempC) && snapshot.gpuTempC > 0
+      ? `${Math.round(snapshot.gpuTempC)}°C`
+      : '—';
+  const gpuLabel = `GPU ${Math.round(snapshot?.gpuUtilPct ?? 0)}% · ${gpuTempText}`;
+  const cpuLabel = `CPU ${Math.round(snapshot?.cpuUtilPct ?? 0)}%`;
 
   return (
     <div className="w-full h-full p-1 flex items-start justify-end">
@@ -201,12 +310,12 @@ export function HudOverlay() {
         onPointerUp={(e) => finishPointer(e, false)}
         onPointerCancel={(e) => finishPointer(e, true)}
         onWheel={handleWheel}
-        className={`w-full rounded-[18px] px-3 py-2.5 overflow-hidden ${
+        className={`w-full rounded-[18px] px-3 py-2 overflow-hidden ${
           dragging ? 'cursor-grabbing' : awake ? 'cursor-grab' : 'cursor-pointer'
         }`}
         style={{
           opacity: visualOpacity,
-          transition: dragging ? 'none' : 'opacity 220ms ease-out',
+          transition: dragging ? 'none' : 'opacity 220ms ease-out, border-color 280ms ease-out',
           background: bgStyle,
           border: borderStyle,
           boxShadow: isLight
@@ -215,11 +324,63 @@ export function HudOverlay() {
           color: isLight ? '#111114' : '#F5F5F7',
         }}
       >
+        {/* Dynamic Island Auto-Boost Notification Banner */}
+        {banner && (
+          <div
+            className="hud-banner mb-1.5 flex items-center gap-2 rounded-[12px] px-2.5 py-2"
+            style={{
+              background: `${banner.accent}22`,
+              border: `1px solid ${banner.accent}66`,
+            }}
+          >
+            <span
+              className="rounded-full px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-white shrink-0"
+              style={{ background: banner.accent }}
+            >
+              {banner.badge}
+            </span>
+            <div className="min-w-0 flex-1 leading-tight">
+              <div className="truncate text-[11px] font-semibold" title={banner.title}>{banner.title}</div>
+              <div
+                className="truncate text-[9.5px]"
+                style={{ color: isLight ? '#565966' : '#CBD5E1' }}
+              >
+                {banner.subtitle}
+              </div>
+            </div>
+            {showWorkload && (
+              <div className="shrink-0 text-right font-mono-num text-[9px] min-[390px]:text-[10px] leading-tight">
+                <div>{gpuLabel}</div>
+                <div>{cpuLabel}</div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Adaptive Game / Render Header Strip */}
+        {!banner && showWorkload && (
+          <div className="hud-workload mb-2 flex items-center justify-between gap-2 text-[10.5px]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span
+                className="rounded-full px-2 py-0.5 text-[9px] font-bold uppercase text-white shrink-0"
+                style={{ background: sceneAccent }}
+              >
+                {activity === 'game' ? 'GAME MODE' : activity === 'edit' ? 'EDIT' : 'RENDER'}
+              </span>
+              <span className="truncate font-semibold">{hudSceneApp || 'Tác vụ nặng'}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 font-mono-num text-[10px]">
+              <span>{gpuLabel}</span>
+              <span>{cpuLabel}</span>
+            </div>
+          </div>
+        )}
+
         {/* Main Compact Strip */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex flex-1 items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-1 min-[390px]:gap-2">
+          <div className="flex flex-1 items-center justify-between gap-1 min-[390px]:gap-2">
             {/* Subtle grip + Live Power */}
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-0.5 min-[390px]:gap-1.5 shrink-0">
               <svg
                 width="10"
                 height="14"
@@ -241,21 +402,29 @@ export function HudOverlay() {
                 <circle cx="3" cy="11" r="1.2" />
                 <circle cx="7" cy="11" r="1.2" />
               </svg>
-              <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] bg-[#0A84FF]/18 text-[#0A84FF]">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
-                </svg>
-                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[#30D158] ring-2 ring-[#0E0F14]" />
-              </div>
+              <span
+                key={mascot.row}
+                aria-hidden="true"
+                className={mascotActive ? 'hud-mascot hud-mascot--active' : 'hud-mascot'}
+                style={{
+                  backgroundPositionY: -mascot.row * 32,
+                  animationDuration: mascotActive ? `${mascot.frameMs * 12}ms` : undefined,
+                }}
+              />
               <div className="whitespace-nowrap">
-                <div className="font-mono-num text-[14.5px] font-bold leading-tight tracking-tight">
+                <div className="font-mono-num text-[12px] min-[390px]:text-[14.5px] font-bold leading-tight tracking-tight">
                   {formatWatts(wallW, 1)}
                 </div>
                 <div
                   className="text-[9.5px] leading-tight"
                   style={{ color: isLight ? '#6E6E78' : '#8E8E98' }}
                 >
-                  Công suất
+                  {banner ? (
+                    <>
+                      <span className="hud-banner-label hidden">{boostActive ? 'Auto-Boost' : banner.badge}</span>
+                      <span className="hud-power-label">Công suất</span>
+                    </>
+                  ) : 'Công suất'}
                 </div>
               </div>
             </div>
@@ -267,7 +436,7 @@ export function HudOverlay() {
 
             {/* Energy kWh */}
             <div className="text-right whitespace-nowrap shrink-0">
-              <div className="font-mono-num text-[13px] font-semibold leading-tight text-[#38BDF8]">
+              <div className="font-mono-num text-[11px] min-[390px]:text-[13px] font-semibold leading-tight text-[#38BDF8]">
                 {formatKwh(todayKwh)}
               </div>
               <div
@@ -285,7 +454,7 @@ export function HudOverlay() {
 
             {/* Electricity Cost VND */}
             <div className="text-right whitespace-nowrap shrink-0">
-              <div className="font-mono-num text-[13.5px] font-bold leading-tight text-[#30D158]">
+              <div className="font-mono-num text-[11px] min-[390px]:text-[13.5px] font-bold leading-tight text-[#30D158]">
                 {formatVnd(todayVnd)}
               </div>
               <div
@@ -338,13 +507,13 @@ export function HudOverlay() {
 
         {/* Always-Visible Compact Monthly Total + Mode/Budget Indicator */}
         <div
-          className="mt-2 pt-1.5 flex items-center justify-between gap-2 text-[11px] whitespace-nowrap"
+          className="mt-1.5 pt-1 flex items-center justify-between gap-2 text-[10.5px] min-[390px]:text-[11px] whitespace-nowrap"
           style={{
             borderTop: isLight ? '1px solid rgba(0,0,0,0.08)' : '1px solid rgba(255,255,255,0.09)',
           }}
         >
           <span
-            className="flex items-center gap-1.5 min-w-0 truncate"
+            className="flex items-center gap-1.5 min-w-0"
             style={{ color: isLight ? '#5C5C66' : '#9A9AA6' }}
           >
             <span
@@ -352,8 +521,11 @@ export function HudOverlay() {
               style={{ background: modeProfile.accentColor }}
               title={`Chế độ: ${modeProfile.name}`}
             />
-            <span>
-              Tổng <strong style={{ color: isLight ? '#111114' : '#F5F5F7' }}>{cycleLabel}</strong>
+            <span className="truncate" title={cycleLabel}>
+              Tổng <strong style={{ color: isLight ? '#111114' : '#F5F5F7' }}>
+                <span className="min-[390px]:hidden">{cycleLabel.split(' (')[0]}</span>
+                <span className="hidden min-[390px]:inline">{cycleLabel}</span>
+              </strong>
             </span>
           </span>
           <div className="flex items-center gap-2 font-mono-num shrink-0">
@@ -377,7 +549,7 @@ export function HudOverlay() {
 
         {/* Always-Visible Compact Counterfactual Savings Strip */}
         <div
-          className="mt-1.5 pt-1.5 flex items-center justify-between gap-2 text-[10.5px] whitespace-nowrap"
+          className="mt-1 pt-1 flex items-center justify-between gap-2 text-[10.5px] whitespace-nowrap"
           style={{
             borderTop: isLight ? '1px solid rgba(0,0,0,0.06)' : '1px solid rgba(255,255,255,0.07)',
           }}
@@ -420,7 +592,7 @@ export function HudOverlay() {
         {/* Expanded Telemetry Strip (pure CSS transitions, zero rAF loops) */}
         {expanded && (
           <div
-            className="mt-2.5 pt-2.5 space-y-2"
+            className="mt-2 pt-2 space-y-1.5"
             style={{
               borderTop: isLight ? '1px solid rgba(0,0,0,0.08)' : '1px solid rgba(255,255,255,0.09)',
             }}
@@ -447,19 +619,19 @@ export function HudOverlay() {
             <div className="grid grid-cols-4 gap-1 text-[10.5px] font-mono-num">
               <div>
                 <div style={{ color: '#0A84FF' }}>CPU/GPU</div>
-                <div className="font-semibold">{(snapshot?.categoryWatts.compute ?? 0).toFixed(0)}W</div>
+                <div className="font-semibold">{formatWatts(snapshot?.categoryWatts.compute ?? 0, 0)}</div>
               </div>
               <div>
                 <div style={{ color: '#38BDF8' }}>Màn hình</div>
-                <div className="font-semibold">{(snapshot?.categoryWatts.display ?? 0).toFixed(0)}W</div>
+                <div className="font-semibold">{formatWatts(snapshot?.categoryWatts.display ?? 0, 0)}</div>
               </div>
               <div>
                 <div style={{ color: '#FF9F0A' }}>Ngoại vi</div>
-                <div className="font-semibold">{(snapshot?.categoryWatts.peripheral ?? 0).toFixed(1)}W</div>
+                <div className="font-semibold">{formatWatts(snapshot?.categoryWatts.peripheral ?? 0, 1)}</div>
               </div>
               <div>
                 <div style={{ color: '#7B79FF' }}>PSU/Khác</div>
-                <div className="font-semibold">{(snapshot?.categoryWatts.system ?? 0).toFixed(0)}W</div>
+                <div className="font-semibold">{formatWatts(snapshot?.categoryWatts.system ?? 0, 0)}</div>
               </div>
             </div>
 
@@ -479,13 +651,17 @@ export function HudOverlay() {
             </div>
 
             <div
-              className="flex items-center justify-between text-[10px] pt-1"
+              className="flex items-center justify-between text-[9.5px] min-[390px]:text-[10px] pt-1 whitespace-nowrap gap-1"
               style={{
                 borderTop: isLight ? '1px solid rgba(0,0,0,0.06)' : '1px solid rgba(255,255,255,0.07)',
                 color: isLight ? '#5C5C66' : '#8E8E98',
               }}
             >
-              <span>Nếu không setup: <strong className="font-mono-num">{formatWatts(baselineWallW, 1)}</strong></span>
+              <span>
+                <span className="min-[390px]:hidden">Mức gốc</span>
+                <span className="hidden min-[390px]:inline">Nếu không setup</span>{' '}
+                <strong className="font-mono-num">{formatWatts(baselineWallW, 1)}</strong>
+              </span>
               <span className="font-mono-num text-[#30D158]">
                 Hôm nay -{formatKwh(todaySavedKwh, true)} · Tháng -{formatVnd(monthSavedVnd)}
               </span>

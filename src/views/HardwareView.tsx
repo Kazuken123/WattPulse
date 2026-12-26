@@ -16,6 +16,7 @@ import {
   IconBadge,
   ProgressBar,
   SegmentedControl,
+  SurfaceCard,
   Switch,
   TextInput,
   UiIcon,
@@ -36,12 +37,12 @@ const categories = [
   { value: 'system', label: 'Hệ thống và PSU' },
 ] as const;
 
-const sourceLabels = {
-  sensor: 'Cảm biến',
-  'usb-spec': 'Thông số USB',
-  custom: 'Tùy chỉnh',
-  estimated: 'Ước tính',
-};
+const sourceMeta = {
+  sensor: { label: 'Cảm biến', badgeClass: 'bg-[var(--accent-cost-soft)] text-[var(--accent-cost)]' },
+  'usb-spec': { label: 'Thông số USB', badgeClass: 'bg-[var(--accent-energy-soft)] text-[var(--accent-energy)]' },
+  custom: { label: 'Tùy chỉnh', badgeClass: 'bg-[var(--accent-warn-soft)] text-[var(--accent-warn)]' },
+  estimated: { label: 'Ước tính', badgeClass: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]' },
+} as const;
 
 const statusLabels = {
   active: 'Hoạt động',
@@ -53,7 +54,8 @@ const statusLabels = {
 function PowerBreakdown({ snapshot, settings }: Pick<HardwareViewProps, 'snapshot' | 'settings'>) {
   const rate = getMarginalRateVndPerKwh(snapshot?.monthKwh ?? 0, settings);
   const plug = snapshot?.smartPlug;
-  const metered = plug?.enabled && plug.connected && plug.wallWatts != null && plug.wallWatts > 5;
+  const metered = Boolean(plug?.enabled && plug.connected && plug.wallWatts != null && plug.wallWatts > 5);
+  const battery = snapshot?.battery?.present ? snapshot.battery : null;
   const groups = categories.map((cat) => ({
     ...cat,
     watts: snapshot?.categoryWatts[cat.value] ?? 0,
@@ -63,44 +65,107 @@ function PowerBreakdown({ snapshot, settings }: Pick<HardwareViewProps, 'snapsho
 
   if (!snapshot) {
     return (
-      <div role="status" className="ios-card py-10 text-center text-[13px] text-[var(--text-secondary)]">
-        Đang chờ dữ liệu công suất…
-      </div>
+      <SurfaceCard padding="md" className="py-10 text-center text-[13px] text-[var(--text-secondary)]">
+        <div role="status">Đang chờ dữ liệu công suất…</div>
+      </SurfaceCard>
     );
   }
 
+  const batteryPowerLabel = battery
+    ? battery.charging && battery.chargeWatts != null && battery.chargeWatts > 0.1
+      ? `+${formatWatts(battery.chargeWatts, 1)}`
+      : !battery.acOnline && battery.dischargeWatts != null && battery.dischargeWatts > 0.1
+        ? `-${formatWatts(battery.dischargeWatts, 1)}`
+        : battery.systemInputWatts != null && battery.systemInputWatts > 0.1
+          ? formatWatts(battery.systemInputWatts, 1)
+          : '—'
+    : '—';
+
+  const batteryStateText = battery
+    ? battery.charging
+      ? 'Đang sạc'
+      : battery.acOnline
+        ? 'Cắm sạc (AC)'
+        : 'Đang dùng pin'
+    : '';
+
   return (
-    <section className="ios-card px-5 py-4">
-      <div className="flex items-center justify-between gap-6">
+    <SurfaceCard padding="none" className="px-5 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="min-w-0">
-          <h2 className="truncate text-[12px] font-medium text-[var(--text-secondary)]">
-            {metered ? `Đo tại ổ cắm · ${plug.providerLabel}` : 'Công suất ước tính tại ổ cắm'}
-          </h2>
-          <div className="flex items-baseline gap-3 mt-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="truncate text-[12px] font-medium text-[var(--text-secondary)]">
+              {metered
+                ? `Đo tại ổ cắm · ${plug?.providerLabel}`
+                : battery
+                  ? 'Công suất hệ thống (Laptop)'
+                  : 'Công suất ước tính tại ổ cắm'}
+            </h2>
+            <span
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
+                metered
+                  ? 'bg-[var(--accent-cost-soft)] text-[var(--accent-cost)]'
+                  : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+              }`}
+            >
+              {metered ? 'Ổ cắm thông minh' : 'Mô hình linh kiện'}
+            </span>
+          </div>
+          <div className="flex items-baseline gap-3 mt-1">
             <AnimatedNumber
               value={snapshot.wallWatts}
               formatter={(v) => formatWatts(v)}
               className="text-[30px] font-semibold tracking-tight"
             />
-            <span className="font-mono-num text-[12px] text-[var(--accent-cost)]">
+            <span className="font-mono-num text-[12px] font-medium text-[var(--accent-cost)]">
               ≈ {formatVnd((snapshot.wallWatts / 1000) * rate)}/giờ
             </span>
           </div>
         </div>
-        <dl className="flex shrink-0 gap-6 text-[12px] text-[var(--text-secondary)]">
-          <div>
-            <dt>Nội bộ PC (DC)</dt>
-            <dd className="font-mono-num text-[15px] text-[var(--text-primary)] mt-1">{formatWatts(snapshot.dcInternalWatts)}</dd>
-          </div>
-          <div>
-            <dt>Hao hụt PSU</dt>
-            <dd className="font-mono-num text-[15px] text-[var(--text-primary)] mt-1">{formatWatts(snapshot.psuLossWatts)}</dd>
-          </div>
-          <div>
-            <dt>Hiệu suất PSU</dt>
-            <dd className="font-mono-num text-[15px] text-[var(--text-primary)] mt-1">{Math.round(snapshot.psuEfficiency * 100)}%</dd>
-          </div>
-        </dl>
+        {battery ? (
+          <dl className="flex flex-wrap shrink-0 gap-5 text-[12px] text-[var(--text-secondary)]">
+            <div>
+              <dt>Nguồn & pin</dt>
+              <dd className="font-mono-num text-[14.5px] font-semibold text-[var(--text-primary)] mt-1">
+                {batteryStateText}
+                {battery.percent != null ? ` · ${Math.round(battery.percent)}%` : ''}
+              </dd>
+            </div>
+            <div>
+              <dt>{battery.charging ? 'Công suất sạc' : !battery.acOnline ? 'Công suất xả' : 'Nguồn vào'}</dt>
+              <dd className="font-mono-num text-[14.5px] font-semibold text-[var(--text-primary)] mt-1">
+                {batteryPowerLabel}
+              </dd>
+            </div>
+            <div>
+              <dt>Nội bộ máy (DC)</dt>
+              <dd className="font-mono-num text-[14.5px] font-semibold text-[var(--text-primary)] mt-1">
+                {snapshot.dcInternalWatts > 0 ? formatWatts(snapshot.dcInternalWatts) : '—'}
+              </dd>
+            </div>
+          </dl>
+        ) : (
+          <dl className="flex flex-wrap shrink-0 gap-6 text-[12px] text-[var(--text-secondary)]">
+            <div>
+              <dt>Nội bộ PC (DC)</dt>
+              <dd className="font-mono-num text-[15px] text-[var(--text-primary)] mt-1">
+                {snapshot.dcInternalWatts > 0 ? formatWatts(snapshot.dcInternalWatts) : '—'}
+              </dd>
+            </div>
+            <div>
+              <dt>Hao hụt PSU</dt>
+              <dd className="font-mono-num text-[15px] text-[var(--text-primary)] mt-1">
+                {snapshot.psuLossWatts >= 0 ? formatWatts(snapshot.psuLossWatts) : '—'}
+              </dd>
+            </div>
+            <div>
+              <dt>Hiệu suất PSU</dt>
+              <dd className="font-mono-num text-[15px] text-[var(--text-primary)] mt-1">
+                {snapshot.psuEfficiency > 0 ? `${Math.round(snapshot.psuEfficiency * 100)}%` : '—'}
+              </dd>
+            </div>
+          </dl>
+        )}
       </div>
 
       <div aria-hidden="true" className="mt-4 h-2 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden flex">
@@ -115,7 +180,7 @@ function PowerBreakdown({ snapshot, settings }: Pick<HardwareViewProps, 'snapsho
           />
         ))}
       </div>
-      <dl aria-label="Phân bổ công suất theo nhóm" className="mt-3 flex justify-between gap-2 text-[12px]">
+      <dl aria-label="Phân bổ công suất theo nhóm" className="mt-3 flex flex-wrap justify-between gap-2 text-[12px]">
         {groups.map(({ value, label, watts }) => (
           <div key={value} className="flex items-center gap-1.5">
             <dt className="flex items-center gap-1.5 text-[var(--text-secondary)]">
@@ -125,7 +190,12 @@ function PowerBreakdown({ snapshot, settings }: Pick<HardwareViewProps, 'snapsho
           </div>
         ))}
       </dl>
-    </section>
+      <p className="mt-2.5 pt-2 border-t border-[var(--border-hairline)] text-[11.5px] text-[var(--text-tertiary)]">
+        {metered
+          ? `Tỷ trọng từng thiết bị tính trên tổng mô hình linh kiện (${formatWatts(total)}). Công suất đo tại ổ cắm LAN (${formatWatts(snapshot.wallWatts)}) có thể chênh lệch do thiết bị phụ hoặc sai số ước tính.`
+          : `Tỷ trọng phần trăm ở bảng bên dưới tính trên tổng công suất linh kiện và ngoại vi (${formatWatts(total)}).`}
+      </p>
+    </SurfaceCard>
   );
 }
 
@@ -300,7 +370,16 @@ export function HardwareView({ snapshot, settings, onUpdateSettings }: HardwareV
       />
 
       {snapshot && (
-        <section className="ios-card divide-y divide-[var(--border-hairline)]">
+        <SurfaceCard padding="none" className="overflow-hidden">
+          {filtered.length > 0 && (
+            <div className="flex items-center gap-3.5 px-4 py-2.5 bg-[var(--bg-subtle)]/60 border-b border-[var(--border-hairline)] text-[11.5px] font-semibold text-[var(--text-secondary)]">
+              <div className="flex-1 min-w-0">Thiết bị</div>
+              <div className="w-28 shrink-0">Nguồn số liệu</div>
+              <div className="shrink-0 w-[132px] xl:w-[166px] text-right">Công suất</div>
+              <div className="w-[92px] shrink-0 text-right">Hiệu chỉnh</div>
+            </div>
+          )}
+          <div className="divide-y divide-[var(--border-hairline)]">
           {filtered.length === 0 && (
             <p role="status" className="py-10 text-center text-[13px] text-[var(--text-secondary)]">
               {filter === 'all' ? 'Chưa phát hiện thiết bị.' : 'Chưa có thiết bị thuộc nhóm này.'}
@@ -311,10 +390,13 @@ export function HardwareView({ snapshot, settings, onUpdateSettings }: HardwareV
             const isEditing = editingId === comp.id;
             const isCustom = comp.id.startsWith('custom-');
             const canCalibrate = comp.id !== 'psu-loss' && comp.source !== 'sensor';
-            const pct = totalW > 0 ? (comp.watts / totalW) * 100 : 0;
+            const missingSensor = !Number.isFinite(comp.watts) || (comp.source === 'sensor' && comp.watts < 0);
+            const safeWatts = missingSensor ? 0 : comp.watts;
+            const pct = totalW > 0 && !missingSensor ? (safeWatts / totalW) * 100 : 0;
             const name = comp.id === 'psu-loss' ? 'Hao hụt bộ nguồn (PSU)' : comp.name;
             const detail = [comp.connectionType, comp.details].filter(Boolean).join(' · ');
             const enabled = comp.enabled !== false;
+            const src = sourceMeta[comp.source] ?? sourceMeta.estimated;
 
             return (
               <div key={comp.id} className="px-4 py-3">
@@ -328,15 +410,23 @@ export function HardwareView({ snapshot, settings, onUpdateSettings }: HardwareV
                   />
 
                   <div className="flex-1 min-w-0">
-                    <div className="truncate text-[13.5px] font-semibold" title={name}>{name}</div>
+                    <div
+                      tabIndex={0}
+                      className="truncate text-[13.5px] font-semibold outline-none focus-visible:underline"
+                      title={name}
+                    >
+                      {name}
+                    </div>
                     <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 truncate" title={detail}>
-                      {detail}
+                      {detail || '—'}
                     </div>
                   </div>
 
-                  <div className="w-24 shrink-0 text-[11.5px] text-[var(--text-secondary)]">
-                    <div>{sourceLabels[comp.source]}</div>
-                    <div className="mt-0.5 inline-flex items-center gap-1.5">
+                  <div className="w-28 shrink-0 text-[11.5px] text-[var(--text-secondary)]">
+                    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${src.badgeClass}`}>
+                      {src.label}
+                    </span>
+                    <div className="mt-1 inline-flex items-center gap-1.5">
                       <span className={`h-1.5 w-1.5 rounded-full ${enabled && comp.status === 'active'
                         ? 'bg-[var(--accent-cost)]' : 'bg-[var(--text-tertiary)]'}`} />
                       {enabled ? statusLabels[comp.status] : 'Đã loại trừ'}
@@ -345,7 +435,7 @@ export function HardwareView({ snapshot, settings, onUpdateSettings }: HardwareV
 
                   <div className="shrink-0 w-[132px] xl:w-[166px] text-right">
                     <div className="font-mono-num text-[14px] font-semibold">
-                      {formatWatts(comp.watts, comp.watts < 10 ? 2 : 1)}
+                      {missingSensor ? '—' : formatWatts(safeWatts, safeWatts < 10 ? 2 : 1)}
                     </div>
                     <div className="flex items-center gap-1.5">
                       <ProgressBar
@@ -355,7 +445,7 @@ export function HardwareView({ snapshot, settings, onUpdateSettings }: HardwareV
                         className="flex-1"
                       />
                       <span title="Tỷ lệ trong tổng công suất linh kiện và ngoại vi" className="w-12 font-mono-num text-[11px] text-[var(--text-secondary)]">
-                        {pct > 0 && pct < 0.1 ? '<0,1%' : `${pct.toFixed(1).replace('.', ',')}%`}
+                        {missingSensor ? '—' : pct > 0 && pct < 0.1 ? '<0,1%' : `${pct.toFixed(1).replace('.', ',')}%`}
                       </span>
                     </div>
                   </div>
@@ -465,7 +555,8 @@ export function HardwareView({ snapshot, settings, onUpdateSettings }: HardwareV
               </div>
             );
           })}
-        </section>
+          </div>
+        </SurfaceCard>
       )}
     </div>
   );

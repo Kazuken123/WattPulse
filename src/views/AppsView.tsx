@@ -14,6 +14,7 @@ import {
 } from '../lib/format';
 import { formatDayStepperLabel, shiftDateKey } from '../lib/dailyHistory';
 import {
+  classifyApp,
   resolveAppHistoryBuckets,
   type AppCategoryId,
   type AppChartMetric,
@@ -24,7 +25,7 @@ import { AppCategoryChart } from '../components/AppCategoryChart';
 import { DayCalendarPicker } from '../components/DayCalendarPicker';
 import { LiveRunningAppsCard } from '../components/LiveRunningAppsCard';
 import type { MetricMode } from '../components/ScreenTimeChart';
-import { SegmentedControl, TextInput, UiIcon } from '../ui';
+import { ChoiceChip, SegmentedControl, SurfaceCard, TextInput, UiIcon } from '../ui';
 
 export type AppHistoryScope = AppHistoryScopeKind;
 type AppHistoryViewMode = 'list' | 'chart';
@@ -43,9 +44,12 @@ export function AppsView({
   history,
   settings,
   metricMode,
-  onMetricModeChange,
+  onMetricModeChange: _onMetricModeChange,
   onUpdateSettings,
 }: AppsViewProps) {
+  // Independent local unit controls so switching History metric never silently alters Live or Overview.
+  const [liveMetricMode, setLiveMetricMode] = useState<MetricMode>(metricMode);
+  const [historyEnergyOrCost, setHistoryEnergyOrCost] = useState<MetricMode>(metricMode);
   const [scope, setScope] = useState<AppHistoryScope>('today');
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [dayPickerOpen, setDayPickerOpen] = useState(false);
@@ -149,18 +153,15 @@ export function AppsView({
     setDayPickerOpen(false);
   }, []);
 
-  const activeMetric: AppChartMetric = sortMode === 'time' ? 'time' : metricMode;
-  const handleActiveMetricChange = useCallback(
-    (next: AppChartMetric) => {
-      if (next === 'time') {
-        setSortMode('time');
-      } else {
-        setSortMode('power');
-        onMetricModeChange(next);
-      }
-    },
-    [onMetricModeChange]
-  );
+  const activeMetric: AppChartMetric = sortMode === 'time' ? 'time' : historyEnergyOrCost;
+  const handleActiveMetricChange = useCallback((next: AppChartMetric) => {
+    if (next === 'time') {
+      setSortMode('time');
+    } else {
+      setSortMode('power');
+      setHistoryEnergyOrCost(next);
+    }
+  }, []);
 
   // In time mode, default to hiding Windows OS background services (SRUM FaceTime inflates OS services)
   // while preserving user's explicit toggle choice once clicked.
@@ -195,14 +196,29 @@ export function AppsView({
     [buckets, isViewingPastDay, snapshot?.apps, history.appIcons, effectiveRate]
   );
 
+  // Synchronize the background system process filter across BOTH List and Donut views
+  const { listRows, hiddenBackgroundCount } = useMemo(() => {
+    let hidden = 0;
+    const filtered: typeof rows = [];
+    for (const row of rows) {
+      const cls = classifyApp(row, settings.customAppCategories);
+      if (cls.isBackgroundSystem) {
+        hidden++;
+        if (hideBackgroundSystem) continue;
+      }
+      filtered.push(row);
+    }
+    return { listRows: filtered, hiddenBackgroundCount: hidden };
+  }, [rows, settings.customAppCategories, hideBackgroundSystem]);
+
   const topLiveNow = snapshot?.apps.reduce(
     (top, row) => (row.watts > top.watts ? row : top),
     snapshot.apps[0]
   );
-  const topPower = rows.reduce((top, row) => (row.kwh > top.kwh ? row : top), rows[0]);
-  const topUsed = rows.reduce(
+  const topPower = listRows.reduce((top, row) => (row.kwh > top.kwh ? row : top), listRows[0]);
+  const topUsed = listRows.reduce(
     (top, row) => (row.foregroundSec > top.foregroundSec ? row : top),
-    rows[0]
+    listRows[0]
   );
 
   const periodLabel = useMemo(() => {
@@ -224,44 +240,29 @@ export function AppsView({
 
   return (
     <div className="space-y-4 pb-6">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h1 className="text-[24px] font-semibold tracking-tight">Ứng dụng</h1>
-        <SegmentedControl
-          id="apps-metric-mode"
-          size="sm"
-          value={metricMode}
-          onChange={onMetricModeChange}
-          options={[
-            {
-              value: 'energy',
-              label: 'Điện năng',
-              icon: 'metric.energy',
-              accentColor: 'var(--accent-energy)',
-            },
-            {
-              value: 'cost',
-              label: 'Tiền điện',
-              icon: 'metric.cost',
-              accentColor: 'var(--accent-cost)',
-            },
-          ]}
-        />
+        <span className="text-[12px] text-[var(--text-secondary)]">
+          Đang chạy và lịch sử sử dụng có bộ chọn đơn vị riêng
+        </span>
       </div>
 
       <LiveRunningAppsCard
         apps={snapshot?.apps ?? []}
         appIcons={history.appIcons}
         effectiveRateVndPerKwh={effectiveRate}
-        metricMode={metricMode}
+        metricMode={liveMetricMode}
+        onMetricModeChange={setLiveMetricMode}
+        totalWallWatts={snapshot?.wallWatts}
         highlight={
           topLiveNow && topLiveNow.watts > 0 ? (
             <span
-              className="inline-flex items-center gap-1.5 min-w-0 text-[12px] text-[var(--text-secondary)]"
+              className="hidden min-[1040px]:inline-flex items-center gap-1.5 min-w-0 text-[12px] text-[var(--text-secondary)]"
               title={`${topLiveNow.name} · CPU ${formatWatts(topLiveNow.cpuWatts)} · GPU ${formatWatts(topLiveNow.gpuWatts)}`}
             >
-              <UiIcon name="pulse" size={15} weight="bold" color="var(--accent-energy)" />
-              <span className="shrink-0">Cao nhất</span>
-              <strong className="truncate font-semibold text-[var(--text-primary)]">
+              <UiIcon name="pulse" size={14} weight="bold" color="var(--accent-energy)" />
+              <span className="shrink-0">Cao nhất:</span>
+              <strong className="truncate max-w-[140px] font-semibold text-[var(--text-primary)]">
                 {topLiveNow.name}
               </strong>
               <span className="shrink-0 font-mono-num">{formatWatts(topLiveNow.watts)}</span>
@@ -270,7 +271,7 @@ export function AppsView({
         }
       />
 
-      <section className="ios-card p-5 flex flex-col gap-4 @container">
+      <SurfaceCard padding="md" className="flex flex-col gap-4 @container">
         {/* Unified History Header: Title + View Switch (List / Circular Chart) + Metric Switch */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
@@ -401,9 +402,32 @@ export function AppsView({
           />
         ) : (
           <>
-            {rows.length > 0 && !query.trim() && (
-              <div className="grid grid-cols-2 divide-x divide-[var(--border-hairline)] border-y border-[var(--border-hairline)] py-3 text-[12px]">
-                <div className="pr-5 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-y border-[var(--border-hairline)] py-2.5 text-[12px] text-[var(--text-secondary)]">
+              <span>
+                {hideBackgroundSystem && hiddenBackgroundCount > 0
+                  ? `Đang hiển thị ${listRows.length} ứng dụng (đã ẩn ${hiddenBackgroundCount} tiến trình nền · tổng % tính sau lọc).`
+                  : `Đang hiển thị ${listRows.length} ứng dụng · tỷ trọng tính trên tổng ứng dụng trong ${periodLabel.toLowerCase()}.`}
+              </span>
+              <ChoiceChip
+                active={hideBackgroundSystem}
+                onClick={handleToggleHideBackground}
+                leadingIcon={hideBackgroundSystem ? 'eye.off' : 'eye'}
+                title="Đồng bộ bộ lọc tiến trình nền giữa Danh sách và Biểu đồ tròn"
+                className={
+                  hideBackgroundSystem
+                    ? ''
+                    : 'bg-[var(--ui-surface-subtle)] hover:bg-[var(--ui-surface-hover)]'
+                }
+              >
+                {hideBackgroundSystem
+                  ? `Đang ẩn nền (${hiddenBackgroundCount})`
+                  : 'Ẩn tiến trình nền'}
+              </ChoiceChip>
+            </div>
+
+            {listRows.length > 0 && !query.trim() && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-hairline)] border-b border-[var(--border-hairline)] pb-3 text-[12px]">
+                <div className="pb-2.5 sm:pb-0 sm:pr-5 min-w-0">
                   <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                     <UiIcon name="metric.energy" size={14} weight="fill" color="var(--accent-energy)" />
                     Tiêu thụ nhiều nhất
@@ -419,7 +443,7 @@ export function AppsView({
                     )}
                   </div>
                 </div>
-                <div className="pl-5 min-w-0">
+                <div className="pt-2.5 sm:pt-0 sm:pl-5 min-w-0">
                   <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                     <UiIcon name="metric.time" size={14} weight="bold" /> Sử dụng lâu nhất
                   </div>
@@ -438,9 +462,9 @@ export function AppsView({
             )}
 
             <AppUsageList
-              apps={rows}
+              apps={listRows}
               query={query}
-              metricMode={metricMode}
+              metricMode={historyEnergyOrCost}
               sortMode={sortMode}
               onSortChange={setSortMode}
               embedded
@@ -455,7 +479,7 @@ export function AppsView({
             />
           </>
         )}
-      </section>
+      </SurfaceCard>
     </div>
   );
 }

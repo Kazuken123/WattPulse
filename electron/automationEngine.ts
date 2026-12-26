@@ -55,6 +55,7 @@ export class PowerAutomationEngine {
 
   private gameBoostActive = false;
   private lastHeavyGameTs = 0;
+  private manualOverrideUntilTriggerClears = false;
 
   // Sustained background waste tracking: appKey -> { firstSeenTs, lastWatts, name, exeName, iconBase64 }
   private wasteTrack = new Map<
@@ -140,6 +141,16 @@ export class PowerAutomationEngine {
   ): Promise<{ ok: boolean; mode: PowerModeId }> {
     const profile = getPowerModeProfile(mode);
     const pa = settings.powerAutomation;
+
+    // Manual mode change immediately cancels active Auto-Boost and suppresses re-boost until workload ends
+    if (!reason) {
+      if (this.gameBoostActive && mode !== 'freedom') {
+        this.manualOverrideUntilTriggerClears = true;
+      } else if (mode === 'freedom') {
+        this.manualOverrideUntilTriggerClears = false;
+      }
+      this.gameBoostActive = false;
+    }
 
     // 1. Apply Windows Power Plan
     const planRes = await this.runControl(['--ctl-power-plan', profile.windowsPlan]);
@@ -407,17 +418,23 @@ export class PowerAutomationEngine {
         (raw.gpuUtilPct >= 62 && raw.gpuWatts >= 75 && raw.userActive);
 
       if (isHeavyGpuGame) {
-        this.lastHeavyGameTs = now;
-        if (!this.gameBoostActive) {
-          this.gameBoostActive = true;
-          this.applyMode('freedom', settings, 'Phát hiện game / tải GPU nặng').catch(() => {});
+        if (!this.manualOverrideUntilTriggerClears) {
+          this.lastHeavyGameTs = now;
+          if (!this.gameBoostActive) {
+            this.gameBoostActive = true;
+            this.applyMode('freedom', settings, 'Phát hiện game / tải GPU nặng').catch(() => {});
+          }
         }
-      } else if (this.gameBoostActive && now - this.lastHeavyGameTs > 30_000) {
-        this.gameBoostActive = false;
-        this.applyMode(baseMode, settings, 'Thoát game · Trả về chế độ tiết kiệm').catch(() => {});
+      } else {
+        this.manualOverrideUntilTriggerClears = false;
+        if (this.gameBoostActive && now - this.lastHeavyGameTs > 6_000) {
+          this.gameBoostActive = false;
+          this.applyMode(baseMode, settings, 'Thoát game · Trả về chế độ tiết kiệm').catch(() => {});
+        }
       }
     } else if (this.gameBoostActive && (!pa.autoGameBoost || baseMode === 'freedom')) {
       this.gameBoostActive = false;
+      this.manualOverrideUntilTriggerClears = false;
     }
 
     const effectiveMode: PowerModeId = this.gameBoostActive ? 'freedom' : baseMode;

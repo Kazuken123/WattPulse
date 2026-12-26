@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { AppLiveMetric } from '../types/telemetry';
 import type { MetricMode } from './ScreenTimeChart';
-import { AppIcon, UiIcon } from '../ui';
+import { AppIcon, SegmentedControl, SurfaceCard, UiIcon } from '../ui';
 import { formatVnd, formatWatts } from '../lib/format';
 
 interface LiveRunningAppsCardProps {
@@ -9,6 +9,8 @@ interface LiveRunningAppsCardProps {
   appIcons: Record<string, string>;
   effectiveRateVndPerKwh: number;
   metricMode: MetricMode;
+  onMetricModeChange?: (mode: MetricMode) => void;
+  totalWallWatts?: number;
   compact?: boolean;
   onViewAll?: () => void;
   highlight?: ReactNode;
@@ -26,6 +28,8 @@ export function LiveRunningAppsCard({
   appIcons,
   effectiveRateVndPerKwh,
   metricMode,
+  onMetricModeChange,
+  totalWallWatts,
   compact = false,
   onViewAll,
   highlight,
@@ -61,29 +65,67 @@ export function LiveRunningAppsCard({
 
   const totalLiveW = stableSorted.reduce((acc, { app }) => acc + app.watts, 0);
   const costMode = metricMode === 'cost';
-  const sensorColumns = compact ? 'hidden' : 'hidden @[640px]:grid grid-cols-3 gap-3 w-[244px] text-right shrink-0';
+  const sensorColumns = compact ? 'hidden' : 'hidden @[680px]:grid grid-cols-3 gap-3 w-[236px] text-right shrink-0';
 
   return (
-    <section className="ios-card p-5 flex flex-col @container">
-      <div className="flex items-center justify-between gap-4 mb-3">
-        <h2 className="text-[15px] font-semibold tracking-tight shrink-0">Đang chạy</h2>
-        {highlight}
-        <span className="inline-flex items-center justify-end gap-2 min-w-[138px] whitespace-nowrap text-[12px] font-tabular text-[var(--text-secondary)] shrink-0">
-          {stableSorted.length > 0 && (
-            <>
-              <span className="min-w-[68px] text-right">{stableSorted.length} ứng dụng</span>
-              <span className="h-3 w-px bg-[var(--border-strong)]" />
-              <span className="min-w-[54px] text-right font-mono-num text-[13px] font-semibold text-[var(--text-primary)]">
-                {formatWatts(totalLiveW)}
-              </span>
-            </>
+    <SurfaceCard padding="md" className="flex flex-col @container">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h2 className="text-[15px] font-semibold tracking-tight shrink-0">Đang chạy lúc này</h2>
+          {highlight}
+        </div>
+        <div className="flex flex-wrap items-center justify-end gap-2.5 shrink-0">
+          {onMetricModeChange && (
+            <SegmentedControl<MetricMode>
+              id="live-apps-unit-mode"
+              size="sm"
+              value={metricMode}
+              onChange={onMetricModeChange}
+              options={[
+                {
+                  value: 'energy',
+                  label: 'Công suất (W)',
+                  icon: 'metric.energy',
+                  accentColor: 'var(--accent-energy)',
+                },
+                {
+                  value: 'cost',
+                  label: 'Chi phí (₫/giờ)',
+                  icon: 'metric.cost',
+                  accentColor: 'var(--accent-cost)',
+                },
+              ]}
+            />
           )}
-        </span>
+          <span className="inline-flex items-center justify-end gap-2 whitespace-nowrap text-[12px] font-tabular text-[var(--text-secondary)] shrink-0">
+            {stableSorted.length > 0 && (
+              <>
+                <span>{stableSorted.length} ứng dụng</span>
+                <span className="h-3 w-px bg-[var(--border-strong)]" />
+                <span
+                  className="font-mono-num text-[12.5px] font-semibold text-[var(--text-primary)]"
+                  title={
+                    totalWallWatts && totalWallWatts > 0
+                      ? `Tổng các ứng dụng: ${formatWatts(totalLiveW)} · Toàn máy (gồm màn hình, PSU, ngoại vi): ${formatWatts(totalWallWatts)}`
+                      : undefined
+                  }
+                >
+                  {formatWatts(totalLiveW)}
+                  {totalWallWatts && totalWallWatts > 0 && (
+                    <span className="font-normal text-[var(--text-tertiary)]">
+                      {' '}/ {formatWatts(totalWallWatts)} toàn máy
+                    </span>
+                  )}
+                </span>
+              </>
+            )}
+          </span>
+        </div>
       </div>
 
       <div className="flex items-center gap-3 text-[11.5px] text-[var(--text-secondary)] border-b border-[var(--border-hairline)] pb-2 pr-[13px]">
-        <div className="flex-1 flex items-center gap-3 min-w-0">
-          <span className="hidden @[430px]:inline">Tỷ trọng công suất</span>
+        <div className="flex-1 flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+          <span className="hidden @[430px]:inline">Tỷ trọng trong tổng ứng dụng</span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-2 h-2 bg-[var(--bar-compute)] rounded-sm" />CPU
           </span>
@@ -94,7 +136,7 @@ export function LiveRunningAppsCard({
         <div className={sensorColumns}>
           <span>CPU</span><span>GPU</span><span>RAM</span>
         </div>
-        <span className="w-[92px] shrink-0 text-right">{costMode ? 'Chi phí ước tính' : 'Công suất'}</span>
+        <span className="w-[96px] shrink-0 text-right">{costMode ? 'Chi phí (₫/giờ)' : 'Công suất (W)'}</span>
       </div>
 
       <div
@@ -160,7 +202,7 @@ export function LiveRunningAppsCard({
                           )}
                         </div>
                       </div>
-                      <span className="font-mono-num text-[11px] text-[var(--text-secondary)] w-8 text-right shrink-0">
+                      <span className="font-mono-num text-[11px] text-[var(--text-secondary)] min-w-[34px] text-right shrink-0">
                         {shareLabel}
                       </span>
                     </div>
@@ -168,9 +210,9 @@ export function LiveRunningAppsCard({
                   <div className={`${sensorColumns} font-mono-num text-[11.5px] text-[var(--text-secondary)]`}>
                     <span>{cpu}</span>
                     <span>{gpu}</span>
-                    <span>{app.ramMb > 0 ? `${Math.round(app.ramMb)} MB` : 'N/A'}</span>
+                    <span>{app.ramMb > 0 ? `${Math.round(app.ramMb)} MB` : '—'}</span>
                   </div>
-                  <div className="w-[92px] shrink-0 text-right whitespace-nowrap">
+                  <div className="w-[96px] shrink-0 text-right whitespace-nowrap">
                     <div className="font-mono-num text-[13px] font-semibold">
                       {costMode ? hourlyLabel : formatWatts(app.watts)}
                     </div>
@@ -194,6 +236,6 @@ export function LiveRunningAppsCard({
           Xem chi tiết ứng dụng <UiIcon name="arrow.right" size={14} weight="bold" />
         </button>
       )}
-    </section>
+    </SurfaceCard>
   );
 }

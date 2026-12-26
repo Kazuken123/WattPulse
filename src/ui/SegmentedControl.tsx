@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { useId, type CSSProperties } from 'react';
 import { motion } from 'motion/react';
 import { renderUiIcon, type UiIconProp } from './icons';
 import {
@@ -20,13 +20,14 @@ export interface SegmentOption<T extends string> {
 export type SegmentedSize = 'xs' | 'sm' | 'md';
 
 export interface SegmentedControlProps<T extends string> {
-  id: string;
+  id?: string;
   options: SegmentOption<T>[];
   value: T;
   onChange: (value: T) => void;
   size?: SegmentedSize;
   variant?: 'subtle' | 'bordered';
   fullWidth?: boolean;
+  disabled?: boolean;
   motionPreset?: UiMotionPreset;
   motionOverrides?: UiMotionOverrides;
   vars?: UiVars;
@@ -52,12 +53,15 @@ export function SegmentedControl<T extends string>({
   size = 'md',
   variant = 'subtle',
   fullWidth = false,
+  disabled = false,
   motionPreset = 'smooth',
   motionOverrides,
   vars,
   className,
   style,
 }: SegmentedControlProps<T>) {
+  const autoId = useId();
+  const groupId = id ?? autoId;
   const m = resolveMotion(motionPreset, motionOverrides);
   const pad = SEGMENT_PADDING[size];
 
@@ -69,24 +73,26 @@ export function SegmentedControl<T extends string>({
         'relative isolate inline-flex flex-wrap items-center p-[3px] rounded-[var(--ui-radius-md)] bg-[var(--ui-surface-subtle)]',
         variant === 'bordered' && 'border border-[var(--ui-border)]',
         fullWidth && 'w-full',
+        disabled && 'opacity-65',
         className
       )}
     >
       {options.map((opt) => {
         const active = opt.value === value;
         const accent = opt.accentColor;
+        const optDisabled = disabled || opt.disabled;
 
         return (
           <motion.button
             key={opt.value}
             type="button"
-            disabled={opt.disabled}
+            disabled={optDisabled}
             aria-pressed={active}
-            whileTap={opt.disabled || m.disabled ? undefined : { scale: 0.98 }}
+            whileTap={optDisabled || m.disabled ? undefined : { scale: 0.98 }}
             transition={{ duration: 0.08 }}
-            onClick={() => onChange(opt.value)}
+            onClick={() => !optDisabled && onChange(opt.value)}
             className={cx(
-              'relative z-10 flex items-center justify-center gap-1.5 rounded-[7px] font-medium transition-colors duration-200 cursor-pointer whitespace-nowrap disabled:opacity-45',
+              'relative z-10 flex items-center justify-center gap-1.5 rounded-[7px] font-medium transition-colors duration-200 cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed',
               pad,
               fullWidth && 'flex-1',
               active
@@ -97,7 +103,7 @@ export function SegmentedControl<T extends string>({
           >
             {active && (
               <motion.div
-                layoutId={`segment-pill-${id}`}
+                layoutId={`segment-pill-${groupId}`}
                 layoutDependency={value}
                 transition={
                   m.disabled

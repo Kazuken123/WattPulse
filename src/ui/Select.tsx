@@ -39,6 +39,7 @@ export interface SelectProps<T extends string | number> {
   value: T;
   options: readonly SelectOption<T>[];
   onChange: (value: T) => void;
+  allowReselect?: boolean;
   ariaLabel?: string;
   title?: string;
   disabled?: boolean;
@@ -112,10 +113,24 @@ const TRIGGER_VARIANT_CLASSES: Record<
  * with identical Portal positioning, keyboard navigation, Vietnamese typeahead,
  * spring hover highlight, spring checkmark, and customizable `--ui-*` variables.
  */
+/**
+ * Determines whether selecting an option should invoke `onChange`.
+ * Normally ignores re-selecting the current value unless `allowReselect` is enabled
+ * (e.g. re-selecting the saved Power Mode to cancel Auto-Boost).
+ */
+export function shouldCommitSelectOption<T extends string | number>(
+  optionValue: T,
+  currentValue: T,
+  allowReselect = false
+): boolean {
+  return allowReselect || optionValue !== currentValue;
+}
+
 export function Select<T extends string | number>({
   value,
   options,
   onChange,
+  allowReselect = false,
   ariaLabel,
   title,
   disabled = false,
@@ -184,9 +199,9 @@ export function Select<T extends string | number>({
     (opt: SelectOption<T>) => {
       if (opt.disabled) return;
       closeMenu(true);
-      if (opt.value !== value) onChange(opt.value);
+      if (shouldCommitSelectOption(opt.value, value, allowReselect)) onChange(opt.value);
     },
-    [closeMenu, onChange, value]
+    [allowReselect, closeMenu, onChange, value]
   );
 
   useEffect(() => {

@@ -1,4 +1,5 @@
 import type { AppSettings, TariffMode, TariffTier } from '../types/telemetry';
+import { DEFAULT_ENTERPRISE_SETTINGS } from '../types/enterprise';
 import {
   DEFAULT_BUDGET_SETTINGS,
   DEFAULT_POWER_AUTOMATION,
@@ -53,6 +54,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   componentOverrides: {},
   customAccessories: [],
   customAppCategories: {},
+  enterprise: DEFAULT_ENTERPRISE_SETTINGS,
 };
 
 export function getDaysInMonth(year: number, monthIndex0: number): number {

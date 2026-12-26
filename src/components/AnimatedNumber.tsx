@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type CSSProperties } from 'react';
 import { animate, useReducedMotion } from 'motion/react';
 import { UI_EASE } from '../ui';
 
@@ -6,6 +6,7 @@ interface AnimatedNumberProps {
   value: number;
   formatter: (v: number) => string;
   className?: string;
+  style?: CSSProperties;
   duration?: number;
 }
 
@@ -13,6 +14,7 @@ export function AnimatedNumber({
   value,
   formatter,
   className = '',
+  style,
   duration = 0.55,
 }: AnimatedNumberProps) {
   const spanRef = useRef<HTMLSpanElement | null>(null);
@@ -49,7 +51,7 @@ export function AnimatedNumber({
   }, [value, formatter, duration, reduceMotion]);
 
   return (
-    <span ref={spanRef} className={`font-tabular ${className}`}>
+    <span ref={spanRef} style={style} className={`font-tabular ${className}`}>
       {formatter(value)}
     </span>
   );

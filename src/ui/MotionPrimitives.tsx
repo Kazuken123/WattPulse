@@ -144,9 +144,9 @@ export interface NoticeBannerProps {
 
 const NOTICE_TONE_ACCENT: Record<NonNullable<NoticeBannerProps['tone']>, string> = {
   info: 'var(--cat-display)',
-  success: 'var(--accent-cost)',
-  warning: 'var(--cat-peripheral)',
-  danger: 'var(--accent-danger)',
+  success: 'var(--ui-success, var(--accent-cost))',
+  warning: 'var(--ui-warning, var(--accent-warn))',
+  danger: 'var(--ui-danger, var(--accent-danger))',
 };
 
 /**

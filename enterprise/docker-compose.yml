@@ -1,0 +1,19 @@
+services:
+  wattpulse-enterprise:
+    build:
+      context: ./server
+    container_name: wattpulse-enterprise
+    restart: unless-stopped
+    ports:
+      - "${WATTPULSE_PORT:-4780}:4780"
+    environment:
+      PORT: "4780"
+      HOST: "0.0.0.0"
+      WATTPULSE_DATA_DIR: "/data"
+      # Set a 64-char random secret in production (.env)
+      WATTPULSE_JWT_SECRET: "${WATTPULSE_JWT_SECRET:-}"
+    volumes:
+      - wattpulse_enterprise_data:/data
+
+volumes:
+  wattpulse_enterprise_data:

@@ -2,6 +2,11 @@
 //! - Windows (`windows.rs`): Pure Native Win32 + GDI+ `UpdateLayeredWindow` (0 WebView2).
 //! - Linux & macOS (`cross_platform.rs`): Tauri floating always-on-top transparent `hud.html` window.
 
+mod mascot;
+pub use mascot::HudMascot;
+pub mod scene;
+pub use scene::{HudBannerNotice, HudSceneKind, HudSceneTracker};
+
 #[derive(Debug, Clone)]
 pub struct HudRenderData {
     pub visible: bool,
@@ -13,7 +18,27 @@ pub struct HudRenderData {
     pub width: i32,
     pub saved_pos: Option<(i32, i32)>,
 
+    pub scene: HudSceneKind,
+    pub scene_app_name: String,
+    pub mascot: HudMascot,
+    pub mode_label: String,
+    pub auto_boost_active: bool,
+    pub boost_reason: Option<String>,
+    pub power_plan_label: String,
+    pub refresh_hz: u32,
+    pub banner: Option<HudBannerNotice>,
+
     pub wall_watts: f64,
+    pub cpu_watts: f64,
+    pub cpu_util_pct: f64,
+    pub cpu_temp_c: f64,
+    pub gpu_watts: f64,
+    pub gpu_util_pct: f64,
+    pub gpu_temp_c: f64,
+    pub ram_used_gb: f64,
+    pub ram_total_gb: f64,
+    pub gpu_encode_pct: f64,
+
     pub today_kwh: f64,
     pub today_vnd: f64,
     pub month_kwh: f64,
@@ -48,7 +73,25 @@ impl Default for HudRenderData {
             active_opacity: 0.96,
             width: 412,
             saved_pos: None,
+            scene: HudSceneKind::Standard,
+            scene_app_name: String::new(),
+            mascot: HudMascot::default(),
+            mode_label: "Cân bằng".into(),
+            auto_boost_active: false,
+            boost_reason: None,
+            power_plan_label: "Balanced".into(),
+            refresh_hz: 60,
+            banner: None,
             wall_watts: 0.0,
+            cpu_watts: 0.0,
+            cpu_util_pct: 0.0,
+            cpu_temp_c: 0.0,
+            gpu_watts: 0.0,
+            gpu_util_pct: 0.0,
+            gpu_temp_c: 0.0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            gpu_encode_pct: 0.0,
             today_kwh: 0.0,
             today_vnd: 0.0,
             month_kwh: 0.0,

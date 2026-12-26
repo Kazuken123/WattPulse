@@ -254,6 +254,75 @@ pub struct HudPosition {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct EnterprisePolicy {
+    pub tariff_mode: String, // fixed | evn-5-tier | evn-6-tier
+    pub fixed_rate_vnd: f64,
+    pub vat_percent: f64,
+    pub telemetry_interval_sec: u32,
+    pub privacy_tier: String, // tier1_energy_only | tier2_categories | tier3_detailed
+    pub lock_employee_settings: bool,
+    pub require_admin_to_unenroll: bool,
+    pub offline_alert_minutes: u32,
+    pub updated_at: i64,
+}
+
+impl Default for EnterprisePolicy {
+    fn default() -> Self {
+        Self {
+            tariff_mode: "fixed".into(),
+            fixed_rate_vnd: 3200.0,
+            vat_percent: 8.0,
+            telemetry_interval_sec: 30,
+            privacy_tier: "tier1_energy_only".into(),
+            lock_employee_settings: true,
+            require_admin_to_unenroll: true,
+            offline_alert_minutes: 15,
+            updated_at: 0,
+        }
+    }
+}
+
+/// Non-secret Enterprise mode metadata synced to UI.
+/// Security invariant:
+/// - Employee write-only `device_token` is stored ONLY in SQLite meta (`enterprise_device_token`)
+///   and NEVER exposed in AppSettings IPC.
+/// - Admin session tokens are NEVER persisted in AppSettings or SQLite (RAM-only, revoked on logout).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EnterpriseSettings {
+    pub app_mode: String, // unset | personal | enterprise_employee | enterprise_admin
+    pub server_url: String,
+    pub org_id: String,
+    pub org_name: String,
+    pub department: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub enrolled_at: Option<i64>,
+    pub last_sync_ts: Option<i64>,
+    pub last_sync_error: Option<String>,
+    pub policy: EnterprisePolicy,
+}
+
+impl Default for EnterpriseSettings {
+    fn default() -> Self {
+        Self {
+            app_mode: "unset".into(),
+            server_url: String::new(),
+            org_id: String::new(),
+            org_name: String::new(),
+            department: String::new(),
+            device_id: String::new(),
+            device_name: String::new(),
+            enrolled_at: None,
+            last_sync_ts: None,
+            last_sync_error: None,
+            policy: EnterprisePolicy::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub tariff_mode: String, // evn-5-tier | evn-6-tier | fixed
     pub fixed_rate_vnd: f64,
@@ -279,6 +348,8 @@ pub struct AppSettings {
     pub custom_accessories: Vec<CustomAccessory>,
     #[serde(default)]
     pub custom_app_categories: HashMap<String, String>,
+    #[serde(default)]
+    pub enterprise: EnterpriseSettings,
 }
 
 impl Default for AppSettings {
@@ -307,6 +378,7 @@ impl Default for AppSettings {
             component_overrides: HashMap::new(),
             custom_accessories: Vec::new(),
             custom_app_categories: HashMap::new(),
+            enterprise: EnterpriseSettings::default(),
         }
     }
 }
@@ -424,6 +496,10 @@ pub struct AutomationLiveState {
     pub game_boost_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boost_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hud_scene: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hud_scene_app_name: Option<String>,
     pub active_power_plan: String, // high | balanced | saver
     pub current_refresh_hz: u32,
     pub supported_refresh_rates: Vec<u32>,

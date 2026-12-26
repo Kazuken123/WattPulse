@@ -86,6 +86,89 @@ pub fn get_alert_reminder_interval_min(mode: &str, severity: &str) -> u32 {
     }
 }
 
+const BOOST_TRIGGER_SUSTAIN_MS: i64 = 5_000;
+const BOOST_EXIT_PROCESS_GONE_MS: i64 = 4_000;
+const BOOST_EXIT_STILL_RUNNING_MS: i64 = 15_000;
+const BOOST_REARM_COOLDOWN_MS: i64 = 15_000;
+
+fn is_known_game_metric(app: &crate::types::AppLiveMetric) -> bool {
+    app.category.as_deref() == Some("game")
+        || canonicalize_app_identity(&app.app_key, Some(&app.name), Some(&app.exe_name))
+            .map(|c| c.is_game)
+            .unwrap_or(false)
+}
+
+fn resolve_boost_app_key(raw: &RawSensorTick, reason: &str) -> Option<String> {
+    if reason.starts_with("Game") {
+        if let Some(game) = raw
+            .apps
+            .iter()
+            .filter(|a| is_known_game_metric(a))
+            .max_by(|a, b| {
+                let score = |x: &crate::types::AppLiveMetric| {
+                    (if x.is_foreground { 1000.0 } else { 0.0 }) + x.gpu_pct * 5.0 + x.watts
+                };
+                score(a)
+                    .partial_cmp(&score(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            if !game.app_key.trim().is_empty() {
+                return Some(game.app_key.to_lowercase());
+            }
+        }
+    } else if reason.starts_with("Render") {
+        if let Some(render) = raw
+            .apps
+            .iter()
+            .filter(|a| {
+                canonicalize_app_identity(&a.app_key, Some(&a.name), Some(&a.exe_name))
+                    .map(|c| c.is_render_creative)
+                    .unwrap_or(false)
+            })
+            .max_by(|a, b| {
+                let score = |x: &crate::types::AppLiveMetric| {
+                    (if x.is_foreground { 1000.0 } else { 0.0 }) + x.watts + x.cpu_pct + x.gpu_pct
+                };
+                score(a)
+                    .partial_cmp(&score(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            if !render.app_key.trim().is_empty() {
+                return Some(render.app_key.to_lowercase());
+            }
+        }
+    }
+
+    let fg = raw.foreground_app_key.trim();
+    if !fg.is_empty() {
+        return Some(fg.to_lowercase());
+    }
+    raw.apps
+        .iter()
+        .find(|a| a.is_foreground && !a.app_key.trim().is_empty())
+        .map(|a| a.app_key.to_lowercase())
+}
+
+fn is_boost_trigger_process_alive(
+    raw: &RawSensorTick,
+    tracked_app_key: Option<&str>,
+    reason: Option<&str>,
+) -> bool {
+    if let Some(key) = tracked_app_key {
+        if raw.foreground_app_key.eq_ignore_ascii_case(key)
+            || raw.apps.iter().any(|a| a.app_key.eq_ignore_ascii_case(key))
+        {
+            return true;
+        }
+    }
+    if reason.is_some_and(|r| r.starts_with("Game")) {
+        return raw.apps.iter().any(is_known_game_metric);
+    }
+    false
+}
+
 /// Evaluates whether Smart Auto-Boost should hold native Max Hz & High Perf right now
 /// for Games, Render/Creative apps, Fullscreen Video, or Custom Pinned Apps.
 pub fn detect_auto_boost_reason(raw: &RawSensorTick, settings: &AppSettings) -> Option<String> {
@@ -352,6 +435,85 @@ fn url_encode_simple(s: &str) -> String {
     out
 }
 
+/// Resolves a human-readable app name responsible for the current Auto-Boost trigger.
+pub fn resolve_boost_app_name(raw: &RawSensorTick, reason: &str) -> String {
+    let fg_key = raw.foreground_app_key.to_lowercase();
+    let fg_app = raw
+        .apps
+        .iter()
+        .find(|a| a.is_foreground || (!fg_key.is_empty() && a.app_key.eq_ignore_ascii_case(&fg_key)));
+
+    if reason.starts_with("Game") {
+        if let Some(game) = raw
+            .apps
+            .iter()
+            .filter(|a| {
+                a.category.as_deref() == Some("game")
+                    || canonicalize_app_identity(&a.app_key, Some(&a.name), Some(&a.exe_name))
+                        .map(|c| c.is_game)
+                        .unwrap_or(false)
+            })
+            .max_by(|a, b| {
+                let score = |x: &crate::types::AppLiveMetric| {
+                    (if x.is_foreground { 1000.0 } else { 0.0 }) + x.gpu_pct * 5.0 + x.watts
+                };
+                score(a)
+                    .partial_cmp(&score(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            if !game.name.trim().is_empty() {
+                return game.name.clone();
+            }
+        }
+    } else if reason.starts_with("Render") {
+        if let Some(creative) = raw
+            .apps
+            .iter()
+            .filter(|a| {
+                a.category.as_deref() == Some("creative")
+                    || canonicalize_app_identity(&a.app_key, Some(&a.name), Some(&a.exe_name))
+                        .map(|c| c.is_render_creative)
+                        .unwrap_or(false)
+            })
+            .max_by(|a, b| {
+                let score = |x: &crate::types::AppLiveMetric| {
+                    (if x.is_foreground { 1000.0 } else { 0.0 }) + x.watts + x.gpu_pct + x.cpu_pct
+                };
+                score(a)
+                    .partial_cmp(&score(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            if !creative.name.trim().is_empty() {
+                return creative.name.clone();
+            }
+        }
+    }
+
+    if let Some(fg) = fg_app {
+        if !fg.name.trim().is_empty() {
+            return fg.name.clone();
+        }
+    }
+    if !raw.foreground_title.trim().is_empty() {
+        return raw.foreground_title.chars().take(36).collect();
+    }
+    reason.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoostTransitionEvent {
+    Activated {
+        reason: String,
+        app_name: String,
+    },
+    Deactivated {
+        prev_reason: String,
+        returned_mode: String,
+    },
+}
+
 pub struct TickAutomationOutput {
     pub automation: AutomationLiveState,
     pub budget: BudgetProgressSummary,
@@ -360,6 +522,7 @@ pub struct TickAutomationOutput {
     pub calibrating: bool,
     pub calibration_step_label: Option<String>,
     pub auto_switched_mode: Option<String>,
+    pub boost_transition: Option<BoostTransitionEvent>,
 }
 
 pub struct PowerAutomationEngine {
@@ -370,9 +533,12 @@ pub struct PowerAutomationEngine {
 
     boost_active: bool,
     boost_reason: Option<String>,
+    boost_trigger_app_key: Option<String>,
     boost_candidate_since_ts: Option<i64>,
     last_boost_trigger_ts: i64,
     last_auto_mode_switch_ts: i64,
+    manual_override_until_trigger_clears: bool,
+    manual_override_clear_since_ts: Option<i64>,
 
     waste_track: HashMap<String, WasteEntry>,
     throttled_apps: HashMap<String, MitigatedInfo>,
@@ -414,9 +580,12 @@ impl PowerAutomationEngine {
             supported_refresh_rates: Vec::new(),
             boost_active: false,
             boost_reason: None,
+            boost_trigger_app_key: None,
             boost_candidate_since_ts: None,
             last_boost_trigger_ts: 0,
             last_auto_mode_switch_ts: 0,
+            manual_override_until_trigger_clears: false,
+            manual_override_clear_since_ts: None,
             waste_track: HashMap::new(),
             throttled_apps: HashMap::new(),
             frozen_apps: HashMap::new(),
@@ -457,6 +626,37 @@ impl PowerAutomationEngine {
         if self.recent_logs.len() > 20 {
             self.recent_logs.pop();
         }
+    }
+
+    /// Applies an explicit user-selected power mode, immediately cancelling any active
+    /// Auto-Boost or 90s hold and suppressing re-boost for the current trigger session
+    /// until the game/render workload closes. Returns `true` if an active Auto-Boost was cancelled.
+    pub fn apply_manual_mode(&mut self, mode: &str, settings: &AppSettings) -> bool {
+        let was_boosted = self.boost_active;
+        let had_candidate = self.boost_candidate_since_ts.is_some();
+        self.boost_active = false;
+        self.boost_reason = None;
+        self.boost_trigger_app_key = None;
+        self.boost_candidate_since_ts = None;
+        self.manual_override_clear_since_ts = None;
+        self.manual_override_until_trigger_clears =
+            mode != "freedom" && (was_boosted || had_candidate);
+
+        let reason = if was_boosted && mode != "freedom" {
+            Some("Hủy Auto-Boost thủ công")
+        } else {
+            None
+        };
+        self.apply_mode(mode, settings, reason);
+        was_boosted
+    }
+
+    pub fn active_power_plan(&self) -> &str {
+        &self.active_power_plan
+    }
+
+    pub fn current_refresh_hz(&self) -> u32 {
+        self.current_refresh_hz
     }
 
     pub fn apply_mode(&mut self, mode: &str, settings: &AppSettings, reason: Option<&str>) {
@@ -696,49 +896,95 @@ impl PowerAutomationEngine {
         let base_mode = pa.active_mode.clone();
 
         // 1. Smart Auto-Boost for Games + Render/Creative + Fullscreen Video + Custom Pinned Apps
-        // Anti-flicker hysteresis: require 5s continuous trigger before raising Hz, hold for 90s after
-        // leaving, and enforce >= 60s between automatic Hz changes so DisplayPort never blinks back and forth!
+        // Anti-flicker hysteresis: require 5s continuous trigger before raising Hz; exit in 4s once
+        // the game/app process actually closes, or hold 15s while it remains open in background (Alt-Tab/loading).
+        let mut boost_transition: Option<BoostTransitionEvent> = None;
         if !self.calibrating && pa.auto_game_boost && base_mode != "freedom" {
             if let Some(reason) = detect_auto_boost_reason(raw, settings) {
-                self.last_boost_trigger_ts = now_ms;
-                let since = *self.boost_candidate_since_ts.get_or_insert(now_ms);
-                let reason_changed = self.boost_reason.as_deref() != Some(reason.as_str());
-                if !self.boost_active {
-                    if now_ms - since >= 5_000
-                        && (self.last_auto_mode_switch_ts == 0
-                            || now_ms - self.last_auto_mode_switch_ts >= 60_000)
-                    {
-                        self.boost_active = true;
-                        self.boost_reason = Some(reason.clone());
-                        self.last_auto_mode_switch_ts = now_ms;
-                        let max_hz = resolve_mode_target_hz("freedom", &self.supported_refresh_rates);
-                        self.apply_mode(
-                            "freedom",
-                            settings,
-                            Some(&format!("Auto-Boost {max_hz}Hz ({reason})")),
-                        );
+                self.manual_override_clear_since_ts = None;
+                if !self.manual_override_until_trigger_clears {
+                    self.last_boost_trigger_ts = now_ms;
+                    if let Some(app_key) = resolve_boost_app_key(raw, &reason) {
+                        self.boost_trigger_app_key = Some(app_key);
                     }
-                } else if reason_changed {
-                    self.boost_reason = Some(reason.clone());
-                    self.add_log("mode", format!("Đang giữ Max Hz cho tác vụ: {reason}"));
+                    let since = *self.boost_candidate_since_ts.get_or_insert(now_ms);
+                    let reason_changed = self.boost_reason.as_deref() != Some(reason.as_str());
+                    if !self.boost_active {
+                        if now_ms - since >= BOOST_TRIGGER_SUSTAIN_MS
+                            && (self.last_auto_mode_switch_ts == 0
+                                || now_ms - self.last_auto_mode_switch_ts >= BOOST_REARM_COOLDOWN_MS)
+                        {
+                            self.boost_active = true;
+                            self.boost_reason = Some(reason.clone());
+                            self.last_auto_mode_switch_ts = now_ms;
+                            let max_hz = resolve_mode_target_hz("freedom", &self.supported_refresh_rates);
+                            let app_name = resolve_boost_app_name(raw, &reason);
+                            self.apply_mode(
+                                "freedom",
+                                settings,
+                                Some(&format!("Auto-Boost {max_hz}Hz ({reason})")),
+                            );
+                            boost_transition = Some(BoostTransitionEvent::Activated {
+                                reason,
+                                app_name,
+                            });
+                        }
+                    } else if reason_changed {
+                        self.boost_reason = Some(reason.clone());
+                        self.add_log("mode", format!("Đang giữ Max Hz cho tác vụ: {reason}"));
+                    }
                 }
             } else {
                 self.boost_candidate_since_ts = None;
-                if self.boost_active && now_ms - self.last_boost_trigger_ts > 90_000 {
-                    self.boost_active = false;
-                    self.boost_reason = None;
-                    self.last_auto_mode_switch_ts = now_ms;
-                    self.apply_mode(
-                        &base_mode,
-                        settings,
-                        Some("Hoàn tất game/render/video · Trả về chế độ tiết kiệm"),
+                if self.manual_override_until_trigger_clears {
+                    let clear_since = *self.manual_override_clear_since_ts.get_or_insert(now_ms);
+                    if now_ms - clear_since >= 10_000 {
+                        self.manual_override_until_trigger_clears = false;
+                        self.manual_override_clear_since_ts = None;
+                    }
+                }
+                if self.boost_active {
+                    let still_running = is_boost_trigger_process_alive(
+                        raw,
+                        self.boost_trigger_app_key.as_deref(),
+                        self.boost_reason.as_deref(),
                     );
+                    let exit_grace_ms = if still_running {
+                        BOOST_EXIT_STILL_RUNNING_MS
+                    } else {
+                        BOOST_EXIT_PROCESS_GONE_MS
+                    };
+                    if now_ms - self.last_boost_trigger_ts >= exit_grace_ms {
+                        let prev_reason = self
+                            .boost_reason
+                            .take()
+                            .unwrap_or_else(|| "Auto-Boost".into());
+                        self.boost_active = false;
+                        self.boost_trigger_app_key = None;
+                        self.last_auto_mode_switch_ts = now_ms;
+                        self.apply_mode(
+                            &base_mode,
+                            settings,
+                            Some("Hoàn tất game/render/video · Trả về chế độ tiết kiệm"),
+                        );
+                        boost_transition = Some(BoostTransitionEvent::Deactivated {
+                            prev_reason,
+                            returned_mode: base_mode.clone(),
+                        });
+                    }
                 }
             }
-        } else if self.boost_active && (!pa.auto_game_boost || base_mode == "freedom") {
-            self.boost_active = false;
-            self.boost_reason = None;
-            self.boost_candidate_since_ts = None;
+        } else {
+            if self.boost_active && (!pa.auto_game_boost || base_mode == "freedom") {
+                self.boost_active = false;
+                self.boost_reason = None;
+                self.boost_trigger_app_key = None;
+                self.boost_candidate_since_ts = None;
+            }
+            if !pa.auto_game_boost || base_mode == "freedom" {
+                self.manual_override_until_trigger_clears = false;
+                self.manual_override_clear_since_ts = None;
+            }
         }
 
         let effective_mode = if self.boost_active {
@@ -1101,6 +1347,8 @@ impl PowerAutomationEngine {
                 effective_mode,
                 game_boost_active: self.boost_active,
                 boost_reason: self.boost_reason.clone(),
+                hud_scene: None,
+                hud_scene_app_name: None,
                 active_power_plan: self.active_power_plan.clone(),
                 current_refresh_hz: self.current_refresh_hz,
                 supported_refresh_rates: self.supported_refresh_rates.clone(),
@@ -1124,6 +1372,7 @@ impl PowerAutomationEngine {
                 Some(self.calibration_step_label.clone())
             },
             auto_switched_mode,
+            boost_transition,
         }
     }
 
@@ -1344,5 +1593,286 @@ mod tests {
         tick4.cpu_util_pct = 92.0;
         tick4.gpu_util_pct = 8.0;
         assert!(detect_auto_boost_reason(&tick4, &settings).is_none());
+    }
+
+    struct StubController;
+    impl SystemController for StubController {
+        fn set_power_plan(&self, _plan: &str) -> bool {
+            true
+        }
+        fn set_refresh_rate(&self, hz: u32) -> Option<u32> {
+            Some(hz)
+        }
+        fn set_app_eco(&self, _app_key: &str, _enable: bool) -> usize {
+            1
+        }
+        fn set_app_freeze(&self, _app_key: &str, _freeze: bool) -> usize {
+            1
+        }
+        fn trigger_monitor_off(&self) -> bool {
+            true
+        }
+        fn trigger_sleep(&self) -> bool {
+            true
+        }
+        fn send_toast(&self, _: &str, _: &str, _: Option<&str>, _: u32, _: &str) {}
+    }
+
+    #[test]
+    fn manual_mode_selection_cancels_active_auto_boost_and_holds_until_game_exits() {
+        let mut engine = PowerAutomationEngine::new(Box::new(StubController));
+        let mut settings = AppSettings::default();
+        settings.power_automation.active_mode = "balanced".into();
+        settings.power_automation.auto_game_boost = true;
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+
+        let make_game_tick = |ts: i64| RawSensorTick {
+            ts,
+            foreground_app_key: "zenless-zone-zero".into(),
+            gpu_util_pct: 55.0,
+            gpu_watts: 85.0,
+            is_fullscreen_app: true,
+            user_active: true,
+            apps: vec![AppLiveMetric {
+                app_key: "zenless-zone-zero".into(),
+                name: "Zenless Zone Zero".into(),
+                exe_name: "ZenlessZoneZero.exe".into(),
+                watts: 90.0,
+                gpu_pct: 55.0,
+                is_foreground: true,
+                category: Some("game".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut snap = LiveSnapshot::default();
+        snap.wall_watts = 180.0;
+        snap.display_watts = 48.0;
+
+        // Sustain game for >= 5s -> Auto-Boost activates and emits Activated transition
+        let out0 = engine.process_tick(&make_game_tick(1_000), &snap, &settings, &icons, &mut bp);
+        assert!(!out0.automation.game_boost_active);
+        let out1 = engine.process_tick(&make_game_tick(6_500), &snap, &settings, &icons, &mut bp);
+        assert!(out1.automation.game_boost_active);
+        assert_eq!(out1.automation.effective_mode, "freedom");
+        assert_eq!(
+            out1.boost_transition,
+            Some(BoostTransitionEvent::Activated {
+                reason: "Game".into(),
+                app_name: "Zenless Zone Zero".into(),
+            })
+        );
+
+        // User manually clicks "Cân bằng" while game is STILL running -> boost cancels immediately!
+        let cancelled = engine.apply_manual_mode("balanced", &settings);
+        assert!(cancelled);
+
+        // Even 70s later with the SAME game still running, Auto-Boost stays suppressed
+        let out2 = engine.process_tick(&make_game_tick(76_500), &snap, &settings, &icons, &mut bp);
+        assert!(!out2.automation.game_boost_active);
+        assert_eq!(out2.automation.effective_mode, "balanced");
+        assert_eq!(out2.automation.active_power_plan, "balanced");
+
+        // User exits the game -> after 10s clean desktop, Auto-Boost re-arms
+        let desktop_tick = |ts: i64| RawSensorTick {
+            ts,
+            foreground_app_key: "chrome".into(),
+            gpu_util_pct: 5.0,
+            gpu_watts: 12.0,
+            user_active: true,
+            ..Default::default()
+        };
+        let _ = engine.process_tick(&desktop_tick(80_000), &snap, &settings, &icons, &mut bp);
+        let _ = engine.process_tick(&desktop_tick(91_000), &snap, &settings, &icons, &mut bp);
+
+        // Launching a new game re-activates Auto-Boost after 5s sustain
+        let _ = engine.process_tick(&make_game_tick(95_000), &snap, &settings, &icons, &mut bp);
+        let out3 = engine.process_tick(&make_game_tick(101_000), &snap, &settings, &icons, &mut bp);
+        assert!(out3.automation.game_boost_active);
+        assert_eq!(out3.automation.effective_mode, "freedom");
+    }
+
+    #[test]
+    fn manual_mode_switch_on_desktop_does_not_suppress_next_game_auto_boost() {
+        let mut engine = PowerAutomationEngine::new(Box::new(StubController));
+        let mut settings = AppSettings::default();
+        settings.power_automation.active_mode = "balanced".into();
+        settings.power_automation.auto_game_boost = true;
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+        let mut snap = LiveSnapshot::default();
+        snap.wall_watts = 160.0;
+        snap.display_watts = 48.0;
+
+        // Manual switch when NOT boosted
+        let cancelled = engine.apply_manual_mode("balanced", &settings);
+        assert!(!cancelled);
+
+        // Launch game 2 seconds later -> MUST still Auto-Boost after 5s sustain!
+        let game = |ts: i64| RawSensorTick {
+            ts,
+            foreground_app_key: "genshin-impact".into(),
+            gpu_util_pct: 60.0,
+            gpu_watts: 90.0,
+            is_fullscreen_app: true,
+            user_active: true,
+            ..Default::default()
+        };
+        let _ = engine.process_tick(&game(2_000), &snap, &settings, &icons, &mut bp);
+        let out = engine.process_tick(&game(7_500), &snap, &settings, &icons, &mut bp);
+        assert!(out.automation.game_boost_active);
+        assert_eq!(out.automation.effective_mode, "freedom");
+    }
+
+    #[test]
+    fn exits_game_mode_within_5s_when_game_process_closes() {
+        let mut engine = PowerAutomationEngine::new(Box::new(StubController));
+        let mut settings = AppSettings::default();
+        settings.power_automation.active_mode = "balanced".into();
+        settings.power_automation.auto_game_boost = true;
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+        let mut snap = LiveSnapshot::default();
+        snap.wall_watts = 160.0;
+        snap.display_watts = 48.0;
+
+        let make_game_tick = |ts: i64| RawSensorTick {
+            ts,
+            foreground_app_key: "zenless-zone-zero".into(),
+            gpu_util_pct: 55.0,
+            gpu_watts: 85.0,
+            is_fullscreen_app: true,
+            user_active: true,
+            apps: vec![AppLiveMetric {
+                app_key: "zenless-zone-zero".into(),
+                name: "Zenless Zone Zero".into(),
+                exe_name: "ZenlessZoneZero.exe".into(),
+                watts: 90.0,
+                gpu_pct: 55.0,
+                is_foreground: true,
+                category: Some("game".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let make_desktop_tick = |ts: i64| RawSensorTick {
+            ts,
+            foreground_app_key: "chrome".into(),
+            gpu_util_pct: 4.0,
+            gpu_watts: 12.0,
+            is_fullscreen_app: false,
+            user_active: true,
+            apps: vec![AppLiveMetric {
+                app_key: "chrome".into(),
+                name: "Google Chrome".into(),
+                exe_name: "chrome.exe".into(),
+                watts: 8.0,
+                gpu_pct: 2.0,
+                is_foreground: true,
+                category: Some("browser".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Activate Game Mode after 5s sustain
+        let _ = engine.process_tick(&make_game_tick(1_000), &snap, &settings, &icons, &mut bp);
+        let active = engine.process_tick(&make_game_tick(6_500), &snap, &settings, &icons, &mut bp);
+        assert!(active.automation.game_boost_active);
+
+        // User closes the game completely -> at +2s holds briefly (no 1-tick flicker)
+        let brief = engine.process_tick(&make_desktop_tick(8_500), &snap, &settings, &icons, &mut bp);
+        assert!(brief.automation.game_boost_active);
+
+        // At +4.5s after game exited -> Game Mode MUST turn off immediately (not 90s!)
+        let exited = engine.process_tick(&make_desktop_tick(11_000), &snap, &settings, &icons, &mut bp);
+        assert!(!exited.automation.game_boost_active);
+        assert_eq!(exited.automation.effective_mode, "balanced");
+        assert_eq!(
+            exited.boost_transition,
+            Some(BoostTransitionEvent::Deactivated {
+                prev_reason: "Game".into(),
+                returned_mode: "balanced".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn holds_game_mode_briefly_on_alt_tab_while_game_still_running_then_exits_at_15s() {
+        let mut engine = PowerAutomationEngine::new(Box::new(StubController));
+        let mut settings = AppSettings::default();
+        settings.power_automation.active_mode = "balanced".into();
+        settings.power_automation.auto_game_boost = true;
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+        let mut snap = LiveSnapshot::default();
+        snap.wall_watts = 160.0;
+        snap.display_watts = 48.0;
+
+        let make_game_tick = |ts: i64| RawSensorTick {
+            ts,
+            foreground_app_key: "zenless-zone-zero".into(),
+            gpu_util_pct: 55.0,
+            gpu_watts: 85.0,
+            is_fullscreen_app: true,
+            user_active: true,
+            apps: vec![AppLiveMetric {
+                app_key: "zenless-zone-zero".into(),
+                name: "Zenless Zone Zero".into(),
+                exe_name: "ZenlessZoneZero.exe".into(),
+                watts: 90.0,
+                gpu_pct: 55.0,
+                is_foreground: true,
+                category: Some("game".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // User Alt-Tabs to Chrome while the game process stays open at low idle load in background
+        let make_alttab_tick = |ts: i64| RawSensorTick {
+            ts,
+            foreground_app_key: "chrome".into(),
+            gpu_util_pct: 5.0,
+            gpu_watts: 15.0,
+            is_fullscreen_app: false,
+            user_active: true,
+            apps: vec![
+                AppLiveMetric {
+                    app_key: "chrome".into(),
+                    name: "Google Chrome".into(),
+                    exe_name: "chrome.exe".into(),
+                    watts: 8.0,
+                    gpu_pct: 2.0,
+                    is_foreground: true,
+                    category: Some("browser".into()),
+                    ..Default::default()
+                },
+                AppLiveMetric {
+                    app_key: "zenless-zone-zero".into(),
+                    name: "Zenless Zone Zero".into(),
+                    exe_name: "ZenlessZoneZero.exe".into(),
+                    watts: 4.0,
+                    gpu_pct: 1.0,
+                    is_foreground: false,
+                    category: Some("game".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let _ = engine.process_tick(&make_game_tick(1_000), &snap, &settings, &icons, &mut bp);
+        let active = engine.process_tick(&make_game_tick(6_500), &snap, &settings, &icons, &mut bp);
+        assert!(active.automation.game_boost_active);
+
+        // At +6s while game is still open in background -> holds smoothly so DisplayPort doesn't blink
+        let holding = engine.process_tick(&make_alttab_tick(12_500), &snap, &settings, &icons, &mut bp);
+        assert!(holding.automation.game_boost_active);
+
+        // At +16s on desktop -> cleanly returns to Balanced mode
+        let exited = engine.process_tick(&make_alttab_tick(22_500), &snap, &settings, &icons, &mut bp);
+        assert!(!exited.automation.game_boost_active);
+        assert_eq!(exited.automation.effective_mode, "balanced");
     }
 }

@@ -49,6 +49,7 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
   selectedBarKey,
 }: ScreenTimeChartProps) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [focusedIdx, setFocusedIdx] = useState<number | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{
     left: number;
     bottom: number;
@@ -56,6 +57,7 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
   } | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const barRefs = useRef<Array<SVGGElement | null>>([]);
 
   const colors = chartColors(metricMode);
   const [svgWidth, setSvgWidth] = useState(760);
@@ -175,6 +177,27 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
   const handleClearHover = () => {
     setHoveredIdx(null);
     setTooltipPos(null);
+  };
+
+  const defaultTabIdx = useMemo(() => {
+    const selectedIdx = selectedBarKey ? data.findIndex((b) => b.key === selectedBarKey) : -1;
+    if (selectedIdx >= 0) return selectedIdx;
+    const currentIdx = data.findIndex((b) => b.isCurrent);
+    if (currentIdx >= 0) return currentIdx;
+    const firstNonEmpty = data.findIndex((b) => b.kwh > 0 || b.avgWatts > 0);
+    return firstNonEmpty >= 0 ? firstNonEmpty : 0;
+  }, [data, selectedBarKey]);
+
+  const activeTabIdx =
+    focusedIdx !== null && focusedIdx >= 0 && focusedIdx < data.length
+      ? focusedIdx
+      : defaultTabIdx;
+
+  const focusBarAt = (nextIdx: number) => {
+    const clamped = Math.max(0, Math.min(data.length - 1, nextIdx));
+    setFocusedIdx(clamped);
+    barRefs.current[clamped]?.focus({ preventScroll: true });
+    handleBarHover(clamped);
   };
 
   return (
@@ -386,15 +409,34 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
           return (
             <g
               key={`${viewKey}-${bar.key}`}
-              className={bar.clickable ? 'cursor-pointer' : 'cursor-default'}
+              ref={(el) => {
+                barRefs.current[idx] = el;
+              }}
+              className={bar.clickable ? 'cursor-pointer outline-none' : 'cursor-default outline-none'}
               role={bar.clickable ? 'button' : 'img'}
               aria-label={`${bar.fullTitle}, ${formatKwh(bar.kwh, true)}, ${formatVnd(bar.costVnd)}`}
-              tabIndex={bar.clickable ? 0 : undefined}
-              onFocus={() => handleBarHover(idx)}
+              tabIndex={idx === activeTabIdx ? 0 : -1}
+              onFocus={() => {
+                setFocusedIdx(idx);
+                handleBarHover(idx);
+              }}
               onBlur={handleClearHover}
               onKeyDown={(e) => {
-                if (e.key === 'Escape') handleClearHover();
-                if (bar.clickable && (e.key === 'Enter' || e.key === ' ')) {
+                if (e.key === 'Escape') {
+                  handleClearHover();
+                } else if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  focusBarAt(idx + 1);
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  focusBarAt(idx - 1);
+                } else if (e.key === 'Home') {
+                  e.preventDefault();
+                  focusBarAt(0);
+                } else if (e.key === 'End') {
+                  e.preventDefault();
+                  focusBarAt(data.length - 1);
+                } else if (bar.clickable && (e.key === 'Enter' || e.key === ' ')) {
                   e.preventDefault();
                   onBarClick?.(bar);
                 }

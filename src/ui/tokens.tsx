@@ -17,7 +17,12 @@ export interface UiTokenOverrides {
   accent?: string;
   accentSoft?: string;
   accentFill?: string;
+  success?: string;
+  successSoft?: string;
+  warning?: string;
+  warningSoft?: string;
   danger?: string;
+  dangerSoft?: string;
   dangerFill?: string;
   surface?: string;
   surfaceElevated?: string;
@@ -51,7 +56,12 @@ const TOKEN_TO_CSS_VAR: Record<keyof UiTokenOverrides, `--${string}`> = {
   accent: '--ui-accent',
   accentSoft: '--ui-accent-soft',
   accentFill: '--ui-accent-fill',
+  success: '--ui-success',
+  successSoft: '--ui-success-soft',
+  warning: '--ui-warning',
+  warningSoft: '--ui-warning-soft',
   danger: '--ui-danger',
+  dangerSoft: '--ui-danger-soft',
   dangerFill: '--ui-danger-fill',
   surface: '--ui-surface',
   surfaceElevated: '--ui-surface-elevated',

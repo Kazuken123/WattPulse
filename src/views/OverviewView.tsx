@@ -14,12 +14,14 @@ import {
   kwhToVnd,
 } from '../lib/tariff';
 import {
+  formatDurationVi,
   formatKwh,
   formatLocalDateKey,
   formatShortDayLabel,
   formatVnd,
   formatWatts,
 } from '../lib/format';
+import { computeBudgetProgress, DEFAULT_BUDGET_SETTINGS } from '../lib/powerModes';
 import { AnimatedNumber } from '../components/AnimatedNumber';
 import {
   ScreenTimeChart,
@@ -38,6 +40,7 @@ import { DayCalendarPicker } from '../components/DayCalendarPicker';
 import { ForecastCard } from '../components/ForecastCard';
 import { SavingsComparisonCard } from '../components/SavingsComparisonCard';
 import {
+  findEarliestRecordedDateKey,
   formatDayStepperLabel,
   parseLocalDateKey,
   shiftDateKey,
@@ -48,6 +51,7 @@ import {
   Popover,
   ProgressBar,
   SegmentedControl,
+  SurfaceCard,
   UiIcon,
 } from '../ui';
 
@@ -483,6 +487,72 @@ export function OverviewView({
     return `${wd}, ${dd}/${mm}/${dt.getFullYear()}`;
   }, [isViewingPastDay, drilledDate]);
 
+  const earliestTrackedDateKey = useMemo(
+    () =>
+      findEarliestRecordedDateKey(
+        history.days,
+        todayKey,
+        (snapshot?.todayKwh ?? 0) > 0.0001 || (snapshot?.todayActiveSec ?? 0) >= 10
+      ),
+    [history.days, todayKey, snapshot?.todayKwh, snapshot?.todayActiveSec]
+  );
+
+  const isSelectedDayBeforeFirstRecord =
+    isViewingPastDay &&
+    Boolean(drilledDate && earliestTrackedDateKey && drilledDate < earliestTrackedDateKey);
+
+  // Top Summary Strip data (always anchored to Live / Today / Current Cycle — never mutated by past-day drill-down)
+  const budgetCfg = settings.budget ?? DEFAULT_BUDGET_SETTINGS;
+  const budgetSummary = useMemo(
+    () =>
+      snapshot?.budget ??
+      computeBudgetProgress({
+        monthSpentKwh: monthKwhTotal,
+        monthSpentVnd: monthCostTotal,
+        todaySpentKwh: snapshot?.todayKwh ?? todayRecord?.kwh ?? 0,
+        todaySpentVnd: snapshot?.todayCostVnd ?? kwhToVnd(todayRecord?.kwh ?? 0, effectiveRate),
+        todayActiveSec: snapshot?.todayActiveSec ?? todayRecord?.activeSec ?? 0,
+        settings,
+      }),
+    [snapshot, monthKwhTotal, monthCostTotal, todayRecord, effectiveRate, settings]
+  );
+
+  const todayActiveSecLive = snapshot?.todayActiveSec ?? todayRecord?.activeSec ?? 0;
+  const budgetStatusColor =
+    budgetSummary.status === 'exceeded'
+      ? 'var(--accent-danger)'
+      : budgetSummary.status === 'warning'
+        ? 'var(--accent-warn)'
+        : 'var(--accent-energy)';
+  const budgetStatusLabel =
+    budgetSummary.status === 'exceeded'
+      ? 'Đã vượt'
+      : budgetSummary.status === 'warning'
+        ? 'Sắp hết'
+        : null;
+
+  const trackedStartShort = forecast.trackedStartDateKey
+    ? `${forecast.trackedStartDateKey.slice(8, 10)}/${forecast.trackedStartDateKey.slice(5, 7)}`
+    : null;
+  const hasPartialCycleData = forecast.untrackedDaysBeforeStart > 0 && Boolean(trackedStartShort);
+
+  const topLiveApp = useMemo(() => {
+    const candidates = (snapshot?.apps ?? []).filter((a) => a.watts >= 0.4);
+    if (candidates.length === 0) return null;
+    return candidates.reduce((best, cur) => (cur.watts > best.watts ? cur : best), candidates[0]);
+  }, [snapshot?.apps]);
+
+  const topLiveShareOfWallPct =
+    topLiveApp && (snapshot?.wallWatts ?? 0) > 0
+      ? Math.min(100, Math.round((topLiveApp.watts / (snapshot?.wallWatts ?? 1)) * 100))
+      : null;
+
+  const scrollToForecast = () => {
+    document
+      .getElementById('overview-forecast-card')
+      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
   return (
     <div className="space-y-4 pb-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -603,14 +673,170 @@ export function OverviewView({
         {syncNotice}
       </NoticeBanner>
 
-      <section className="ios-card p-5 min-[1180px]:px-6">
+      {/* Top 3-column decision strip: Live / Today / Cycle KPIs immediately visible above the fold */}
+      <SurfaceCard padding="none" className="overflow-hidden">
+        <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--ui-border)]">
+          {/* Column 1: Today's Budget (or Active Time when budget disabled) */}
+          <button
+            type="button"
+            onClick={() => onNavigate('power')}
+            className="flex min-w-0 flex-col justify-start gap-2 px-4 py-3.5 min-[1180px]:px-5 min-[1180px]:py-4 text-left hover:bg-[var(--ui-surface-hover)]/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <UiIcon
+                  name={budgetCfg.enabled ? 'mode.balanced' : 'metric.time'}
+                  size={14}
+                  weight="duotone"
+                  color={budgetCfg.enabled ? budgetStatusColor : 'var(--accent-energy)'}
+                />
+                <span className="truncate font-medium">
+                  {budgetCfg.enabled ? 'Hạn mức hôm nay' : 'Thời gian hoạt động hôm nay'}
+                </span>
+              </span>
+              {budgetCfg.enabled && budgetStatusLabel && (
+                <span
+                  className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                  style={{
+                    color: budgetStatusColor,
+                    backgroundColor:
+                      budgetSummary.status === 'exceeded'
+                        ? 'var(--danger-soft)'
+                        : 'var(--accent-warn-soft)',
+                  }}
+                >
+                  {budgetStatusLabel}
+                </span>
+              )}
+            </div>
+
+            {budgetCfg.enabled ? (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                  <AnimatedNumber
+                    value={Math.round(budgetSummary.todayPct)}
+                    formatter={(v) => `${Math.round(v)}%`}
+                    className="font-mono-num text-[24px] min-[1180px]:text-[26px] font-bold tracking-tight leading-none"
+                    style={{
+                      color:
+                        budgetSummary.status === 'safe'
+                          ? 'var(--text-primary)'
+                          : budgetStatusColor,
+                    }}
+                  />
+                  <span className="font-mono-num text-[11.5px] min-[1180px]:text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                    {formatVnd(budgetSummary.todaySpentVnd)} / {formatVnd(budgetSummary.dailyCapVnd)}
+                  </span>
+                </div>
+                <ProgressBar value={budgetSummary.todayPct} color={budgetStatusColor} size="sm" />
+              </div>
+            ) : (
+              <div>
+                <div className="font-mono-num text-[24px] min-[1180px]:text-[26px] font-bold tracking-tight leading-none text-[var(--text-primary)]">
+                  {formatDurationVi(todayActiveSecLive)}
+                </div>
+                <div className="mt-1.5 text-[12px] text-[var(--text-secondary)] truncate">
+                  Hôm nay · Chưa bật hạn mức
+                </div>
+              </div>
+            )}
+          </button>
+
+          {/* Column 2: End-of-cycle Forecast */}
+          <button
+            type="button"
+            onClick={scrollToForecast}
+            className="flex min-w-0 flex-col justify-start gap-2 px-4 py-3.5 min-[1180px]:px-5 min-[1180px]:py-4 text-left hover:bg-[var(--ui-surface-hover)]/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+              <UiIcon name="trend.up" size={14} weight="bold" color="var(--accent-cost)" />
+              <span className="truncate font-medium">Dự báo cuối kỳ</span>
+            </div>
+            <div>
+              <AnimatedNumber
+                value={forecast.projectedMonthlyBill.totalVnd}
+                formatter={(v) => formatVnd(v)}
+                className="font-mono-num text-[24px] min-[1180px]:text-[26px] font-bold tracking-tight leading-none text-[var(--accent-cost)]"
+              />
+              <div className="mt-1.5 flex items-center gap-x-1.5 text-[12px] text-[var(--text-secondary)] truncate">
+                <span className="whitespace-nowrap">
+                  {forecast.daysRemaining > 0 ? `Còn ${forecast.daysRemaining} ngày` : 'Ngày cuối kỳ'}
+                </span>
+                <span>·</span>
+                <span className="font-mono-num font-medium text-[var(--accent-energy)] whitespace-nowrap">
+                  {formatKwh(forecast.projectedMonthlyKwh)}
+                </span>
+                {hasPartialCycleData && (
+                  <>
+                    <span className="hidden min-[1180px]:inline">·</span>
+                    <span className="hidden min-[1180px]:inline whitespace-nowrap">Đo từ {trackedStartShort}</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </button>
+
+          {/* Column 3: Highest power app right now */}
+          <button
+            type="button"
+            onClick={() => onNavigate('apps')}
+            className="flex min-w-0 flex-col justify-start gap-2 px-4 py-3.5 min-[1180px]:px-5 min-[1180px]:py-4 text-left hover:bg-[var(--ui-surface-hover)]/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+              <UiIcon name="nav.apps" size={14} weight="duotone" color="var(--cat-system)" />
+              <span className="truncate font-medium">Dùng nhiều điện nhất lúc này</span>
+            </div>
+            {topLiveApp ? (
+              <div className="min-w-0">
+                <div
+                  className="truncate text-[22px] min-[1180px]:text-[24px] font-semibold tracking-tight leading-none text-[var(--text-primary)]"
+                  title={topLiveApp.name}
+                >
+                  {topLiveApp.name}
+                </div>
+                <div className="mt-1.5 flex items-center gap-x-1.5 text-[12px] text-[var(--text-secondary)] font-mono-num truncate">
+                  <span className="font-semibold text-[var(--accent-energy)] whitespace-nowrap">
+                    {formatWatts(topLiveApp.watts, 1)}
+                  </span>
+                  {topLiveShareOfWallPct !== null && (
+                    <>
+                      <span>·</span>
+                      <span className="truncate">{topLiveShareOfWallPct}% tổng công suất</span>
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div className="text-[18px] font-semibold tracking-tight leading-none text-[var(--text-secondary)]">
+                  Đang chờ dữ liệu
+                </div>
+                <div className="mt-1.5 text-[12px] text-[var(--text-tertiary)] truncate">
+                  Theo dõi tiến trình đang chạy
+                </div>
+              </div>
+            )}
+          </button>
+        </div>
+      </SurfaceCard>
+
+      <SurfaceCard padding="none" className="p-5 min-[1180px]:px-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           {isViewingPastDay ? (
-            <button type="button" className="title-action px-2" onClick={() => setDrilledDate(null)}>
-              <UiIcon name="arrow.left" size={15} weight="bold" />
-              {timeframe === 'month' ? billingCycle.shortLabel : timeframe === 'daily' ? '7 ngày qua' :
-                timeframe === 'hourly' ? '60 phút qua' : 'Hôm nay'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="subtle"
+                size="sm"
+                leadingIcon="arrow.left"
+                onClick={() => setDrilledDate(null)}
+              >
+                Về {timeframe === 'month' ? billingCycle.shortLabel : timeframe === 'daily' ? '7 ngày qua' :
+                  timeframe === 'hourly' ? '60 phút qua' : 'Hôm nay'}
+              </Button>
+              <span className="rounded-full bg-[var(--accent-energy-soft)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--accent-energy)]">
+                Lịch sử · {selectedPastFullDate}
+              </span>
+            </div>
           ) : (
           <SegmentedControl<TimeframeMode>
             id="timeframe-tabs"
@@ -655,26 +881,39 @@ export function OverviewView({
             <h2 className="text-xs font-medium text-[var(--text-secondary)]">
               {metricMode === 'cost' ? 'Tiền điện ước tính' : 'Điện tiêu thụ'} · {chartTitle}
             </h2>
-            <div className="mt-1 flex items-baseline gap-3">
+            <div className="mt-1 flex flex-wrap items-baseline gap-3">
               {hasReadings || heroKwh > 0 ? <>
-                <AnimatedNumber key={metricMode} value={metricMode === 'cost' ? heroVnd : heroKwh}
+                <AnimatedNumber
+                  key={metricMode}
+                  value={metricMode === 'cost' ? heroVnd : heroKwh}
                   formatter={metricMode === 'cost' ? formatVnd : formatKwh}
-                  className="text-[32px] font-semibold tracking-tight leading-tight" />
-                <span className="text-sm font-medium text-[var(--text-secondary)]">
+                  className={`text-[32px] font-semibold tracking-tight leading-tight ${
+                    metricMode === 'cost' ? 'text-[var(--accent-cost)]' : 'text-[var(--text-primary)]'
+                  }`}
+                />
+                <span
+                  className={`text-sm font-semibold font-mono-num ${
+                    metricMode === 'cost' ? 'text-[var(--accent-energy)]' : 'text-[var(--accent-cost)]'
+                  }`}
+                >
                   ≈ {metricMode === 'cost' ? formatKwh(heroKwh, true) : formatVnd(heroVnd)}
                 </span>
-              </> : <span className="font-semibold text-xl">Chưa có dữ liệu</span>}
+              </> : (
+                <span className="font-semibold text-xl">
+                  {isSelectedDayBeforeFirstRecord ? 'Máy tính chưa xuất hiện' : 'Chưa có dữ liệu'}
+                </span>
+              )}
             </div>
           </div>
           {hasReadings && (
             <dl className="flex gap-6 text-right">
               <div>
                 <dt className="text-xs text-[var(--text-secondary)]">Công suất trung bình</dt>
-                <dd className="mt-1 text-lg font-semibold">{formatWatts(heroAvgWatts)}</dd>
+                <dd className="mt-1 text-lg font-semibold font-mono-num">{formatWatts(heroAvgWatts)}</dd>
               </div>
               {peak > 0 && <div className="pl-6 border-l border-[var(--border-hairline)]">
                 <dt className="text-xs text-[var(--text-secondary)]">{!isViewingPastDay && timeframe === 'hourly' ? 'Đỉnh theo phút' : 'Cao nhất'}</dt>
-                <dd className="mt-1 text-lg font-semibold">{formatWatts(peak)}</dd>
+                <dd className="mt-1 text-lg font-semibold font-mono-num">{formatWatts(peak)}</dd>
               </div>}
             </dl>
           )}
@@ -697,26 +936,35 @@ export function OverviewView({
         ) : (
           <div className="h-48 rounded-lg bg-[var(--bg-subtle)] flex flex-col items-center justify-center gap-3 text-sm text-[var(--text-secondary)]">
             <UiIcon name="timeframe.daily" size={28} weight="duotone" />
-            {isViewingPastDay ? `Không có số liệu ngày ${selectedPastFullDate}.` :
-              snapshot ? 'Chưa có số liệu trong khoảng thời gian này.' : 'Đang chờ dữ liệu từ cảm biến.'}
-            {isViewingPastDay && <button className="text-[var(--accent-energy)]" onClick={() => handleSelectDailyDate(todayKey)}>Về hôm nay</button>}
+            {isViewingPastDay
+              ? isSelectedDayBeforeFirstRecord
+                ? `Máy tính chưa xuất hiện vào ${selectedPastFullDate}.`
+                : `Chưa có dữ liệu ngày ${selectedPastFullDate}.`
+              : snapshot
+                ? 'Chưa có số liệu trong khoảng thời gian này.'
+                : 'Đang chờ dữ liệu từ cảm biến.'}
+            {isViewingPastDay && (
+              <Button variant="secondary" size="sm" onClick={() => handleSelectDailyDate(todayKey)}>
+                Về hôm nay
+              </Button>
+            )}
           </div>
         )}
         {hasReadings && (
-          <div className="mt-3 pt-3 border-t border-[var(--border-hairline)] grid grid-cols-4 gap-2">
+          <div className="mt-3 pt-3 border-t border-[var(--border-hairline)] grid grid-cols-2 sm:grid-cols-4 gap-2">
             {categories.map(([key, label]) => (
               <button key={key} type="button" title="Xem phần cứng" onClick={() => onNavigate('hardware')}
-                className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-1.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)]">
+                className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-1.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer">
                 <span className="size-2.5 shrink-0 rounded-[3px]" style={{background: colors[key]}} />
                 {label}
-                <strong className="font-semibold text-[var(--text-primary)]">
+                <strong className="font-semibold text-[var(--text-primary)] font-mono-num">
                   {metricMode === 'cost' ? formatVnd(kwhToVnd(activeCatKwh[key], effectiveRate)) : formatKwh(activeCatKwh[key], true)}
                 </strong>
               </button>
             ))}
           </div>
         )}
-      </section>
+      </SurfaceCard>
 
       <DailyHistoryCard
         days={history.days}
@@ -785,6 +1033,7 @@ export function OverviewView({
 
         <div className="min-[1160px]:col-span-5 space-y-4">
           {(snapshot || history.days.length > 0) && <ForecastCard
+            id="overview-forecast-card"
             forecast={forecast}
             settings={settings}
             billingCycle={billingCycle}
@@ -802,56 +1051,10 @@ export function OverviewView({
             onOpenDetails={() => onNavigate('power')}
           />
 
-          {snapshot?.budget?.enabled && (
-            <button
-              type="button"
-              onClick={() => onNavigate('power')}
-              className="w-full ios-card p-4 text-left hover:border-[var(--border-strong)] transition-colors cursor-pointer space-y-2"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  Hạn mức hôm nay ({Math.round(snapshot.budget.todayPct)}%)
-                </span>
-                <span
-                  className="font-mono-num text-[12px] font-bold"
-                  style={{
-                    color:
-                      snapshot.budget.status === 'exceeded'
-                        ? 'var(--accent-danger)'
-                        : snapshot.budget.status === 'warning'
-                          ? 'var(--cat-peripheral)'
-                          : 'var(--accent-cost)',
-                  }}
-                >
-                  {formatVnd(snapshot.budget.todaySpentVnd)} / {formatVnd(snapshot.budget.dailyCapVnd)}
-                </span>
-              </div>
-              <ProgressBar
-                value={snapshot.budget.todayPct}
-                size="sm"
-                color={
-                  snapshot.budget.status === 'exceeded'
-                    ? 'var(--accent-danger)'
-                    : snapshot.budget.status === 'warning'
-                      ? 'var(--cat-peripheral)'
-                      : 'var(--accent-cost)'
-                }
-              />
-              <div className="flex items-center justify-between text-[11.5px] text-[var(--text-secondary)]">
-                <span>
-                  {snapshot.automation && snapshot.automation.detectedWasteApps.length > 0
-                    ? `${snapshot.automation.detectedWasteApps.length} ứng dụng nền tiêu thụ nhiều điện`
-                    : 'Đang theo dõi hạn mức'}
-                </span>
-                <span className="font-semibold text-[var(--accent-energy)]">Tối ưu →</span>
-              </div>
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => onNavigate('hardware')}
-            className="w-full ios-card p-4 flex items-center justify-between text-left hover:border-[var(--border-strong)] transition-colors cursor-pointer"
+            className="w-full rounded-[var(--ui-radius-card)] border border-[var(--ui-border)] bg-[var(--ui-surface)] shadow-[var(--ui-shadow-card)] p-4 flex items-center justify-between text-left hover:border-[var(--ui-border-strong)] transition-colors cursor-pointer"
           >
             <div>
               <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">

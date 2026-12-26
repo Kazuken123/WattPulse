@@ -1,10 +1,11 @@
 import { memo, useMemo, useState } from 'react';
 import type { DayRecord } from '../types/telemetry';
 import type { MetricMode } from './ScreenTimeChart';
-import { ProgressBar, SegmentedControl, UiIcon } from '../ui';
+import { ProgressBar, SegmentedControl, SurfaceCard, UiIcon } from '../ui';
 import {
   buildCalendarWeekSummary,
   buildPreviousDaysList,
+  getEmptyDayStatusLabel,
   getMinWeekOffset,
   type DailySummaryItem,
 } from '../lib/dailyHistory';
@@ -112,7 +113,7 @@ export const DailyHistoryCard = memo(function DailyHistoryCard({
   const activeSelectionKey = selectedDateKey ?? todayKey;
 
   return (
-    <div className="ios-card p-5 space-y-3.5">
+    <SurfaceCard padding="md" className="space-y-3.5">
       {/* Header Row: Title + Segmented Switch (Từng ngày trong tuần | Các ngày trước) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
@@ -334,11 +335,9 @@ export const DailyHistoryCard = memo(function DailyHistoryCard({
                     )}
                   </div>
                   <div className="text-[11px] text-[var(--text-tertiary)] truncate">
-                    {day.isFuture
-                      ? 'Chưa tới'
-                      : day.hasData
-                        ? `${formatDurationVi(day.activeSec)} · TB ${formatWatts(day.avgWatts, 0)}`
-                        : 'Chưa có dữ liệu'}
+                    {day.hasData
+                      ? `${formatDurationVi(day.activeSec)} · TB ${formatWatts(day.avgWatts, 0)}`
+                      : getEmptyDayStatusLabel(day)}
                   </div>
                 </div>
               </div>
@@ -383,6 +382,6 @@ export const DailyHistoryCard = memo(function DailyHistoryCard({
           );
         })}
       </div>
-    </div>
+    </SurfaceCard>
   );
 });

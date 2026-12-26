@@ -1,28 +1,48 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type {
   AppSettings,
   HistoryPayload,
+  HudPreviewId,
   SmartPlugProvider,
   SmartPlugSettings,
   TariffMode,
 } from '../types/telemetry';
+import type { EnterpriseUnenrollRequest } from '../types/enterprise';
+import {
+  describePrivacyTier,
+  ENTERPRISE_NOT_SYNCED_SUMMARY,
+  ENTERPRISE_SYNCED_FIELDS,
+  isEmployeeTariffLocked,
+} from '../lib/enterpriseClient';
 import { EVN_5_TIER_2026, EVN_6_TIER_LEGACY, getCurrentBillingCycle } from '../lib/tariff';
 import { DEFAULT_SMART_PLUG_SETTINGS } from '../lib/powerModes';
 import { formatVnd } from '../lib/format';
 import { SelectDropdown } from '../components/SelectDropdown';
+import { EnterpriseUnenrollModal } from '../components/EnterpriseUnenrollModal';
 import {
   Button,
   ChoiceChip,
+  Collapsible,
   Modal,
+  PageTransition,
   SegmentedControl,
+  SurfaceCard,
   Switch,
   TextInput,
+  UiIcon,
 } from '../ui';
+
+type SettingsSectionId = 'tariff' | 'hud' | 'devices' | 'system' | 'data' | 'account';
 
 interface SettingsViewProps {
   settings: AppSettings;
   history: HistoryPayload;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onOpenModeSelector?: () => Promise<void> | void;
+  onSyncEnterpriseNow?: () => Promise<{ ok: boolean; error?: string }>;
+  onUnenrollEnterprise?: (
+    req: EnterpriseUnenrollRequest,
+  ) => Promise<{ ok: boolean; error?: string; requiresTotp?: boolean }>;
 }
 
 const PSU_PRESETS = [
@@ -36,13 +56,28 @@ const PSU_PRESETS = [
 const heading = 'text-[16px] font-semibold';
 const hint = 'text-[12px] leading-relaxed text-[var(--text-secondary)]';
 const range = 'w-full cursor-pointer accent-[var(--accent-energy)]';
+const HUD_PREVIEWS = [
+  { id: 'standard', label: 'Thường' },
+  { id: 'game', label: 'Chơi game' },
+  { id: 'edit', label: 'Dựng video' },
+  { id: 'render', label: 'Render' },
+  { id: 'video', label: 'Xem video' },
+] as const;
 
-function FixedPrice({ value, onChange }: { value: number; onChange: (value: number) => void }) {
+function FixedPrice({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: number;
+  disabled?: boolean;
+  onChange: (value: number) => void;
+}) {
   const [draft, setDraft] = useState<string | null>(null);
   const candidate = Number(draft ?? value);
   const invalid = !Number.isInteger(candidate) || candidate < 500 || candidate > 20000;
   const commit = () => {
-    if (draft === null || invalid) return;
+    if (disabled || draft === null || invalid) return;
     if (value !== candidate) onChange(candidate);
     setDraft(null);
   };
@@ -56,6 +91,7 @@ function FixedPrice({ value, onChange }: { value: number; onChange: (value: numb
           min={500}
           max={20000}
           step={1}
+          disabled={disabled}
           value={draft ?? value}
           invalid={invalid}
           aria-describedby="rate-hint"
@@ -73,8 +109,10 @@ function FixedPrice({ value, onChange }: { value: number; onChange: (value: numb
           <ChoiceChip
             key={v}
             size="sm"
+            disabled={disabled}
             active={candidate === v}
             onClick={() => {
+              if (disabled) return;
               setDraft(null);
               onChange(v);
             }}
@@ -84,7 +122,9 @@ function FixedPrice({ value, onChange }: { value: number; onChange: (value: numb
         ))}
       </div>
       <p id="rate-hint" role="status" className={invalid ? 'text-[12px] text-[var(--accent-danger)]' : hint}>
-        {invalid
+        {disabled
+          ? 'Đơn giá đang được khóa theo chính sách doanh nghiệp từ Enterprise Server.'
+          : invalid
           ? `Nhập số nguyên từ 500 đến 20.000 ₫. Đơn giá đang áp dụng là ${formatVnd(value)}/kWh.`
           : 'Nhấn Enter hoặc rời ô nhập để lưu. Nhấn Esc để hủy.'}
       </p>
@@ -92,13 +132,33 @@ function FixedPrice({ value, onChange }: { value: number; onChange: (value: numb
   );
 }
 
-export function SettingsView({ settings, history, onUpdateSettings }: SettingsViewProps) {
+export function SettingsView({
+  settings,
+  history,
+  onUpdateSettings,
+  onOpenModeSelector,
+  onSyncEnterpriseNow,
+  onUnenrollEnterprise,
+}: SettingsViewProps) {
+  const [section, setSection] = useState<SettingsSectionId>('tariff');
   const [resetOpen, setResetOpen] = useState(false);
+  const [unenrollOpen, setUnenrollOpen] = useState(false);
+  const [plugConfigOpen, setPlugConfigOpen] = useState(
+    Boolean(settings.smartPlug?.enabled)
+  );
+  const [entSyncBusy, setEntSyncBusy] = useState(false);
+  const [entSyncMsg, setEntSyncMsg] = useState('');
   const [dataBusy, setDataBusy] = useState<'export' | 'reset' | null>(null);
   const [dataMsg, setDataMsg] = useState('');
   const [syncBusy, setSyncBusy] = useState<'quick' | 'srum' | null>(null);
   const [syncMsg, setSyncMsg] = useState('');
   const [hudMsg, setHudMsg] = useState('');
+  const [previewScene, setPreviewScene] = useState<HudPreviewId | null>(null);
+  useEffect(() => {
+    if (!previewScene) return;
+    const timer = window.setTimeout(() => setPreviewScene(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [previewScene]);
   const [plugDraft, setPlugDraft] = useState<Partial<SmartPlugSettings> | null>(null);
   const [plugTesting, setPlugTesting] = useState(false);
   const [plugTestMsg, setPlugTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -204,22 +264,85 @@ export function SettingsView({ settings, history, onUpdateSettings }: SettingsVi
     }
   };
 
+  const triggerHudPreview = async (scene: HudPreviewId) => {
+    setHudMsg('');
+    setPreviewScene(null);
+    try {
+      if (!window.wattpulse?.previewHudScene) {
+        setHudMsg('Chỉ khả dụng trên ứng dụng WattPulse desktop.');
+        return;
+      }
+      await window.wattpulse.previewHudScene(scene);
+      setPreviewScene(scene);
+    } catch {
+      setHudMsg('Không thể xem thử hiệu ứng HUD lúc này.');
+    }
+  };
+
   const activeTiers = settings.tariffMode === 'evn-6-tier' ? EVN_6_TIER_LEGACY : EVN_5_TIER_2026;
   const vatMult = 1 + settings.vatPercent / 100;
   const cycle = getCurrentBillingCycle(new Date(), settings.billingStartDay);
   const hasTiers = settings.tariffMode !== 'fixed';
   const genericPlug = smartPlug.provider === 'generic-http';
+  const enterprise = settings.enterprise;
+  const isEnterpriseEmployee = enterprise?.appMode === 'enterprise_employee';
+  const tariffLocked = isEmployeeTariffLocked(enterprise);
+  const privacyInfo = describePrivacyTier(enterprise?.policy?.privacyTier);
+  const showSmartPlugForm = smartPlug.enabled || plugConfigOpen;
+
+  const handleEnterpriseSync = async () => {
+    if (!onSyncEnterpriseNow) return;
+    setEntSyncBusy(true);
+    setEntSyncMsg('');
+    try {
+      const res = await onSyncEnterpriseNow();
+      setEntSyncMsg(
+        res.ok
+          ? 'Đã đồng bộ dữ liệu điện năng mới nhất lên máy chủ công ty.'
+          : res.error || 'Chưa đồng bộ được với máy chủ công ty.',
+      );
+    } finally {
+      setEntSyncBusy(false);
+    }
+  };
 
   return (
-    <div className="space-y-5 pb-6 text-[13px]">
-      <h1 className="text-[24px] font-semibold tracking-tight">Giá điện & cài đặt</h1>
+    <div className="space-y-4 pb-6 text-[13px]">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[24px] font-semibold tracking-tight">Cài đặt</h1>
+        <SegmentedControl<SettingsSectionId>
+          id="settings-section-nav"
+          size="sm"
+          value={section}
+          onChange={setSection}
+          options={[
+            { value: 'tariff', label: 'Giá điện', icon: 'metric.cost' },
+            { value: 'hud', label: 'HUD', icon: 'eye' },
+            { value: 'devices', label: 'Thiết bị', icon: 'hw.psu' },
+            { value: 'system', label: 'Hệ thống', icon: 'nav.settings' },
+            { value: 'data', label: 'Dữ liệu', icon: 'history' },
+            { value: 'account', label: 'Tài khoản', icon: 'enterprise.building' },
+          ]}
+        />
+      </div>
 
-      <section className="ios-card space-y-4 p-5">
+      <PageTransition pageKey={`settings-${section}`}>
+      {section === 'tariff' && (
+      <SurfaceCard padding="md" className="space-y-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className={heading}>Biểu giá điện</h2>
+          <div className="flex items-center gap-2">
+            <h2 className={heading}>Biểu giá điện</h2>
+            {tariffLocked && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-cost-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent-cost)]">
+                <UiIcon name="enterprise.lock" size={12} />
+                Do công ty quản lý
+              </span>
+            )}
+          </div>
           <span className={hint}>Kỳ hiện tại {cycle.rangeLabel} · {cycle.daysInCycle} ngày</span>
         </div>
         <SegmentedControl<TariffMode> id="tariff-mode" value={settings.tariffMode}
+          disabled={tariffLocked}
           onChange={(tariffMode) => onUpdateSettings({ tariffMode })} fullWidth
           options={[
             { value: 'evn-5-tier', label: 'EVN 5 bậc (QĐ 2892)' },
@@ -234,6 +357,7 @@ export function SettingsView({ settings, history, onUpdateSettings }: SettingsVi
               <SelectDropdown<number>
                 ariaLabel="Ngày bắt đầu kỳ điện"
                 align="right"
+                disabled={tariffLocked}
                 value={settings.billingStartDay || 1}
                 onChange={(billingStartDay) => onUpdateSettings({ billingStartDay })}
                 className="min-w-[126px]"
@@ -252,8 +376,9 @@ export function SettingsView({ settings, history, onUpdateSettings }: SettingsVi
                       <ChoiceChip
                         key={v}
                         size="sm"
+                        disabled={tariffLocked}
                         active={settings.vatPercent === v}
-                        onClick={() => onUpdateSettings({ vatPercent: v })}
+                        onClick={() => !tariffLocked && onUpdateSettings({ vatPercent: v })}
                       >
                         {v}%
                       </ChoiceChip>
@@ -302,12 +427,18 @@ export function SettingsView({ settings, history, onUpdateSettings }: SettingsVi
               <p className="mt-1 text-right text-[12px] text-[var(--text-secondary)]">Đơn giá cho 1 kWh</p>
             </div>
           ) : (
-            <FixedPrice value={settings.fixedRateVnd} onChange={(fixedRateVnd) => onUpdateSettings({ fixedRateVnd })} />
+            <FixedPrice
+              value={settings.fixedRateVnd}
+              disabled={tariffLocked}
+              onChange={(fixedRateVnd) => onUpdateSettings({ fixedRateVnd })}
+            />
           )}
         </div>
-      </section>
+      </SurfaceCard>
+      )}
 
-      <section className="ios-card space-y-4 p-5">
+      {section === 'hud' && (
+      <SurfaceCard padding="md" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className={heading}>Bảng nổi (HUD)</h2>
           <Button variant="secondary" size="sm" leadingIcon="snap" onClick={snapHud}>
@@ -343,10 +474,37 @@ export function SettingsView({ settings, history, onUpdateSettings }: SettingsVi
             );
           })}
         </div>
-      </section>
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--border-hairline)] pt-4">
+          <div>
+            <div className="font-medium">Xem thử hoạt hoạ trên HUD</div>
+            <p className={hint} role="status">
+              {!settings.hudVisible
+                ? 'Bật Hiển thị HUD để xem thử.'
+                : previewScene && previewScene !== 'standard'
+                  ? `Đang xem thử “${HUD_PREVIEWS.find(item => item.id === previewScene)?.label}” trong 10 giây. Chế độ nguồn vẫn giữ nguyên.`
+                  : 'Mèo robot hoạt động khi chuyển cảnh hoặc thao tác, tự nghỉ tiết kiệm CPU khi HUD chờ.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Xem thử chế độ HUD">
+            {HUD_PREVIEWS.map((item) => (
+              <ChoiceChip
+                key={item.id}
+                size="sm"
+                disabled={!settings.hudVisible}
+                active={previewScene === item.id}
+                onClick={() => triggerHudPreview(item.id)}
+              >
+                {item.label}
+              </ChoiceChip>
+            ))}
+          </div>
+        </div>
+      </SurfaceCard>
+      )}
 
-      <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-        <section className="ios-card space-y-4 p-5">
+      {section === 'devices' && (
+      <div className="space-y-4">
+        <SurfaceCard padding="md" className="space-y-4">
           <h2 className={heading}>Bộ nguồn (PSU)</h2>
           <p className={hint}>Chọn hiệu suất và công suất định mức để ước tính điện lấy từ ổ cắm.</p>
           <div className="flex flex-wrap gap-2" role="group" aria-label="Hiệu suất nguồn">
@@ -374,155 +532,304 @@ export function SettingsView({ settings, history, onUpdateSettings }: SettingsVi
                 .map((w) => ({ value: w, label: `${w} W` }))}
             />
           </div>
-        </section>
+        </SurfaceCard>
 
-        <section className="ios-card space-y-4 p-5">
-          <h2 className={heading}>Giao diện và hệ thống</h2>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-medium">Chủ đề</span>
-            <SegmentedControl id="theme-toggle" size="sm" value={settings.theme}
-              onChange={(theme) => onUpdateSettings({ theme })}
-              options={[
-                { value: 'dark', label: 'Tối', icon: 'theme.dark' },
-                { value: 'light', label: 'Sáng', icon: 'theme.light' },
-              ]} />
-          </div>
-          <div className="space-y-2 border-t border-[var(--border-hairline)] pt-4">
-            <Switch label="Khởi động cùng Windows" checked={settings.launchAtStartup}
-              onChange={(launchAtStartup) => onUpdateSettings({ launchAtStartup })} />
-            <p className={hint}>WattPulse chạy dưới khay hệ thống và chỉ hiện HUD nếu bạn đã bật.</p>
-          </div>
-        </section>
-      </div>
-
-      <section className="ios-card space-y-4 p-5">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className={heading}>Ổ cắm thông minh</h2>
-          <div className="w-44">
-            <Switch label="Đo qua mạng LAN" checked={smartPlug.enabled}
-              onChange={(enabled) => updateSmartPlug({ enabled })} />
-          </div>
-        </div>
-        <p className={hint}>
-          Khi có kết nối, WattPulse dùng công suất đo tại ổ cắm. Bạn có thể kiểm tra kết nối trước khi bật.
-        </p>
-        <fieldset disabled={plugTesting} className="min-w-0 space-y-3">
-          <legend className="sr-only">Cấu hình ổ cắm</legend>
-          <SegmentedControl<SmartPlugProvider> id="smart-plug-provider" size="sm" fullWidth value={smartPlug.provider}
-            onChange={(provider) => {
-              if (provider === smartPlug.provider) return;
-              const path = smartPlug.jsonPowerPath?.trim();
-              // Built-in providers parse their own schemas. Keep custom paths across switches.
-              const useDefault = provider === 'generic-http' && (!path || path === 'apower' || path === 'current_power');
-              updateSmartPlug(useDefault ? { provider, jsonPowerPath: 'StatusSNS.ENERGY.Power' } : { provider });
-            }}
-            options={[
-              { value: 'shelly', label: 'Shelly Gen2 / Gen3' },
-              { value: 'tapo', label: 'Tapo P110 / P115' },
-              { value: 'generic-http', label: 'HTTP JSON / Tasmota' },
-            ]} />
-
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-[1.5fr_1fr_110px]">
-            <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
-              {genericPlug ? 'URL trả về JSON' : smartPlug.provider === 'tapo' ? 'IP hoặc URL cầu nối Tapo' : 'Địa chỉ IP của ổ cắm'}
-              <TextInput
-                type="text"
-                spellCheck={false}
-                {...plugField('host')}
-                placeholder={genericPlug ? 'http://192.168.1.60/cm?cmnd=Status%208' : smartPlug.provider === 'tapo' ? 'http://192.168.1.55:8080/power' : '192.168.1.50'}
-              />
-            </label>
-            {genericPlug ? (
-              <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
-                Đường dẫn công suất trong JSON
-                <TextInput type="text" spellCheck={false} {...plugField('jsonPowerPath')} placeholder="StatusSNS.ENERGY.Power" />
-              </label>
-            ) : (
-              <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
-                Tài khoản (tùy chọn)
-                <TextInput type="text" spellCheck={false} autoComplete="off" {...plugField('username')} />
-              </label>
-            )}
-            <div className="flex flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
-              <span>Chu kỳ đọc</span>
-              <SelectDropdown<number>
-                ariaLabel="Chu kỳ đọc"
-                align="right"
-                disabled={plugTesting}
-                value={smartPlug.pollIntervalSec || 2}
-                onChange={(pollIntervalSec) => updateSmartPlug({ pollIntervalSec })}
-                className="w-full"
-                options={[
-                  { value: 1, label: '1 giây' },
-                  { value: 2, label: '2 giây' },
-                  { value: 5, label: '5 giây' },
-                ]}
+        <SurfaceCard padding="md" className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className={heading}>Ổ cắm thông minh</h2>
+              <p className={hint}>
+                {smartPlug.enabled
+                  ? 'Đang bật đo công suất trực tiếp qua mạng LAN.'
+                  : 'Đang tắt. Bạn có thể cấu hình và kiểm tra kết nối trước khi bật.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              {!smartPlug.enabled && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  aria-expanded={plugConfigOpen}
+                  onClick={() => setPlugConfigOpen((v) => !v)}
+                >
+                  {plugConfigOpen ? 'Thu gọn cấu hình' : 'Cấu hình và kiểm tra'}
+                </Button>
+              )}
+              <Switch
+                label="Đo qua mạng LAN"
+                checked={smartPlug.enabled}
+                onChange={(enabled) => {
+                  if (enabled) setPlugConfigOpen(true);
+                  updateSmartPlug({ enabled });
+                }}
               />
             </div>
           </div>
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <label className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
-              {genericPlug ? 'Bearer token của Home Assistant (tùy chọn)' : 'Mã xác thực (tùy chọn)'}
-              <TextInput type="password" autoComplete="off" {...plugField('password')} />
-            </label>
-            <Button variant="secondary" size="md" leadingIcon="sync" disabled={plugTesting || !smartPlug.host.trim()} onClick={handleTestSmartPlug}>
-              {plugTesting ? 'Đang kiểm tra…' : 'Kiểm tra kết nối'}
+
+          <Collapsible open={showSmartPlugForm}>
+            <fieldset disabled={plugTesting} className="min-w-0 space-y-3 border-t border-[var(--border-hairline)] pt-4">
+              <legend className="sr-only">Cấu hình ổ cắm</legend>
+              <SegmentedControl<SmartPlugProvider> id="smart-plug-provider" size="sm" fullWidth value={smartPlug.provider}
+                onChange={(provider) => {
+                  if (provider === smartPlug.provider) return;
+                  const path = smartPlug.jsonPowerPath?.trim();
+                  const useDefault = provider === 'generic-http' && (!path || path === 'apower' || path === 'current_power');
+                  updateSmartPlug(useDefault ? { provider, jsonPowerPath: 'StatusSNS.ENERGY.Power' } : { provider });
+                }}
+                options={[
+                  { value: 'shelly', label: 'Shelly Gen2 / Gen3' },
+                  { value: 'tapo', label: 'Tapo P110 / P115' },
+                  { value: 'generic-http', label: 'HTTP JSON / Tasmota' },
+                ]} />
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-[1.5fr_1fr_110px]">
+                <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                  {genericPlug ? 'URL trả về JSON' : smartPlug.provider === 'tapo' ? 'IP hoặc URL cầu nối Tapo' : 'Địa chỉ IP của ổ cắm'}
+                  <TextInput
+                    type="text"
+                    spellCheck={false}
+                    {...plugField('host')}
+                    placeholder={genericPlug ? 'http://192.168.1.60/cm?cmnd=Status%208' : smartPlug.provider === 'tapo' ? 'http://192.168.1.55:8080/power' : '192.168.1.50'}
+                  />
+                </label>
+                {genericPlug ? (
+                  <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                    Đường dẫn công suất trong JSON
+                    <TextInput type="text" spellCheck={false} {...plugField('jsonPowerPath')} placeholder="StatusSNS.ENERGY.Power" />
+                  </label>
+                ) : (
+                  <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                    Tài khoản (tùy chọn)
+                    <TextInput type="text" spellCheck={false} autoComplete="off" {...plugField('username')} />
+                  </label>
+                )}
+                <div className="flex flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                  <span>Chu kỳ đọc</span>
+                  <SelectDropdown<number>
+                    ariaLabel="Chu kỳ đọc"
+                    align="right"
+                    disabled={plugTesting}
+                    value={smartPlug.pollIntervalSec || 2}
+                    onChange={(pollIntervalSec) => updateSmartPlug({ pollIntervalSec })}
+                    className="w-full"
+                    options={[
+                      { value: 1, label: '1 giây' },
+                      { value: 2, label: '2 giây' },
+                      { value: 5, label: '5 giây' },
+                    ]}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <label className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                  {genericPlug ? 'Bearer token của Home Assistant (tùy chọn)' : 'Mã xác thực (tùy chọn)'}
+                  <TextInput type="password" autoComplete="off" {...plugField('password')} />
+                </label>
+                <Button variant="secondary" size="md" leadingIcon="sync" disabled={plugTesting || !smartPlug.host.trim()} onClick={handleTestSmartPlug}>
+                  {plugTesting ? 'Đang kiểm tra…' : 'Kiểm tra kết nối'}
+                </Button>
+              </div>
+              {!smartPlug.host.trim() && smartPlug.enabled && <p role="status" className={hint}>Nhập địa chỉ ổ cắm để bắt đầu đo.</p>}
+            </fieldset>
+          </Collapsible>
+          {plugTestMsg && (
+            <div role="status" className={`text-[12px] [overflow-wrap:anywhere] ${plugTestMsg.ok ? 'text-[var(--accent-cost)]' : 'text-[var(--accent-danger)]'}`}>
+              {plugTestMsg.text}
+            </div>
+          )}
+        </SurfaceCard>
+      </div>
+      )}
+
+      {section === 'system' && (
+      <SurfaceCard padding="md" className="space-y-4">
+        <h2 className={heading}>Giao diện và hệ thống</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium">Chủ đề hiển thị</span>
+          <SegmentedControl id="theme-toggle" size="sm" value={settings.theme}
+            onChange={(theme) => onUpdateSettings({ theme })}
+            options={[
+              { value: 'dark', label: 'Tối', icon: 'theme.dark' },
+              { value: 'light', label: 'Sáng', icon: 'theme.light' },
+            ]} />
+        </div>
+        <div className="space-y-2 border-t border-[var(--border-hairline)] pt-4">
+          <Switch label="Khởi động cùng Windows" checked={settings.launchAtStartup}
+            onChange={(launchAtStartup) => onUpdateSettings({ launchAtStartup })} />
+          <p className={hint}>WattPulse chạy gọn dưới khay hệ thống và chỉ hiện HUD nếu bạn đã bật.</p>
+        </div>
+      </SurfaceCard>
+      )}
+
+      {section === 'data' && (
+      <div className="space-y-4">
+        <SurfaceCard padding="md" className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className={heading}>Lịch sử nhập từ Windows</h2>
+              <p className={hint}>
+                Đồng bộ nhanh lấy lịch bật, tắt máy 30 ngày từ nhật ký Windows. Đồng bộ SRUM bổ sung lịch sử ứng dụng (cần quyền quản trị viên).
+              </p>
+            </div>
+            {history.taskManagerSync && (
+              <span className="font-mono-num text-[12px] text-[var(--text-secondary)]">
+                {history.taskManagerSync.daysImported} ngày · {history.taskManagerSync.sessionsImported} phiên
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2.5">
+            <Button variant="secondary" size="sm" leadingIcon="sync" disabled={syncBusy !== null || dataBusy !== null} onClick={() => runSync('quick')}>
+              {syncBusy === 'quick' ? 'Đang đồng bộ…' : 'Đồng bộ nhanh'}
+            </Button>
+            <Button variant="secondary" size="sm" leadingIcon="shield" disabled={syncBusy !== null || dataBusy !== null} onClick={() => runSync('srum')}>
+              {syncBusy === 'srum' ? 'Đang đồng bộ SRUM…' : 'Đồng bộ SRUM'}
             </Button>
           </div>
-          {!smartPlug.host.trim() && smartPlug.enabled && <p role="status" className={hint}>Nhập địa chỉ ổ cắm để bắt đầu đo.</p>}
-        </fieldset>
-        {plugTestMsg && (
-          <div role="status" className={`text-[12px] [overflow-wrap:anywhere] ${plugTestMsg.ok ? 'text-[var(--accent-cost)]' : 'text-[var(--accent-danger)]'}`}>
-            {plugTestMsg.text}
-          </div>
-        )}
-      </section>
-
-      <section className="ios-card space-y-4 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className={heading}>Lịch sử Windows</h2>
-          {history.taskManagerSync && (
-            <span className={hint}>{history.taskManagerSync.daysImported} ngày · {history.taskManagerSync.sessionsImported} phiên</span>
+          {!syncBusy && (syncMsg || history.taskManagerSync?.message) && (
+            <p role="status" className={`${hint} select-text [overflow-wrap:anywhere]`}>{syncMsg || history.taskManagerSync?.message}</p>
           )}
-        </div>
-        <p className={hint}>
-          Đồng bộ nhanh lấy lịch bật, tắt máy trong 30 ngày và thời gian CPU từ Task Manager. Đồng bộ SRUM bổ sung lịch sử ứng dụng và cần quyền quản trị viên.
-        </p>
-        <div className="flex flex-wrap gap-2.5">
-          <Button variant="secondary" size="sm" leadingIcon="sync" disabled={syncBusy !== null || dataBusy !== null} onClick={() => runSync('quick')}>
-            {syncBusy === 'quick' ? 'Đang đồng bộ…' : 'Đồng bộ nhanh'}
-          </Button>
-          <Button variant="secondary" size="sm" leadingIcon="shield" disabled={syncBusy !== null || dataBusy !== null} onClick={() => runSync('srum')}>
-            {syncBusy === 'srum' ? 'Đang đồng bộ SRUM…' : 'Đồng bộ SRUM'}
-          </Button>
-        </div>
-        {!syncBusy && (syncMsg || history.taskManagerSync?.message) && (
-          <p role="status" className={`${hint} select-text [overflow-wrap:anywhere]`}>{syncMsg || history.taskManagerSync?.message}</p>
-        )}
+        </SurfaceCard>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-4">
-          <h3 className="font-semibold">Lịch sử đo của WattPulse</h3>
-          <div className="flex flex-wrap gap-2">
+        <SurfaceCard padding="md" className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className={heading}>Dữ liệu đo của WattPulse</h2>
+              <p className={hint}>Xuất toàn bộ lịch sử tiêu thụ theo ngày ra tệp CSV để lưu trữ hoặc phân tích ngoài.</p>
+            </div>
             <Button variant="secondary" size="sm" leadingIcon="download" disabled={syncBusy !== null || dataBusy !== null} onClick={handleExport}>
               {dataBusy === 'export' ? 'Đang xuất…' : 'Xuất CSV'}
             </Button>
+          </div>
+          {dataMsg && <div role="status" className={`${hint} select-text [overflow-wrap:anywhere]`}>{dataMsg}</div>}
+        </SurfaceCard>
+
+        <SurfaceCard padding="md" className="border-[var(--accent-danger)]/35 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--accent-danger)]">Xóa lịch sử đo</h2>
+              <p className={hint}>
+                Thao tác này xóa vĩnh viễn lịch sử đo của WattPulse, lịch sử đã nhập từ Windows và kết quả đối chuẩn. Cài đặt hiện tại được giữ nguyên.
+              </p>
+            </div>
             <Button variant="danger" size="sm" leadingIcon="trash" disabled={syncBusy !== null || dataBusy !== null} onClick={() => setResetOpen(true)}>
-              Xóa lịch sử
+              Xóa toàn bộ lịch sử
             </Button>
           </div>
+        </SurfaceCard>
+      </div>
+      )}
+
+      {section === 'account' && (
+      <SurfaceCard padding="md" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <UiIcon
+              name={isEnterpriseEmployee ? 'enterprise.building' : 'enterprise.desktop'}
+              size={20}
+              className={isEnterpriseEmployee ? 'text-[var(--accent-cost)]' : 'text-[var(--accent-energy)]'}
+            />
+            <div className="min-w-0">
+              <h2 className={heading}>
+                {isEnterpriseEmployee
+                  ? `Doanh nghiệp · ${enterprise?.orgName || 'Enterprise'}`
+                  : 'Máy cá nhân (lưu cục bộ)'}
+              </h2>
+              <p className={hint}>
+                {isEnterpriseEmployee
+                  ? `Thiết bị: ${enterprise?.deviceName || 'Workstation'} · Phòng ban: ${enterprise?.department || 'Chung'} · Máy chủ: ${enterprise?.serverUrl}`
+                  : 'Dữ liệu điện năng lưu trực tiếp trên máy này, không cần tài khoản hay máy chủ.'}
+              </p>
+            </div>
+          </div>
+
+          {isEnterpriseEmployee ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="sync"
+                loading={entSyncBusy}
+                onClick={handleEnterpriseSync}
+              >
+                Đồng bộ ngay
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                icon="enterprise.lock"
+                onClick={() => setUnenrollOpen(true)}
+              >
+                Rời Doanh nghiệp (Yêu cầu Admin)
+              </Button>
+            </div>
+          ) : (
+            onOpenModeSelector && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="enterprise.building"
+                onClick={() => onOpenModeSelector()}
+              >
+                Chuyển chế độ / Enterprise
+              </Button>
+            )
+          )}
         </div>
-        {dataMsg && <div role="status" className={`${hint} select-text [overflow-wrap:anywhere]`}>{dataMsg}</div>}
-      </section>
+
+        {isEnterpriseEmployee && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+            <div className="rounded-xl bg-[var(--bg-subtle)] p-3.5 space-y-1.5 text-[12px]">
+              <div className="font-semibold text-[var(--text-primary)]">Chính sách của tổ chức</div>
+              <div className="text-[var(--text-secondary)]">
+                Đồng bộ gần nhất:{' '}
+                <strong className="font-mono-num text-[var(--text-primary)]">
+                  {enterprise?.lastSyncTs
+                    ? new Date(enterprise.lastSyncTs).toLocaleTimeString('vi-VN')
+                    : 'Đang chờ nhịp đầu tiên'}
+                </strong>
+              </div>
+              <div className="text-[var(--text-secondary)]">
+                Mức chính sách: <strong className="text-[var(--text-primary)]">{privacyInfo.shortLabel}</strong>
+              </div>
+              <div className="text-[var(--text-secondary)]">
+                Khóa biểu giá điện: <strong className="text-[var(--text-primary)]">{tariffLocked ? 'Do công ty quản lý' : 'Cho phép tùy chỉnh'}</strong>
+              </div>
+              {enterprise?.lastSyncError && (
+                <div className="text-[var(--accent-danger)]">{enterprise.lastSyncError}</div>
+              )}
+            </div>
+
+            <div className="rounded-xl bg-[var(--bg-subtle)] p-3.5 space-y-1.5 text-[12px]">
+              <div className="font-semibold text-[var(--text-primary)]">Dữ liệu máy này đang gửi</div>
+              <ul className="list-disc pl-4 space-y-0.5 text-[var(--text-secondary)]">
+                {ENTERPRISE_SYNCED_FIELDS.map((field) => (
+                  <li key={field}>{field}</li>
+                ))}
+              </ul>
+              <p className="pt-1 text-[11.5px] text-[var(--text-tertiary)]">{ENTERPRISE_NOT_SYNCED_SUMMARY}</p>
+            </div>
+          </div>
+        )}
+        {entSyncMsg && <p role="status" className={hint}>{entSyncMsg}</p>}
+      </SurfaceCard>
+      )}
+      </PageTransition>
 
       <Modal
         open={resetOpen}
         onClose={() => setResetOpen(false)}
         preventClose={dataBusy === 'reset'}
         title="Xóa toàn bộ lịch sử đo?"
-        description="Dữ liệu đo, lịch sử đã nhập và kết quả hiệu chuẩn sẽ bị xóa vĩnh viễn. Các cài đặt của bạn vẫn được giữ nguyên."
+        description="Toàn bộ lịch sử đo của WattPulse, lịch sử đã nhập từ Windows và kết quả đối chuẩn sẽ bị xóa vĩnh viễn. Các cài đặt của bạn vẫn được giữ nguyên."
         footer={
           <>
-            <Button variant="secondary" size="md" disabled={dataBusy === 'reset'} onClick={() => setResetOpen(false)}>
+            <Button
+              data-modal-initial-focus=""
+              variant="secondary"
+              size="md"
+              disabled={dataBusy === 'reset'}
+              onClick={() => setResetOpen(false)}
+            >
               Hủy
             </Button>
             <Button variant="dangerSolid" size="md" disabled={dataBusy === 'reset'} onClick={handleReset}>
@@ -531,6 +838,16 @@ export function SettingsView({ settings, history, onUpdateSettings }: SettingsVi
           </>
         }
       />
+
+      {isEnterpriseEmployee && onUnenrollEnterprise && (
+        <EnterpriseUnenrollModal
+          open={unenrollOpen}
+          orgName={enterprise?.orgName || 'Doanh nghiệp'}
+          deviceName={enterprise?.deviceName || 'Workstation'}
+          onClose={() => setUnenrollOpen(false)}
+          onConfirmUnenroll={onUnenrollEnterprise}
+        />
+      )}
     </div>
   );
 }

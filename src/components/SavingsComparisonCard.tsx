@@ -10,7 +10,7 @@ import {
 } from '../lib/savingsModel';
 import { getPowerModeProfile } from '../lib/powerModes';
 import { formatKwh, formatVnd, formatWatts } from '../lib/format';
-import { Button, ProgressBar, SegmentedControl, UiIcon } from '../ui';
+import { Button, ProgressBar, SegmentedControl, SurfaceCard, UiIcon } from '../ui';
 
 function calibrationSummary(record: CalibrationRecord) {
   const delta = record.freedomWatts - record.setupWatts;
@@ -75,30 +75,41 @@ export function SavingsComparisonCard({
   const maxKwh = Math.max(actualKwh, baselineKwh);
   const actualBarPct = maxKwh > 0 ? (actualKwh / maxKwh) * 100 : 0;
   const baselineBarPct = maxKwh > 0 ? (baselineKwh / maxKwh) * 100 : 0;
+  const isCalibrated =
+    sav?.calibrationSource === 'app-bucket-calibrated' ||
+    sav?.calibrationSource === 'bucket-calibrated';
+  const hasInsufficientSamples =
+    !sav ||
+    (savedKwh < 0.0005 &&
+      savedVnd < 1 &&
+      !isCalibrated &&
+      sav.calibrationSource !== 'at-baseline');
   const sourceBadge =
     sav?.calibrationSource === 'app-bucket-calibrated'
-      ? { label: 'Đã đo theo ứng dụng và mức tải', color: 'var(--accent-cost)' }
+      ? { label: 'Đối chuẩn thực tế theo ứng dụng & tải', color: 'var(--accent-cost)' }
       : sav?.calibrationSource === 'bucket-calibrated'
-        ? { label: 'Đã đo theo mức tải', color: 'var(--accent-cost)' }
+        ? { label: 'Đối chuẩn thực tế theo mức tải', color: 'var(--accent-cost)' }
         : sav?.calibrationSource === 'at-baseline'
-          ? { label: 'Đang ở chế độ Tự do', color: 'var(--cat-peripheral)' }
-          : { label: 'Ước tính từ cảm biến', color: 'var(--accent-energy)' };
+          ? { label: 'Đang ở chế độ Tự do', color: 'var(--accent-warn)' }
+          : { label: 'Ước tính từ cảm biến (chưa đối chuẩn)', color: 'var(--accent-energy)' };
 
   const lastCalib = profile?.lastCalibration;
 
   return (
-    <div className="ios-card p-5 space-y-4">
+    <SurfaceCard padding="md" className="space-y-4">
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-2.5">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <UiIcon name="mode.eco" size={17} weight="fill" color="var(--accent-cost)" />
             <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)] truncate">
-              Tiết kiệm ước tính
+              {isCalibrated ? 'Kết quả đối chuẩn tiết kiệm' : 'Tiết kiệm thực tế & đối chuẩn'}
             </h3>
           </div>
           <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
-            So với chế độ Tự do ở cùng mức tải CPU và GPU.
+            {isCalibrated
+              ? 'So sánh thực tế dựa trên dữ liệu đã đo đối chuẩn cùng mức tải CPU và GPU.'
+              : 'Khác với dự toán chế độ nguồn phía trên — đo đối chuẩn 12 giây để có kết quả thực tế trên máy này.'}
           </p>
         </div>
 
@@ -120,19 +131,36 @@ export function SavingsComparisonCard({
       <div className="space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div>
-            <div className="flex flex-wrap items-baseline gap-2.5">
-              <span className="font-mono-num text-[24px] font-bold tracking-tight text-[var(--accent-cost)]">
-                {formatVnd(savedVnd)}
-              </span>
-              <span className="font-mono-num text-[13.5px] font-semibold text-[var(--cat-display)]">
-                {formatKwh(savedKwh, true)}
-              </span>
-              {savedPct > 0 && (
-                <span className="rounded-full bg-[#30D158]/18 px-2 py-0.5 text-[11.5px] font-mono-num font-bold text-[var(--accent-cost)]">
-                  -{savedPct.toFixed(1)}%
+            {hasInsufficientSamples ? (
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-[18px] font-semibold tracking-tight text-[var(--text-secondary)]">
+                  Chưa đủ dữ liệu
                 </span>
-              )}
-            </div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  leadingIcon="mode.balanced"
+                  disabled={isCalibrating}
+                  onClick={handleRunCalibration}
+                >
+                  {isCalibrating ? 'Đang đo…' : 'Đo trong 12 giây'}
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-baseline gap-2.5">
+                <span className="font-mono-num text-[24px] font-bold tracking-tight text-[var(--accent-cost)]">
+                  {formatVnd(savedVnd)}
+                </span>
+                <span className="font-mono-num text-[13.5px] font-semibold text-[var(--accent-energy)]">
+                  {formatKwh(savedKwh, true)}
+                </span>
+                {savedPct > 0 && (
+                  <span className="rounded-full bg-[var(--accent-cost-soft)] px-2 py-0.5 text-[11.5px] font-mono-num font-bold text-[var(--accent-cost)]">
+                    -{savedPct.toFixed(1)}%
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="text-right">
@@ -406,6 +434,6 @@ export function SavingsComparisonCard({
           )}
         </>
       )}
-    </div>
+    </SurfaceCard>
   );
 }

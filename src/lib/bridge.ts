@@ -1,9 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  EnterpriseActionResult,
+  EnterpriseEnrollRequest,
+  EnterpriseUnenrollRequest,
+} from '../types/enterprise';
+import type {
   AppSettings,
   CalibrationRecord,
   HistoryPayload,
+  HudPreviewId,
   LiveSnapshot,
   PowerModeId,
   SmartPlugSettings,
@@ -77,18 +83,31 @@ export function createTauriBridge(): WattPulseBridge {
     openDashboard: () => invoke<void>('open_dashboard'),
     toggleHud: (visible?: boolean) => invoke<boolean>('toggle_hud', { visible: visible ?? null }),
     snapHudTopRight: () => invoke<void>('snap_hud_top_right'),
-    hudDragStart: () => Promise.resolve(),
+    hudDragStart: () => invoke<void>('hud_drag_start'),
     hudDragMove: () => Promise.resolve(),
-    hudDragEnd: () => Promise.resolve(null),
+    hudDragEnd: (moved: boolean) =>
+      invoke<{ x: number; y: number } | null>('hud_drag_end', { moved }),
     setHudAwake: (awake: boolean) => invoke<void>('set_hud_awake', { awake }),
     setHudWidth: (width: number) => invoke<number>('set_hud_width', { width }),
     setHudClickThrough: (enabled: boolean) => invoke<void>('set_hud_click_through', { enabled }),
     setHudExpanded: (expanded: boolean) => invoke<void>('set_hud_expanded', { expanded }),
+    previewHudScene: (scene: HudPreviewId) => invoke<{ ok: boolean }>('preview_hud_scene', { scene }),
     windowMinimize: () => invoke<void>('window_minimize'),
     windowMaximize: () => invoke<void>('window_maximize'),
     windowCloseToTray: () => invoke<void>('window_close_to_tray'),
     exportHistoryCsv: () => invoke<{ ok: boolean; path?: string }>('export_history_csv'),
     resetHistory: () => invoke<boolean>('reset_history'),
+    setAppModePersonal: () => invoke<EnterpriseActionResult<AppSettings>>('set_app_mode_personal'),
+    openModeSelector: () => invoke<EnterpriseActionResult<AppSettings>>('open_mode_selector'),
+    setAppModeAdminPortal: (serverUrl?: string) =>
+      invoke<EnterpriseActionResult<AppSettings>>('set_app_mode_admin_portal', {
+        serverUrl: serverUrl ?? null,
+      }),
+    enterpriseEnroll: (req: EnterpriseEnrollRequest) =>
+      invoke<EnterpriseActionResult<AppSettings>>('enterprise_enroll', { req }),
+    enterpriseUnenroll: (req: EnterpriseUnenrollRequest) =>
+      invoke<EnterpriseActionResult<AppSettings>>('enterprise_unenroll', { req }),
+    enterpriseSyncNow: () => invoke<EnterpriseActionResult<AppSettings>>('enterprise_sync_now'),
   };
 }
 

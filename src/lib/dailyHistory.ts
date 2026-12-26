@@ -48,6 +48,36 @@ export interface DailySummaryItem {
   isToday: boolean;
   isYesterday: boolean;
   isFuture: boolean;
+  isBeforeFirstRecord: boolean;
+}
+
+/**
+ * Finds the earliest recorded date key across `days`, or `null` when no day has readings yet.
+ */
+export function findEarliestRecordedDateKey(
+  days: DayRecord[],
+  todayKey?: string,
+  hasLiveTodayData = false
+): string | null {
+  const earliest = days
+    .filter((d) => d.kwh > 0.0001 || d.activeSec >= 10)
+    .map((d) => d.date)
+    .sort()[0];
+  if (earliest) return earliest;
+  return hasLiveTodayData && todayKey ? todayKey : null;
+}
+
+/**
+ * Distinguishes future days, days prior to the computer's first recorded appearance,
+ * and gaps after the first recorded day.
+ */
+export function getEmptyDayStatusLabel(item: {
+  isFuture: boolean;
+  isBeforeFirstRecord?: boolean;
+}): string {
+  if (item.isFuture) return 'Chưa tới';
+  if (item.isBeforeFirstRecord) return 'Máy tính chưa xuất hiện';
+  return 'Chưa có dữ liệu';
 }
 
 export interface CalendarWeekSummary {
@@ -69,6 +99,7 @@ function buildDailySummaryItem(params: {
   dateKey: string;
   todayKey: string;
   yesterdayKey: string;
+  earliestTrackedDateKey?: string | null;
   rec?: DayRecord;
   effectiveRateVndPerKwh: number;
   liveTodayKwh?: number;
@@ -80,6 +111,7 @@ function buildDailySummaryItem(params: {
     dateKey,
     todayKey,
     yesterdayKey,
+    earliestTrackedDateKey = null,
     rec,
     effectiveRateVndPerKwh,
     liveTodayKwh,
@@ -121,6 +153,11 @@ function buildDailySummaryItem(params: {
   const peakWatts = Math.max(rec?.peakWatts ?? 0, isToday ? liveWallWatts ?? 0 : 0);
   const savedKwh = rec?.savedKwh ?? 0;
   const hasData = !isFuture && (kwh > 0.0001 || activeSec >= 10);
+  const isBeforeFirstRecord =
+    !isFuture &&
+    !hasData &&
+    earliestTrackedDateKey !== null &&
+    dateKey < earliestTrackedDateKey;
 
   return {
     date: dateKey,
@@ -139,6 +176,7 @@ function buildDailySummaryItem(params: {
     isToday,
     isYesterday,
     isFuture,
+    isBeforeFirstRecord,
   };
 }
 
@@ -195,6 +233,11 @@ export function buildCalendarWeekSummary(params: {
   const endDateKey = shiftDateKey(startDateKey, 6);
 
   const dayMap = new Map(days.map((d) => [d.date, d]));
+  const earliestTrackedDateKey = findEarliestRecordedDateKey(
+    days,
+    todayKey,
+    (liveTodayKwh ?? 0) > 0.0001 || (liveTodayActiveSec ?? 0) >= 10
+  );
   const weekDays: DailySummaryItem[] = [];
 
   for (let i = 0; i < 7; i++) {
@@ -204,6 +247,7 @@ export function buildCalendarWeekSummary(params: {
         dateKey: dk,
         todayKey,
         yesterdayKey,
+        earliestTrackedDateKey,
         rec: dayMap.get(dk),
         effectiveRateVndPerKwh,
         liveTodayKwh,
@@ -268,12 +312,14 @@ export function buildPreviousDaysList(params: {
   keys.add(yesterdayKey);
 
   const sortedDesc = Array.from(keys).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  const earliestTrackedDateKey = findEarliestRecordedDateKey(days, todayKey);
 
   return sortedDesc.map((dateKey) =>
     buildDailySummaryItem({
       dateKey,
       todayKey,
       yesterdayKey,
+      earliestTrackedDateKey,
       rec: dayMap.get(dateKey),
       effectiveRateVndPerKwh,
     })
@@ -307,6 +353,7 @@ export interface CalendarCellItem {
   isToday: boolean;
   isYesterday: boolean;
   isFuture: boolean;
+  isBeforeFirstRecord: boolean;
   hasData: boolean;
   kwh: number;
   costVnd: number;
@@ -338,6 +385,11 @@ export function buildMonthCalendarGrid(params: {
 
   const yesterdayKey = shiftDateKey(todayKey, -1);
   const dayMap = new Map(days.map((d) => [d.date, d]));
+  const earliestTrackedDateKey = findEarliestRecordedDateKey(
+    days,
+    todayKey,
+    (liveTodayKwh ?? 0) > 0.0001
+  );
 
   const firstOfMonth = new Date(year, monthIndex0, 1);
   const daysInMonth = new Date(year, monthIndex0 + 1, 0).getDate();
@@ -369,6 +421,11 @@ export function buildMonthCalendarGrid(params: {
         : kwhToVnd(kwh, effectiveRateVndPerKwh);
     const activeSec = rec?.activeSec ?? 0;
     const hasData = !isFuture && (isToday ? kwh > 0.0001 || activeSec >= 10 || (liveTodayKwh ?? 0) > 0 : kwh > 0.0001 || activeSec >= 10);
+    const isBeforeFirstRecord =
+      !isFuture &&
+      !hasData &&
+      earliestTrackedDateKey !== null &&
+      dateKey < earliestTrackedDateKey;
 
     const dd = String(dt.getDate()).padStart(2, '0');
     const mm = String(dt.getMonth() + 1).padStart(2, '0');
@@ -382,6 +439,7 @@ export function buildMonthCalendarGrid(params: {
       isToday,
       isYesterday,
       isFuture,
+      isBeforeFirstRecord,
       hasData,
       kwh,
       costVnd,

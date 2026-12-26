@@ -330,4 +330,85 @@ describe('Power Modes, Adaptive Daily Caps & Monthly Goal Engine', () => {
     expect(fullEff).toBeLessThan(midEff);
     expect(idleEff).toBeGreaterThan(0.82);
   });
+
+  it('cancels active Auto-Boost immediately on manual balanced selection and stays balanced until game closes', async () => {
+    const engine = new PowerAutomationEngine('nonexistent-sensor.exe', { send: () => {} });
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      powerAutomation: { ...DEFAULT_POWER_AUTOMATION, activeMode: 'balanced' as const, autoGameBoost: true },
+    };
+    const t0 = new Date(2026, 11, 26, 12, 15, 0).getTime();
+    const gameRaw: RawSensorTick = {
+      ts: t0,
+      cpuWatts: 45,
+      cpuSensorReal: true,
+      cpuUtilPct: 40,
+      gpuWatts: 120,
+      gpuSensorReal: true,
+      gpuUtilPct: 80,
+      gpuTempC: 65,
+      ramWatts: 6,
+      ramUsedGb: 16,
+      ramTotalGb: 32,
+      diskPct: 2,
+      dcInternalWatts: 180,
+      displayWatts: 48,
+      idleSec: 0,
+      userActive: true,
+      isFullscreenApp: true,
+      foregroundAppKey: 'zenless-zone-zero',
+      foregroundTitle: 'Zenless Zone Zero',
+      components: [],
+      apps: [],
+    };
+    const snap: LiveSnapshot = {
+      ts: t0,
+      wallWatts: 250,
+      dcInternalWatts: 180,
+      psuLossWatts: 18,
+      psuEfficiency: 0.9,
+      displayWatts: 48,
+      peripheralWatts: 4,
+      categoryWatts: { compute: 165, display: 48, peripheral: 4, system: 33 },
+      cpuWatts: 45,
+      cpuSensorReal: true,
+      cpuUtilPct: 40,
+      gpuWatts: 120,
+      gpuSensorReal: true,
+      gpuUtilPct: 80,
+      gpuTempC: 65,
+      ramUsedGb: 16,
+      ramTotalGb: 32,
+      diskPct: 2,
+      userActive: true,
+      foregroundAppKey: 'zenless-zone-zero',
+      foregroundTitle: 'Zenless Zone Zero',
+      components: [],
+      apps: [],
+      todayKwh: 0.5,
+      todayCostVnd: 1200,
+      todayActiveSec: 3600,
+      monthKwh: 20,
+      monthCostVnd: 50000,
+      monthActiveSec: 36000,
+      billingCycleLabel: 'Tháng 12',
+      currentRateVndPerKwh: 2570,
+    };
+
+    const r1 = engine.processTick(gameRaw, snap, settings, {});
+    expect(r1.automation.gameBoostActive).toBe(true);
+    expect(r1.automation.effectiveMode).toBe('freedom');
+
+    // User manually clicks Balanced -> cancels Auto-Boost immediately
+    await engine.applyMode('balanced', settings);
+    const r2 = engine.processTick({ ...gameRaw, ts: t0 + 2000 }, snap, settings, {});
+    expect(r2.automation.gameBoostActive).toBe(false);
+    expect(r2.automation.effectiveMode).toBe('balanced');
+
+    // Game closes -> next game session can Auto-Boost again
+    engine.processTick({ ...gameRaw, ts: t0 + 4000, isFullscreenApp: false, gpuUtilPct: 5, gpuWatts: 15 }, snap, settings, {});
+    const r3 = engine.processTick({ ...gameRaw, ts: t0 + 6000 }, snap, settings, {});
+    expect(r3.automation.gameBoostActive).toBe(true);
+    expect(r3.automation.effectiveMode).toBe('freedom');
+  });
 });

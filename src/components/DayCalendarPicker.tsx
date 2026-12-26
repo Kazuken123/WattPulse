@@ -3,6 +3,7 @@ import type { DayRecord } from '../types/telemetry';
 import {
   buildMonthCalendarGrid,
   formatDayStepperLabel,
+  getEmptyDayStatusLabel,
   parseLocalDateKey,
 } from '../lib/dailyHistory';
 import { formatKwh, formatVnd } from '../lib/format';
@@ -244,11 +245,9 @@ export const DayCalendarPicker = memo(function DayCalendarPicker({
         <div className="grid grid-cols-7 gap-1" onMouseLeave={() => setPreviewKey(null)}>
           {cells.map((cell, index) => {
             const isSelected = cell.dateKey === activeDateKey;
-            const tooltip = cell.isFuture
-              ? `${cell.weekdayFull}, ${cell.fullDateLabel} · Chưa tới`
-              : cell.hasData
-                ? `${cell.weekdayFull}, ${cell.fullDateLabel} · ${formatKwh(cell.kwh, true)} · ${formatVnd(cell.costVnd)}`
-                : `${cell.weekdayFull}, ${cell.fullDateLabel} · Chưa có dữ liệu`;
+            const tooltip = cell.hasData
+              ? `${cell.weekdayFull}, ${cell.fullDateLabel} · ${formatKwh(cell.kwh, true)} · ${formatVnd(cell.costVnd)}`
+              : `${cell.weekdayFull}, ${cell.fullDateLabel} · ${getEmptyDayStatusLabel(cell)}`;
 
             return (
               <button
@@ -325,7 +324,7 @@ export const DayCalendarPicker = memo(function DayCalendarPicker({
                 </span>
               ) : (
                 <span className="font-medium text-[var(--ui-text-subtle)] whitespace-nowrap shrink-0">
-                  Chưa có dữ liệu
+                  {getEmptyDayStatusLabel(previewCell)}
                 </span>
               )}
             </>

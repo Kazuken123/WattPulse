@@ -3,7 +3,17 @@
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 
-use super::{HudEvent, HudRenderData};
+use super::{HudEvent, HudRenderData, HudSceneKind};
+
+// The temporary banner shares the workload header's space in the WebView.
+fn window_height(data: &HudRenderData) -> f64 {
+    let base = if data.expanded { 244.0 } else { 124.0 };
+    if data.scene != HudSceneKind::Standard || data.auto_boost_active {
+        base + 52.0
+    } else {
+        base
+    }
+}
 
 pub struct NativeHudHandle {
     app: Arc<Mutex<Option<AppHandle>>>,
@@ -37,7 +47,7 @@ impl NativeHudHandle {
         let should_sync = prev
             .map(|p| {
                 p.visible != data.visible
-                    || p.expanded != data.expanded
+                    || window_height(&p) != window_height(&data)
                     || p.width != data.width
                     || p.click_through != data.click_through
             })
@@ -76,6 +86,24 @@ impl NativeHudHandle {
         }
     }
 
+    pub fn start_drag(&self) {
+        if let Some(app) = self.app.lock().ok().and_then(|g| g.clone()) {
+            if let Some(win) = app.get_webview_window("hud") {
+                let _ = win.start_dragging();
+            }
+        }
+    }
+
+    pub fn finish_drag(&self) -> Option<(i32, i32)> {
+        let app = self.app.lock().ok().and_then(|g| g.clone())?;
+        let win = app.get_webview_window("hud")?;
+        let pos = win.outer_position().ok()?;
+        let scale = win.scale_factor().ok().unwrap_or(1.0).max(1.0);
+        let x = (pos.x as f64 / scale).round() as i32;
+        let y = (pos.y as f64 / scale).round() as i32;
+        Some((x, y))
+    }
+
     pub fn shutdown(&self) {
         if let Some(app) = self.app.lock().ok().and_then(|g| g.clone()) {
             if let Some(win) = app.get_webview_window("hud") {
@@ -86,7 +114,7 @@ impl NativeHudHandle {
 
     fn apply_window_state(&self, app: &AppHandle, data: &HudRenderData) {
         let width = data.width.clamp(340, 540) as f64;
-        let height = if data.expanded { 244.0 } else { 124.0 };
+        let height = window_height(data);
 
         if !data.visible {
             if let Some(win) = app.get_webview_window("hud") {

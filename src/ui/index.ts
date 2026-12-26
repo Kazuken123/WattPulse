@@ -61,6 +61,7 @@ export { Popover, type PopoverProps } from './Popover';
 
 export {
   Select,
+  shouldCommitSelectOption,
   type SelectOption,
   type SelectOptionLayout,
   type SelectProps,
@@ -94,4 +95,4 @@ export {
   type TextInputProps,
 } from './Controls';
 
-export { Modal, type ModalProps } from './Modal';
+export { Modal, resolveModalFocusTrapIndex, type ModalProps } from './Modal';

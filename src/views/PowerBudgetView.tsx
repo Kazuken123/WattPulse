@@ -24,9 +24,11 @@ import {
   AppIcon,
   Button,
   ChoiceChip,
+  Collapsible,
   getPowerModeMeta,
   ProgressBar,
   SegmentedControl,
+  SurfaceCard,
   Switch,
   UiIcon,
 } from '../ui';
@@ -45,7 +47,7 @@ function ProgressRow({ label, value, detail, percentage }: {
   percentage: number | null;
 }) {
   const pct = percentage ?? 0;
-  const color = pct >= 100 ? 'var(--accent-danger)' : pct >= 80 ? 'var(--cat-peripheral)' : 'var(--accent-energy)';
+  const color = pct >= 100 ? 'var(--accent-danger)' : pct >= 80 ? 'var(--accent-warn)' : 'var(--accent-energy)';
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
@@ -68,6 +70,7 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
   const [appError, setAppError] = useState('');
   const [alertFeedback, setAlertFeedback] = useState('');
   const [alertBusy, setAlertBusy] = useState(false);
+  const [priorityAppsOpen, setPriorityAppsOpen] = useState(false);
 
   const pa = settings.powerAutomation ?? DEFAULT_POWER_AUTOMATION;
   const budgetCfg = settings.budget ?? DEFAULT_BUDGET_SETTINGS;
@@ -157,6 +160,9 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
   const dismissedAlertCount = budgetCfg.dismissedAlertIds?.length ?? 0;
   const supportedRates = auto?.supportedRefreshRates?.filter((rate) => rate >= 48) ?? [];
   const maxHz = supportedRates.length ? Math.max(...supportedRates) : null;
+  const effectiveMode: PowerModeId = auto?.effectiveMode ?? pa.activeMode;
+  const isAutoBoosted = Boolean(auto?.gameBoostActive) && effectiveMode !== pa.activeMode;
+  const boostBadgeLabel = auto?.boostReason ? `Auto-Boost · ${auto.boostReason}` : 'Auto-Boost';
   const profile = getPowerModeProfile(pa.activeMode);
   const useKwh = budgetCfg.monthlyGoalType === 'kwh';
   const customBoostKeys = pa.customBoostAppKeys ?? [];
@@ -165,6 +171,11 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
     .map((app) => [app.appKey.toLowerCase(), app.name]));
   // Pinned apps must stay removable when closed or outside the top eight.
   const boostKeys = new Set([...Array.from(runningApps.keys()).slice(0, 8), ...customBoostKeys.map((k) => k.toLowerCase())]);
+  const boostKeyList = Array.from(boostKeys);
+  const pinnedBoostCount = boostKeyList.filter((key) =>
+    customBoostKeys.some((k) => k.toLowerCase() === key)
+  ).length;
+  const shouldCollapseBoostApps = boostKeyList.length > 5;
 
   const handleToggleBoostApp = (key: string, pinned: boolean) => {
     const next = pinned
@@ -177,13 +188,23 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
     <div className="space-y-5 pb-6 text-[13px]">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-[24px] font-semibold tracking-tight">Tiết kiệm & hạn mức</h1>
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           {auto && (
-            <span className="text-[12px] text-[var(--text-secondary)]">
-              {auto.gameBoostActive && <strong className="mr-2 text-[var(--accent-energy)]" title={auto.boostReason ?? undefined}>Auto-Boost</strong>}
-              {{ high: 'High Performance', saver: 'Power Saver', balanced: 'Balanced' }[auto.activePowerPlan]}
-              {auto.currentRefreshHz > 0 && ` · ${auto.currentRefreshHz} Hz`}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+              {auto.gameBoostActive && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-energy-soft)] px-2.5 py-0.5 text-[11.5px] font-semibold text-[var(--accent-energy)] whitespace-nowrap"
+                  title={`Đang tạm chuyển sang ${getPowerModeProfile(effectiveMode).name} (${boostBadgeLabel})`}
+                >
+                  <UiIcon name="mode.freedom" size={12} weight="fill" />
+                  {boostBadgeLabel}
+                </span>
+              )}
+              <span className="whitespace-nowrap">
+                {{ high: 'High Performance', saver: 'Power Saver', balanced: 'Balanced' }[auto.activePowerPlan]}
+                {auto.currentRefreshHz > 0 && ` · ${auto.currentRefreshHz} Hz`}
+              </span>
+            </div>
           )}
           <Button
             variant="secondary"
@@ -197,57 +218,129 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
         </div>
       </div>
 
-      <section className="ios-card space-y-4 p-5">
+      <SurfaceCard padding="md" className="space-y-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-[16px] font-semibold">Chế độ nguồn</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-[16px] font-semibold">Chế độ nguồn</h2>
+            {isAutoBoosted && (
+              <span className="text-[12px] text-[var(--text-secondary)]">
+                Đang áp dụng <strong className="text-[var(--text-primary)]">{getPowerModeProfile(effectiveMode).name}</strong> · Đã lưu{' '}
+                <strong className="text-[var(--accent-energy)]">{profile.name}</strong>
+              </span>
+            )}
+          </div>
           <p className="text-[12px] text-[var(--text-secondary)]">
-            Ước tính tiết kiệm mỗi tháng so với Tự do khi dùng {settings.assumedDailyHoursForForecast || 8} giờ/ngày
+            Dự toán mỗi tháng so với Tự do khi dùng {settings.assumedDailyHoursForForecast || 8} giờ/ngày
           </p>
         </div>
         <div className="grid grid-cols-2 min-[970px]:grid-cols-4 gap-2.5">
           {POWER_MODES.map((m) => {
             const selected = pa.activeMode === m.id;
+            const isEffective = effectiveMode === m.id;
             const meta = getPowerModeMeta(m.id);
+            const targetHz =
+              pa.allowRefreshRateSwitch && supportedRates.length > 1
+                ? resolveModeTargetHz(m.id, supportedRates)
+                : null;
             const [low, high] = m.estSavingsWatts.map((watts) => Math.round(estimateMonthlyVndForWatts(
               watts, settings.assumedDailyHoursForForecast || 8, snapshot?.monthKwh ?? 0, settings, billingCycle.daysInCycle
             )));
             return (
-              <button key={m.id} type="button" disabled={applyingMode !== null}
-                aria-pressed={selected} onClick={() => handleSelectMode(m.id)}
-                className="flex min-w-0 cursor-pointer flex-col gap-2 rounded-xl border border-[var(--border-hairline)] px-3 py-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] aria-pressed:border-[var(--accent-energy)] aria-pressed:bg-[var(--accent-energy-soft)]">
-                <span className="flex w-full items-center gap-1.5">
-                  <UiIcon
-                    name={meta.iconName}
-                    size={18}
-                    weight={selected ? 'fill' : 'duotone'}
-                    color={selected ? meta.accentVar : 'var(--text-secondary)'}
-                  />
-                  <span className="text-[14px] font-semibold">{m.name}</span>
-                  {selected && (
+              <button
+                key={m.id}
+                type="button"
+                disabled={applyingMode !== null}
+                aria-pressed={selected}
+                onClick={() => handleSelectMode(m.id)}
+                className={`flex min-w-0 cursor-pointer flex-col justify-between gap-3 rounded-xl border px-3.5 py-3.5 text-left transition-colors ${
+                  isEffective
+                    ? 'border-[var(--accent-energy)] bg-[var(--accent-energy-soft)]/85'
+                    : selected
+                      ? 'border-[var(--accent-energy)]/55 bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-hover)]'
+                      : 'border-[var(--border-hairline)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                <div className="space-y-2">
+                  <div className="flex w-full items-center gap-1.5 min-w-0">
                     <UiIcon
-                      name="check.circle"
-                      size={17}
-                      weight="fill"
-                      color="var(--accent-energy)"
-                      className="ml-auto"
+                      name={meta.iconName}
+                      size={18}
+                      weight={isEffective || selected ? 'fill' : 'duotone'}
+                      color={isEffective || selected ? meta.accentVar : 'var(--text-secondary)'}
                     />
+                    <span className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
+                      {m.name}
+                    </span>
+                    {isEffective && (
+                      <UiIcon
+                        name="check.circle"
+                        size={17}
+                        weight="fill"
+                        color="var(--accent-energy)"
+                        className="ml-auto shrink-0"
+                      />
+                    )}
+                  </div>
+
+                  {isAutoBoosted && (isEffective || selected) && (
+                    <div>
+                      <span
+                        className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold whitespace-nowrap ${
+                          isEffective
+                            ? 'bg-[var(--accent-energy)]/15 text-[var(--accent-energy)]'
+                            : 'bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        {isEffective ? 'Đang áp dụng · Auto-Boost' : 'Đã chọn'}
+                      </span>
+                    </div>
                   )}
-                </span>
-                <span className="flex-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                  {m.windowsPlanLabel}
-                  {pa.allowRefreshRateSwitch && supportedRates.length > 1 && ` · ${resolveModeTargetHz(m.id, supportedRates)} Hz`}
-                  <span className="block">
-                    {m.vampireThresholdW && pa.autoSaverEnabled
-                      ? `${m.id === 'ultra' || pa.autoSaverAction === 'freeze' ? 'Tạm dừng' : 'Giảm tải'} từ ${m.vampireThresholdW} W`
-                      : 'Không tự giảm tải'}
-                  </span>
-                  <span className="block">
-                    {m.afkMonitorOffMin && pa.autoMonitorOffEnabled ? `Tắt màn sau ${m.afkMonitorOffMin} phút` : 'Không tự tắt màn hình'}
-                  </span>
-                </span>
-                <span className={`text-[12px] font-semibold font-tabular ${high > 0 ? 'text-[var(--accent-cost)]' : 'text-[var(--text-secondary)]'}`}>
-                  {applyingMode === m.id ? 'Đang áp dụng…' : high > 0 ? `${low.toLocaleString('vi-VN')}–${formatVnd(high)}` : 'Mức tham chiếu'}
-                </span>
+
+                  <div className="space-y-0.5 text-[12px] leading-snug text-[var(--text-secondary)]">
+                    <div className="flex flex-wrap items-center gap-x-1.5">
+                      <span>
+                        {m.vampireThresholdW && pa.autoSaverEnabled
+                          ? `${m.id === 'ultra' || pa.autoSaverAction === 'freeze' ? 'Tạm dừng' : 'Giảm tải'} từ ${m.vampireThresholdW} W`
+                          : 'Không tự giảm tải'}
+                      </span>
+                    </div>
+                    <div>
+                      {m.afkMonitorOffMin && pa.autoMonitorOffEnabled
+                        ? `Tắt màn sau ${m.afkMonitorOffMin} phút`
+                        : 'Không tự tắt màn hình'}
+                    </div>
+                    <div className="pt-0.5 text-[11px] text-[var(--text-tertiary)] flex flex-wrap items-center gap-x-1">
+                      <span className="truncate">{m.windowsPlanLabel}</span>
+                      {targetHz !== null && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono-num whitespace-nowrap">{targetHz} Hz</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-auto border-t border-[var(--border-hairline)] pt-2">
+                  <div className="text-[10.5px] text-[var(--text-tertiary)]">
+                    {isAutoBoosted && selected
+                      ? 'Chọn lại để hủy Auto-Boost'
+                      : high > 0
+                        ? 'Dự toán tiết kiệm / tháng'
+                        : 'Mốc so sánh'}
+                  </div>
+                  <div
+                    className={`mt-0.5 text-[12.5px] font-semibold font-mono-num whitespace-nowrap ${
+                      high > 0 ? 'text-[var(--accent-cost)]' : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {applyingMode === m.id
+                      ? 'Đang áp dụng…'
+                      : high > 0
+                        ? `${low.toLocaleString('vi-VN')}–${formatVnd(high)}`
+                        : 'Mức tham chiếu'}
+                  </div>
+                </div>
               </button>
             );
           })}
@@ -313,31 +406,80 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
                 </ChoiceChip>
               ))}
             </div>
-            {boostKeys.size > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 text-[12px] text-[var(--text-secondary)]">Ứng dụng ưu tiên</span>
-                {Array.from(boostKeys).map((key) => {
-                  const pinned = customBoostKeys.some((k) => k.toLowerCase() === key);
-                  return (
-                    <ChoiceChip
-                      key={key}
-                      active={pinned}
-                      leadingIcon={pinned ? 'check' : 'plus'}
-                      onClick={() => handleToggleBoostApp(key, pinned)}
-                      className="max-w-full"
-                    >
-                      <span className="truncate">{runningApps.get(key) ?? key}</span>
-                    </ChoiceChip>
-                  );
-                })}
+            {boostKeyList.length > 0 && (
+              <div className="space-y-2">
+                {shouldCollapseBoostApps ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[12px] text-[var(--text-secondary)]">
+                        Ứng dụng ưu tiên{' '}
+                        <span className="font-mono-num text-[var(--text-tertiary)]">
+                          ({pinnedBoostCount > 0 ? `${pinnedBoostCount} đã chọn · ` : ''}{boostKeyList.length} gợi ý)
+                        </span>
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        aria-expanded={priorityAppsOpen}
+                        onClick={() => setPriorityAppsOpen((v) => !v)}
+                        trailingIcon={
+                          <UiIcon
+                            name="caret.down"
+                            size={12}
+                            weight="bold"
+                            rotate={priorityAppsOpen ? 180 : 0}
+                          />
+                        }
+                      >
+                        {priorityAppsOpen ? 'Thu gọn' : `Xem danh sách (${boostKeyList.length})`}
+                      </Button>
+                    </div>
+                    <Collapsible open={priorityAppsOpen}>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {boostKeyList.map((key) => {
+                          const pinned = customBoostKeys.some((k) => k.toLowerCase() === key);
+                          return (
+                            <ChoiceChip
+                              key={key}
+                              active={pinned}
+                              leadingIcon={pinned ? 'check' : 'plus'}
+                              onClick={() => handleToggleBoostApp(key, pinned)}
+                              className="max-w-full"
+                            >
+                              <span className="truncate">{runningApps.get(key) ?? key}</span>
+                            </ChoiceChip>
+                          );
+                        })}
+                      </div>
+                    </Collapsible>
+                  </>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 text-[12px] text-[var(--text-secondary)]">Ứng dụng ưu tiên</span>
+                    {boostKeyList.map((key) => {
+                      const pinned = customBoostKeys.some((k) => k.toLowerCase() === key);
+                      return (
+                        <ChoiceChip
+                          key={key}
+                          active={pinned}
+                          leadingIcon={pinned ? 'check' : 'plus'}
+                          onClick={() => handleToggleBoostApp(key, pinned)}
+                          className="max-w-full"
+                        >
+                          <span className="truncate">{runningApps.get(key) ?? key}</span>
+                        </ChoiceChip>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>
         )}
-      </section>
+      </SurfaceCard>
 
       <div className="grid grid-cols-1 items-start gap-5 min-[1230px]:grid-cols-[1.2fr_1fr]">
-        <section className="ios-card min-w-0 space-y-4 p-5">
+        <SurfaceCard padding="md" className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-[16px] font-semibold">Hạn mức sử dụng</h2>
             <span className="text-[12px] text-[var(--text-secondary)]">
@@ -475,10 +617,10 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
             )}
             {alertFeedback && <p role="status" className="text-[12px] text-[var(--text-secondary)]">{alertFeedback}</p>}
           </div>
-        </section>
+        </SurfaceCard>
 
         <div className="min-w-0 space-y-5">
-          <section className="ios-card space-y-4 p-5">
+          <SurfaceCard padding="md" className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-[16px] font-semibold">Ứng dụng chạy nền</h2>
               <SegmentedControl<'eco' | 'freeze'> id="auto-saver-action" size="sm" value={pa.autoSaverAction}
@@ -556,8 +698,8 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
               </div>
             )}
             {appError && <p role="alert" className="text-[var(--accent-danger)]">{appError}</p>}
-          </section>
-          <section className="ios-card space-y-3 p-5">
+          </SurfaceCard>
+          <SurfaceCard padding="md" className="space-y-3">
             <h2 className="flex items-center gap-2 text-[15px] font-semibold">
               <UiIcon name="history" size={17} /> Nhật ký tự động
             </h2>
@@ -576,7 +718,7 @@ export function PowerBudgetView({ snapshot, history, settings, onUpdateSettings 
               </div>
             )}
             <p className="text-[12px] text-[var(--text-tertiary)]">WattPulse khôi phục các ứng dụng khi thoát.</p>
-          </section>
+          </SurfaceCard>
         </div>
       </div>
 

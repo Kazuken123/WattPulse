@@ -9,8 +9,10 @@ import {
   registerIcons,
   resolveIconComponent,
   resolveIconSize,
+  resolveModalFocusTrapIndex,
   resolveMotion,
   resolveUiStyle,
+  shouldCommitSelectOption,
   UI_EASE,
   UI_ICONS,
 } from '../src/ui';
@@ -120,6 +122,23 @@ describe('UI bundle tokens, inheritance, motion & icons', () => {
       const mockIcon = UI_ICONS['metric.energy'];
       registerIcons({ 'custom.bolt': mockIcon });
       expect(resolveIconComponent('custom.bolt')).toBe(mockIcon);
+    });
+  });
+
+  describe('Select re-select & Modal focus trap', () => {
+    it('allows re-selecting the active value only when allowReselect is true (Auto-Boost cancellation)', () => {
+      expect(shouldCommitSelectOption('balanced', 'balanced', false)).toBe(false);
+      expect(shouldCommitSelectOption('eco', 'balanced', false)).toBe(true);
+      expect(shouldCommitSelectOption('balanced', 'balanced', true)).toBe(true);
+    });
+
+    it('wraps Tab and Shift+Tab focus cleanly inside Modal dialogs', () => {
+      expect(resolveModalFocusTrapIndex(2, 3, false)).toBe(0);
+      expect(resolveModalFocusTrapIndex(0, 3, true)).toBe(2);
+      expect(resolveModalFocusTrapIndex(1, 3, false)).toBe(-1);
+      expect(resolveModalFocusTrapIndex(-1, 3, false)).toBe(0);
+      expect(resolveModalFocusTrapIndex(-1, 3, true)).toBe(2);
+      expect(resolveModalFocusTrapIndex(0, 0, false)).toBe(-1);
     });
   });
 });

@@ -220,11 +220,17 @@ export interface ActiveAlertItem {
   sendCount: number;
 }
 
+export type HudSceneId = 'standard' | 'game' | 'render' | 'video';
+/** Editing shares the render layout but has its own animated preview. */
+export type HudPreviewId = HudSceneId | 'edit';
+
 export interface AutomationLiveState {
   activeMode: PowerModeId;
   effectiveMode: PowerModeId; // may temporarily be 'freedom' during autoGameBoost/Render/Video
   gameBoostActive: boolean;
   boostReason?: string | null;
+  hudScene?: HudSceneId | null;
+  hudSceneAppName?: string | null;
   activePowerPlan: 'high' | 'balanced' | 'saver';
   currentRefreshHz: number;
   supportedRefreshRates: number[];
@@ -288,6 +294,13 @@ export interface RawSensorTick {
   components: HardwareComponent[];
   apps: AppLiveMetric[];
 }
+
+import type {
+  EnterpriseActionResult,
+  EnterpriseEnrollRequest,
+  EnterpriseSettings,
+  EnterpriseUnenrollRequest,
+} from './enterprise';
 
 export interface CategoryWatts {
   compute: number;
@@ -477,6 +490,7 @@ export interface AppSettings {
   componentOverrides: Record<string, { watts?: number | null; enabled?: boolean }>;
   customAccessories: CustomAccessory[];
   customAppCategories?: Record<string, AppCategoryId>;
+  enterprise?: EnterpriseSettings;
 }
 
 export interface HistoryPayload {
@@ -526,11 +540,18 @@ export interface WattPulseBridge {
   setHudWidth: (width: number) => Promise<number>;
   setHudClickThrough: (enabled: boolean) => Promise<void>;
   setHudExpanded: (expanded: boolean) => Promise<void>;
+  previewHudScene?: (scene: HudPreviewId) => Promise<{ ok: boolean }>;
   windowMinimize: () => Promise<void>;
   windowMaximize: () => Promise<void>;
   windowCloseToTray: () => Promise<void>;
   exportHistoryCsv: () => Promise<{ ok: boolean; path?: string }>;
   resetHistory: () => Promise<boolean>;
+  setAppModePersonal?: () => Promise<EnterpriseActionResult<AppSettings>>;
+  openModeSelector?: () => Promise<EnterpriseActionResult<AppSettings>>;
+  setAppModeAdminPortal?: (serverUrl?: string) => Promise<EnterpriseActionResult<AppSettings>>;
+  enterpriseEnroll?: (req: EnterpriseEnrollRequest) => Promise<EnterpriseActionResult<AppSettings>>;
+  enterpriseUnenroll?: (req: EnterpriseUnenrollRequest) => Promise<EnterpriseActionResult<AppSettings>>;
+  enterpriseSyncNow?: () => Promise<EnterpriseActionResult<AppSettings>>;
 }
 
 declare global {

@@ -24,9 +24,34 @@ export interface ModalProps {
   children?: ReactNode;
 }
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+/**
+ * Pure focus-trap cycling helper for Tab / Shift+Tab navigation inside a modal dialog.
+ * Returns the next target index, or `-1` when focus does not need manual wrapping.
+ */
+export function resolveModalFocusTrapIndex(
+  currentIndex: number,
+  totalFocusable: number,
+  shiftKey: boolean
+): number {
+  if (totalFocusable <= 0) return -1;
+  if (currentIndex < 0) return shiftKey ? totalFocusable - 1 : 0;
+  if (shiftKey && currentIndex === 0) return totalFocusable - 1;
+  if (!shiftKey && currentIndex === totalFocusable - 1) return 0;
+  return -1;
+}
+
 /**
  * Shared animated Modal dialog rendered via Portal with inherited `--ui-*` tokens,
- * Escape close, backdrop click close, and accessible ARIA labelling.
+ * Escape close, backdrop click close, focus trap, and accessible ARIA labelling.
  */
 export function Modal({
   open,
@@ -46,26 +71,72 @@ export function Modal({
   const titleId = useId();
   const descId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
   const inheritedVars = useInheritedUiVars(vars);
   const m = resolveMotion(motionPreset, motionOverrides);
 
   useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  // Move focus into the dialog ONLY when `open` transitions from false -> true,
+  // and restore focus to the previously active element when closed.
+  // Keeping `onClose` out of deps prevents typing/re-renders from stealing focus!
+  useEffect(() => {
     if (!open) return;
     const prevFocused = document.activeElement as HTMLElement | null;
-    panelRef.current?.focus({ preventScroll: true });
+    const raf = window.requestAnimationFrame(() => {
+      const panel = panelRef.current;
+      if (!panel) return;
+      const initialTarget =
+        panel.querySelector<HTMLElement>('[data-modal-initial-focus]:not([disabled])') ??
+        panel.querySelector<HTMLElement>('[autofocus]:not([disabled])');
+      if (initialTarget) {
+        initialTarget.focus({ preventScroll: true });
+      } else {
+        panel.focus({ preventScroll: true });
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      prevFocused?.focus?.({ preventScroll: true });
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !preventClose) {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const panel = panelRef.current;
+        if (!panel) return;
+        const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => el.offsetParent !== null || el.getClientRects().length > 0
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          panel.focus({ preventScroll: true });
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        const currentIdx = active ? focusables.indexOf(active) : -1;
+        const nextIdx = resolveModalFocusTrapIndex(currentIdx, focusables.length, event.shiftKey);
+        if (nextIdx >= 0) {
+          event.preventDefault();
+          focusables[nextIdx]?.focus({ preventScroll: true });
+        }
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
-      prevFocused?.focus?.({ preventScroll: true });
     };
-  }, [open, preventClose, onClose]);
+  }, [open, preventClose]);
 
   if (typeof document === 'undefined') return null;
 

@@ -1,9 +1,12 @@
 # Dependencies
 node_modules/
+enterprise/server/node_modules/
 
 # Build outputs
 dist/
 dist-electron/
+enterprise/server/dist/
+enterprise/server/data/
 release/
 release-rust/
 native/bin/
@@ -14,6 +17,7 @@ src-tauri/gen/schemas/
 # Local handoff, plans & scratch files
 PROJECT_CONTEXT.md
 PLAN.md
+graphify-out/
 *.log
 *.local
 .env

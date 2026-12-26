@@ -1,6 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, MotionConfig } from 'motion/react';
 import type { AppSettings, HistoryPayload, LiveSnapshot, PowerModeId } from './types/telemetry';
+import {
+  DEFAULT_ENTERPRISE_SETTINGS,
+  type AdminSessionState,
+  type EnterpriseEnrollRequest,
+  type EnterpriseUnenrollRequest,
+} from './types/enterprise';
+import {
+  canRenderAdminConsole,
+  EnterpriseApiError,
+  enrollEmployeeViaHttp,
+  logoutEnterpriseAdmin,
+  unenrollEmployeeViaHttp,
+} from './lib/enterpriseClient';
 import { DEFAULT_SETTINGS } from './lib/tariff';
 import { DEFAULT_POWER_AUTOMATION } from './lib/powerModes';
 import { formatKwh, formatVnd } from './lib/format';
@@ -13,6 +26,8 @@ import { PowerBudgetView } from './views/PowerBudgetView';
 import { HardwareView } from './views/HardwareView';
 import { AppsView } from './views/AppsView';
 import { SettingsView } from './views/SettingsView';
+import { OnboardingView } from './views/OnboardingView';
+import { AdminConsoleView } from './views/AdminConsoleView';
 import {
   NoticeBanner,
   PageTransition,
@@ -51,6 +66,11 @@ export function App() {
   const [changingMode, setChangingMode] = useState(false);
   const pendingWrites = useRef(0);
   const confirmedSettings = useRef(DEFAULT_SETTINGS);
+
+  // RAM-only Admin session — NEVER persisted to localStorage, sessionStorage, or SQLite.
+  const [adminSession, setAdminSession] = useState<AdminSessionState | null>(null);
+  // RAM-only browser-preview fallback device token (Tauri keeps device token privately in Rust SQLite meta).
+  const previewDeviceTokenRef = useRef<string | null>(null);
 
   useEffect(() => {
     const bridge = window.wattpulse;
@@ -119,8 +139,9 @@ export function App() {
 
   const selectedMode = settings.powerAutomation?.activeMode ?? DEFAULT_POWER_AUTOMATION.activeMode;
   const effectiveMode = snapshot?.automation?.effectiveMode ?? selectedMode;
+  const boostReason = snapshot?.automation?.boostReason ?? null;
   const changeMode = async (mode: PowerModeId) => {
-    if (mode === selectedMode) return;
+    if (mode === selectedMode && effectiveMode === selectedMode) return;
     if (!window.wattpulse) {
       handleUpdateSettings({ powerAutomation: { ...DEFAULT_POWER_AUTOMATION, ...settings.powerAutomation, activeMode: mode } });
       return;
@@ -135,7 +156,223 @@ export function App() {
       setChangingMode(false);
     }
   };
+  const toggleTheme = useCallback(() => {
+    handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' });
+  }, [handleUpdateSettings, settings.theme]);
+
+  const handleSelectPersonal = useCallback(async () => {
+    setAdminSession(null);
+    if (window.wattpulse?.setAppModePersonal) {
+      const res = await window.wattpulse.setAppModePersonal();
+      if (!res.ok) throw new Error(res.error ?? 'Không thể chuyển sang chế độ Cá nhân.');
+      if (res.settings) {
+        confirmedSettings.current = res.settings;
+        setSettings(res.settings);
+      }
+      return;
+    }
+    setSettings((prev) => ({
+      ...prev,
+      enterprise: { ...(prev.enterprise ?? DEFAULT_ENTERPRISE_SETTINGS), appMode: 'personal' },
+    }));
+  }, []);
+
+  const handleOpenModeSelector = useCallback(async () => {
+    setAdminSession(null);
+    if (window.wattpulse?.openModeSelector) {
+      const res = await window.wattpulse.openModeSelector();
+      if (!res.ok) {
+        setError(res.error ?? 'Không thể đổi chế độ khi đang bị khóa bởi Doanh nghiệp.');
+        return;
+      }
+      if (res.settings) {
+        confirmedSettings.current = res.settings;
+        setSettings(res.settings);
+      }
+      return;
+    }
+    setSettings((prev) => ({
+      ...prev,
+      enterprise: { ...(prev.enterprise ?? DEFAULT_ENTERPRISE_SETTINGS), appMode: 'unset' },
+    }));
+  }, []);
+
+  const handleEnrollEmployee = useCallback(async (req: EnterpriseEnrollRequest) => {
+    setAdminSession(null);
+    if (window.wattpulse?.enterpriseEnroll) {
+      const res = await window.wattpulse.enterpriseEnroll(req);
+      if (res.ok && res.settings) {
+        confirmedSettings.current = res.settings;
+        setSettings(res.settings);
+      }
+      return { ok: res.ok, error: res.error };
+    }
+    try {
+      const enrolled = await enrollEmployeeViaHttp(req.serverUrl, {
+        enrollmentKey: req.enrollmentKey,
+        displayName: req.displayName || 'Browser-Workstation',
+        hostname: 'WEB-PREVIEW',
+        department: req.department,
+        osPlatform: 'windows',
+        formFactor: 'desktop',
+      });
+      previewDeviceTokenRef.current = enrolled.deviceToken;
+      const now = Date.now();
+      setSettings((prev) => ({
+        ...prev,
+        tariffMode: enrolled.policy.lockEmployeeSettings ? enrolled.policy.tariffMode : prev.tariffMode,
+        fixedRateVnd: enrolled.policy.lockEmployeeSettings ? enrolled.policy.fixedRateVnd : prev.fixedRateVnd,
+        vatPercent: enrolled.policy.lockEmployeeSettings ? enrolled.policy.vatPercent : prev.vatPercent,
+        enterprise: {
+          appMode: 'enterprise_employee',
+          serverUrl: req.serverUrl.trim().replace(/\/+$/, ''),
+          orgId: enrolled.orgId,
+          orgName: enrolled.orgName,
+          department: enrolled.department,
+          deviceId: enrolled.deviceId,
+          deviceName: req.displayName || 'Browser-Workstation',
+          enrolledAt: now,
+          lastSyncTs: now,
+          lastSyncError: null,
+          policy: enrolled.policy,
+        },
+      }));
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Kích hoạt thất bại.' };
+    }
+  }, []);
+
+  const handleUnenrollEnterprise = useCallback(async (req: EnterpriseUnenrollRequest) => {
+    if (window.wattpulse?.enterpriseUnenroll) {
+      const res = await window.wattpulse.enterpriseUnenroll(req);
+      if (res.ok && res.settings) {
+        confirmedSettings.current = res.settings;
+        setSettings(res.settings);
+      }
+      return { ok: res.ok, error: res.error, requiresTotp: res.requiresTotp };
+    }
+    const serverUrl = settings.enterprise?.serverUrl ?? '';
+    const token = previewDeviceTokenRef.current;
+    if (!serverUrl || !token) {
+      return { ok: false, error: 'Không tìm thấy phiên thiết bị để gỡ.' };
+    }
+    try {
+      await unenrollEmployeeViaHttp(serverUrl, token, req);
+      previewDeviceTokenRef.current = null;
+      setSettings((prev) => ({
+        ...prev,
+        enterprise: DEFAULT_ENTERPRISE_SETTINGS,
+      }));
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gỡ thiết bị thất bại.',
+        requiresTotp: err instanceof EnterpriseApiError ? err.requiresTotp : false,
+      };
+    }
+  }, [settings.enterprise?.serverUrl]);
+
+  const handleSyncEnterpriseNow = useCallback(async () => {
+    if (window.wattpulse?.enterpriseSyncNow) {
+      const res = await window.wattpulse.enterpriseSyncNow();
+      if (res.settings) {
+        confirmedSettings.current = res.settings;
+        setSettings(res.settings);
+      }
+      return { ok: res.ok, error: res.error };
+    }
+    return { ok: true };
+  }, []);
+
+  const handleAdminAuthenticated = useCallback(async (session: AdminSessionState) => {
+    setAdminSession(session);
+    if (window.wattpulse?.setAppModeAdminPortal) {
+      const res = await window.wattpulse.setAppModeAdminPortal(session.serverUrl);
+      if (res.ok && res.settings) {
+        confirmedSettings.current = res.settings;
+        setSettings(res.settings);
+        return;
+      }
+    }
+    setSettings((prev) => ({
+      ...prev,
+      enterprise: {
+        ...(prev.enterprise ?? DEFAULT_ENTERPRISE_SETTINGS),
+        appMode: 'enterprise_admin',
+        serverUrl: session.serverUrl,
+        orgId: session.org.id,
+        orgName: session.org.name,
+      },
+    }));
+  }, []);
+
+  const handleAdminSessionExpired = useCallback(() => {
+    setAdminSession(null);
+  }, []);
+
+  const handleAdminLogout = useCallback(async () => {
+    const active = adminSession;
+    // Immediately wipe RAM session first so UI locks instantaneously
+    setAdminSession(null);
+    if (active) {
+      await logoutEnterpriseAdmin(active);
+    }
+  }, [adminSession]);
+
+  const enterprise = settings.enterprise ?? DEFAULT_ENTERPRISE_SETTINGS;
+  const appMode = enterprise.appMode ?? 'unset';
+
+  if (!loading && appMode === 'unset') {
+    return (
+      <MotionConfig reducedMotion="user">
+        <OnboardingView
+          initialStep="edition"
+          initialServerUrl={enterprise.serverUrl}
+          theme={settings.theme}
+          onToggleTheme={toggleTheme}
+          onSelectPersonal={handleSelectPersonal}
+          onEnrollEmployee={handleEnrollEmployee}
+          onAdminAuthenticated={handleAdminAuthenticated}
+        />
+      </MotionConfig>
+    );
+  }
+
+  if (!loading && appMode === 'enterprise_admin') {
+    if (canRenderAdminConsole(adminSession)) {
+      return (
+        <MotionConfig reducedMotion="user">
+          <AdminConsoleView
+            session={adminSession}
+            theme={settings.theme}
+            onToggleTheme={toggleTheme}
+            onSessionExpired={handleAdminSessionExpired}
+            onLogout={handleAdminLogout}
+            onSessionUpdate={setAdminSession}
+          />
+        </MotionConfig>
+      );
+    }
+    // Zero-Trust gate: Admin portal NEVER renders without a live verified Server session in RAM.
+    return (
+      <MotionConfig reducedMotion="user">
+        <OnboardingView
+          initialStep="admin-auth"
+          initialServerUrl={enterprise.serverUrl}
+          theme={settings.theme}
+          onToggleTheme={toggleTheme}
+          onSelectPersonal={handleSelectPersonal}
+          onEnrollEmployee={handleEnrollEmployee}
+          onAdminAuthenticated={handleAdminAuthenticated}
+        />
+      </MotionConfig>
+    );
+  }
+
   const themeLabel = settings.theme === 'dark' ? 'Dùng giao diện sáng' : 'Dùng giao diện tối';
+  const isEnterpriseEmployee = appMode === 'enterprise_employee';
 
   return (
     <MotionConfig reducedMotion="user">
@@ -152,9 +389,26 @@ export function App() {
           </div>
         )}
         <div className="app-no-drag ml-auto h-full flex items-center gap-1.5 shrink-0">
+          {isEnterpriseEmployee && (
+            <button
+              type="button"
+              onClick={() => navigate('settings')}
+              title={`Chế độ Doanh nghiệp (Nhân viên) · ${enterprise.orgName}`}
+              className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <span
+                className={`size-2 rounded-full ${
+                  enterprise.lastSyncError ? 'bg-[var(--accent-danger)]' : 'bg-[var(--accent-save)]'
+                }`}
+              />
+              <UiIcon name="enterprise.building" size={13} />
+              <span className="max-w-[140px] truncate">{enterprise.orgName || 'Enterprise'}</span>
+            </button>
+          )}
           <PowerModeMenu
             selectedMode={selectedMode}
             effectiveMode={effectiveMode}
+            boostReason={boostReason}
             disabled={loading || changingMode}
             busy={changingMode}
             onSelectMode={changeMode}
@@ -267,6 +521,9 @@ export function App() {
                     settings={settings}
                     history={history}
                     onUpdateSettings={handleUpdateSettings}
+                    onOpenModeSelector={handleOpenModeSelector}
+                    onSyncEnterpriseNow={handleSyncEnterpriseNow}
+                    onUnenrollEnterprise={handleUnenrollEnterprise}
                   />
                 )}
             </PageTransition>

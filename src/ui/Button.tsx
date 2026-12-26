@@ -17,7 +17,7 @@ export type ButtonVariant =
   | 'dangerSolid'
   | 'chip';
 
-export type ButtonSize = 'xs' | 'sm' | 'md' | 'icon';
+export type ButtonSize = 'xs' | 'sm' | 'md' | 'lg' | 'icon';
 
 export interface ButtonProps
   extends Omit<
@@ -27,6 +27,9 @@ export interface ButtonProps
   variant?: ButtonVariant;
   size?: ButtonSize;
   active?: boolean;
+  loading?: boolean;
+  icon?: UiIconProp;
+  iconRight?: UiIconProp;
   leadingIcon?: UiIconProp;
   trailingIcon?: UiIconProp;
   motionPreset?: UiMotionPreset;
@@ -40,6 +43,7 @@ const BUTTON_SIZE_CLASSES: Record<ButtonSize, string> = {
   xs: 'h-[28px] px-2.5 text-[11.5px] gap-1.5 rounded-[var(--ui-radius-sm)]',
   sm: 'min-h-[32px] px-3 py-1.5 text-[12px] gap-1.5 rounded-[var(--ui-radius-sm)]',
   md: 'min-h-[36px] px-3.5 py-2 text-[12.5px] gap-2 rounded-[var(--ui-radius-sm)]',
+  lg: 'min-h-[42px] px-4 py-2.5 text-[13.5px] gap-2 rounded-[var(--ui-radius-md)]',
   icon: 'h-8 w-8 p-0 rounded-[var(--ui-radius-sm)]',
 };
 
@@ -69,6 +73,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
     variant = 'secondary',
     size = 'sm',
     active,
+    loading = false,
+    icon,
+    iconRight,
     leadingIcon,
     trailingIcon,
     motionPreset = 'snappy',
@@ -84,15 +91,19 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   ref
 ) {
   const m = resolveMotion(motionPreset, motionOverrides);
-  const iconSize = size === 'xs' ? 13 : size === 'sm' ? 14 : 15;
+  const iconSize = size === 'xs' ? 13 : size === 'sm' ? 14 : size === 'lg' ? 16 : 15;
+  const resolvedLeading = leadingIcon ?? icon;
+  const resolvedTrailing = trailingIcon ?? iconRight;
+  const isDisabled = disabled || loading;
 
   return (
     <motion.button
       ref={ref}
       type={type}
-      disabled={disabled}
+      disabled={isDisabled}
+      aria-busy={loading || undefined}
       aria-pressed={active !== undefined ? active : rest['aria-pressed']}
-      whileTap={disabled || m.disabled ? undefined : { scale: m.tapScale ?? 0.975 }}
+      whileTap={isDisabled || m.disabled ? undefined : { scale: m.tapScale ?? 0.975 }}
       transition={{ duration: 0.09 }}
       style={resolveUiStyle(vars, style)}
       className={cx(
@@ -103,9 +114,11 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       )}
       {...rest}
     >
-      {renderUiIcon(leadingIcon, { size: iconSize })}
+      {loading
+        ? renderUiIcon('sync', { size: iconSize, className: 'animate-spin' })
+        : renderUiIcon(resolvedLeading, { size: iconSize })}
       {children}
-      {renderUiIcon(trailingIcon, { size: iconSize })}
+      {!loading && renderUiIcon(resolvedTrailing, { size: iconSize })}
     </motion.button>
   );
 });

@@ -329,7 +329,9 @@ export const AppCategoryChart = memo(function AppCategoryChart({
         ) : (
           <p className="text-[12px] text-[var(--text-secondary)]">
             {overview.categories.length > 0
-              ? 'Nhấn vào một danh mục trên biểu đồ hoặc danh sách để so sánh từng ứng dụng bên trong.'
+              ? hideBackgroundSystem && overview.hiddenBackgroundCount > 0
+                ? `Tổng đang tính sau khi ẩn ${overview.hiddenBackgroundCount} tiến trình nền. Nhấn danh mục để xem từng ứng dụng.`
+                : 'Nhấn vào một danh mục trên biểu đồ hoặc danh sách để so sánh từng ứng dụng bên trong.'
               : `Phân bổ ứng dụng theo danh mục · ${periodLabel}`}
           </p>
         )}
@@ -570,7 +572,10 @@ export const AppCategoryChart = memo(function AppCategoryChart({
 
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-[13.5px] font-semibold text-[var(--text-primary)] truncate">
+                          <span
+                            className="text-[13.5px] font-semibold text-[var(--text-primary)] truncate"
+                            title={cat.meta.label}
+                          >
                             {cat.meta.label}
                           </span>
                           <span className="text-[11px] text-[var(--text-tertiary)] whitespace-nowrap shrink-0">
@@ -578,11 +583,34 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                           </span>
                         </div>
                         {cat.topApp && (
-                          <div className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5">
-                            Nhiều nhất: <span className="font-medium text-[var(--text-primary)]">{cat.topApp.name}</span>{' '}
-                            <span className="font-mono-num text-[var(--text-tertiary)]">
-                              ({formatSharePct(topAppShare)})
-                            </span>
+                          <div
+                            className="flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] mt-0.5 min-w-0"
+                            title={
+                              cat.appCount === 1
+                                ? `Chỉ có ${cat.topApp.name}`
+                                : `Nhiều nhất: ${cat.topApp.name} · ${formatSharePct(topAppShare)} trong nhóm`
+                            }
+                          >
+                            {cat.appCount === 1 ? (
+                              <span className="truncate">
+                                Chỉ có{' '}
+                                <span className="font-medium text-[var(--text-primary)]">
+                                  {cat.topApp.name}
+                                </span>
+                              </span>
+                            ) : (
+                              <>
+                                <span className="truncate">
+                                  Nhiều nhất:{' '}
+                                  <span className="font-medium text-[var(--text-primary)]">
+                                    {cat.topApp.name}
+                                  </span>
+                                </span>
+                                <span className="font-mono-num text-[var(--text-tertiary)] whitespace-nowrap shrink-0">
+                                  · {formatSharePct(topAppShare)} nhóm
+                                </span>
+                              </>
+                            )}
                           </div>
                         )}
                         <div className="mt-1.5 flex items-center gap-2">
@@ -590,15 +618,15 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                             value={cat.sharePct}
                             color={cat.meta.color}
                             size="xs"
-                            className="flex-1"
+                            className="flex-1 min-w-[44px]"
                           />
-                          <span className="font-mono-num text-[11px] text-[var(--text-secondary)] w-8 text-right shrink-0">
-                            {formatSharePct(cat.sharePct)}
+                          <span className="font-mono-num text-[11px] text-[var(--text-secondary)] min-w-[54px] text-right shrink-0 whitespace-nowrap">
+                            {formatSharePct(cat.sharePct)} tổng
                           </span>
                         </div>
                       </div>
 
-                      <div className="shrink-0 text-right w-[124px]">
+                      <div className="shrink-0 text-right min-w-[96px] @[520px]:w-[126px]">
                         <div className="font-mono-num text-[13.5px] font-semibold text-[var(--text-primary)] whitespace-nowrap">
                           {formatPrimaryMetric(metric, cat.kwh, cat.costVnd, cat.foregroundSec)}
                         </div>
@@ -664,7 +692,7 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                         <AppIcon src={app.iconBase64} />
 
                         <span className="flex-1 min-w-0">
-                          <span className="flex items-center gap-2">
+                          <span className="flex items-center gap-2 min-w-0">
                             <span className="truncate text-[13px] font-medium text-[var(--text-primary)]" title={app.name}>
                               {app.name}
                             </span>
@@ -674,7 +702,7 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                               </span>
                             )}
                             {app.liveWatts >= 1 && (
-                              <span className="font-mono-num whitespace-nowrap text-[11px] text-[var(--text-secondary)]">
+                              <span className="hidden @[500px]:inline font-mono-num whitespace-nowrap text-[11px] text-[var(--text-secondary)] shrink-0">
                                 {formatWatts(app.liveWatts, 1)}
                               </span>
                             )}
@@ -684,15 +712,15 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                               value={appShare}
                               color={sliceColor}
                               size="xs"
-                              className="flex-1"
+                              className="flex-1 min-w-[40px]"
                             />
-                            <span className="font-mono-num text-[11px] text-[var(--text-secondary)] w-8 text-right shrink-0">
+                            <span className="font-mono-num text-[11px] text-[var(--text-secondary)] min-w-[36px] text-right shrink-0 whitespace-nowrap">
                               {formatSharePct(appShare)}
                             </span>
                           </span>
                         </span>
 
-                        <span className="shrink-0 w-[124px] text-right">
+                        <span className="shrink-0 min-w-[92px] @[520px]:w-[122px] text-right">
                           <span className="block font-mono-num text-[13px] font-semibold text-[var(--text-primary)] whitespace-nowrap">
                             {formatPrimaryMetric(metric, app.kwh, app.costVnd, app.foregroundSec)}
                           </span>

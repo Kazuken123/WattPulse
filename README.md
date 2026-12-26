@@ -1,19 +1,38 @@
+<div align="center">
+
+<img src="build/icon.png" alt="WattPulse Logo" width="84" height="84" />
+
 # ⚡ WattPulse
 
-[![Release](https://img.shields.io/github/v/release/Kazuken123/WattPulse?style=flat-square&color=2363c9)](https://github.com/Kazuken123/WattPulse/releases/latest)
+**Real-time PC & Laptop Power Monitor · EVN Electricity Cost Estimator · Smart Auto-Boost · Native Floating HUD**
+
+*Theo dõi điện năng tiêu thụ (W, kWh), tính tiền điện theo bậc thang EVN, phân tích công suất từng ứng dụng & linh kiện, và tối ưu điện năng tự động cho PC & Laptop — không cần mua thêm thiết bị đo ngoài.*
+
+[![Release](https://img.shields.io/github/v/release/Kazuken123/WattPulse?style=flat-square&color=2363c9&label=Release)](https://github.com/Kazuken123/WattPulse/releases/latest)
 [![Build & Test](https://img.shields.io/github/actions/workflow/status/Kazuken123/WattPulse/ci.yml?style=flat-square&label=CI)](https://github.com/Kazuken123/WattPulse/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-30D158?style=flat-square)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Laptop-172439?style=flat-square)](#tải-về--cài-đặt--download)
+[![License: MIT](https://img.shields.io/badge/License-MIT-096841?style=flat-square)](LICENSE)
+[![Tauri v2](https://img.shields.io/badge/Tauri_v2-Rust_+_React-1558b5?style=flat-square)](#tự-build-từ-mã-nguồn)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux-172439?style=flat-square)](#tải-về--cài-đặt--download)
 
-**Theo dõi điện năng tiêu thụ (W, kWh), tính tiền điện theo bậc thang EVN, phân tích công suất từng ứng dụng & linh kiện, và tối ưu điện năng tự động cho PC & Laptop — không cần mua thêm thiết bị đo ngoài.**
+[**⬇️ Tải bản mới nhất (Releases)**](https://github.com/Kazuken123/WattPulse/releases/latest) · [**🏢 Enterprise Edition**](enterprise/README.md) · [**📋 Changelog**](CHANGELOG.md)
 
-*Real-time PC & Laptop power consumption monitor, electricity bill estimator, per-app & hardware energy breakdown, and smart power automation built with **Tauri v2 + Rust + React**.*
+</div>
+
+---
+
+## Giao diện trực quan · Light & Dark Mode
+
+Thiết kế theo phong cách **Native Desktop Utility** gọn gàng, đưa 3 chỉ số quyết định (**Hạn mức hôm nay**, **Dự báo cuối kỳ**, **Ứng dụng tiêu thụ nhiều nhất lúc này**) lên ngay đầu trang cùng biểu đồ cột theo giờ/ngày/kỳ thanh toán.
+
+| Light Mode | Dark Mode |
+|---|---|
+| ![WattPulse Overview Light Mode](docs/screenshots/overview-light.png) | ![WattPulse Overview Dark Mode](docs/screenshots/overview-dark.png) |
 
 ---
 
 ## Tải về & Cài đặt / Download
 
-Tải bản cài đặt mới nhất tại trang [**GitHub Releases**](https://github.com/Kazuken123/WattPulse/releases/latest):
+Tải gói cài đặt mới nhất tại [**GitHub Releases**](https://github.com/Kazuken123/WattPulse/releases/latest):
 
 | Nền tảng / Platform | Gói tải về / Package | Ghi chú |
 |---|---|---|
@@ -22,29 +41,42 @@ Tải bản cài đặt mới nhất tại trang [**GitHub Releases**](https://g
 | **Linux (PC & Laptop, x64)** | `WattPulse_*_amd64.deb` / `WattPulse_*_amd64.AppImage` | Hỗ trợ Ubuntu/Debian/Mint/Pop!_OS (`.deb`) và mọi bản phân phối khác (`.AppImage`). |
 
 > [!NOTE]
-> - **Windows:** Không cần cài thêm runtime hay phần cứng ngoài. Nếu dùng bản Portable, chỉ cần tải `.exe` về và chạy trực tiếp.
-> - **macOS:** Do bản phát hành cộng đồng chưa ký Apple Developer notarization, lần mở đầu tiên có thể cần nhấn chuột phải → **Open** (hoặc `xattr -cr /Applications/WattPulse.app`).
-> - **Linux (RAPL):** Để đọc trực tiếp bộ đếm năng lượng CPU `/sys/class/powercap/intel-rapl*` không cần quyền root trên một số distro, có thể cấp quyền đọc cho `energy_uj` hoặc dùng số đo xả pin thực trên laptop (`/sys/class/power_supply/BAT*`).
+> - **Windows:** Không cần cài thêm runtime hay phần cứng ngoài. Bản Portable chỉ cần tải `.exe` về và chạy trực tiếp.
+> - **macOS:** Do bản phát hành cộng đồng chưa ký Apple Developer notarization, lần mở đầu tiên có thể nhấn chuột phải → **Open** (hoặc chạy `xattr -cr /Applications/WattPulse.app`).
+> - **Linux (RAPL):** Để đọc trực tiếp bộ đếm năng lượng CPU `/sys/class/powercap/intel-rapl*` không cần `sudo` trên một số distro, có thể cấp quyền đọc cho `energy_uj` hoặc dùng số đo xả pin thực trên laptop (`/sys/class/power_supply/BAT*`).
 
 ---
 
 ## Tính năng nổi bật
 
-- **Đo công suất thực (W) & quy đổi tiền điện chính xác:**
-  - Hỗ trợ biểu giá **EVN 5 bậc (QĐ 2892)**, **EVN 6 bậc (QĐ 1279)** (cộng VAT & điện nền hộ gia đình) và **Giá cố định** (phòng trọ / văn phòng).
-  - Dự báo cuối kỳ theo đúng số ngày thực tế trong tháng (`28/29/30/31` ngày) và ngày bắt đầu kỳ điện tùy chỉnh.
-- **Hỗ trợ cả PC Desktop lẫn Laptop:**
-  - **PC Desktop:** Đường cong hiệu suất bộ nguồn 80+ theo mức tải thực + phân tách màn hình rời, ngoại vi USB/Bluetooth/tay cầm.
-  - **Laptop (Windows / macOS / Linux):** Tự nhận diện trạng thái **dùng pin / cắm sạc**, đọc trực tiếp công suất xả/sạc pin (mW) hoặc `SystemPowerIn` trên Apple Silicon, tránh tính trùng màn hình tích hợp và dùng hiệu suất bộ sạc laptop thay vì nguồn ATX.
-- **Phân tích theo ứng dụng & danh mục:**
-  - Biểu đồ cột theo giờ / 60 phút / 7 ngày / kỳ thanh toán (chuyển đổi tức thì giữa **Điện năng kWh** và **Tiền điện ₫**).
-  - Biểu đồ tròn theo danh mục (**Trò chơi**, **Trình duyệt**, **Sáng tạo & 3D**, **Lập trình & AI**, **Giao tiếp & Media**, **Hệ thống & Tiện ích**) có thể nhấn xem chi tiết từng ứng dụng và chỉnh lại danh mục thủ công.
-- **4 Chế độ điện & Smart Auto-Boost:**
-  - **Tự do · Cân bằng · Tiết kiệm · Siêu tiết kiệm**, tự động khôi phục hiệu năng tối đa khi chơi game / render / xem video toàn màn hình, giảm tải ứng dụng chạy nền ngốn điện và đối chuẩn tiết kiệm thực tế trong 12 giây.
-- **Bảng nổi (Floating HUD) siêu nhẹ:**
-  - Hiển thị góc màn hình, trong suốt khi chờ, hỗ trợ nhấp xuyên (`click-through`), trên Windows dựng bằng Win32/GDI+ thuần (~35 MB RAM, 0 tiến trình WebView2 khi đóng Dashboard xuống khay hệ thống).
-- **Tùy chọn ổ cắm thông minh LAN (không bắt buộc):**
-  - Nếu có sẵn ổ cắm **Shelly Gen2/Gen3**, **TP-Link Tapo P110/P115**, **Tasmota** hoặc **Home Assistant HTTP JSON**, WattPulse có thể đọc công suất thực tại ổ cắm để đối chiếu sai số.
+### 1. Biểu đồ theo ứng dụng & danh mục
+Phân tích tiêu thụ theo **Điện năng (kWh)**, **Tiền điện (₫)** hoặc **Thời gian sử dụng**, lọc nhanh tiến trình nền và nhấn vào từng danh mục để đối chiếu từng ứng dụng.
+
+![Phân tích ứng dụng bằng biểu đồ tròn](docs/screenshots/apps-donut.png)
+
+### 2. Chế độ nguồn thông minh, Auto-Boost & Hạn mức
+4 chế độ **Tự do · Cân bằng · Tiết kiệm · Siêu tiết kiệm**, tự động bật **Auto-Boost** (Max Hz + High Performance) khi chơi game, dựng phim/render hoặc xem video toàn màn hình — và tự trả về chế độ tiết kiệm sau **4 giây** khi đóng game. Hỗ trợ đo đối chuẩn thực tế 12 giây và cảnh báo hạn mức ngày/tháng.
+
+![Chế độ nguồn và hạn mức sử dụng](docs/screenshots/power-budget.png)
+
+### 3. Theo dõi phần cứng PC & Pin Laptop
+Phân tách rõ nguồn số liệu (**Cảm biến**, **Thông số USB**, **Ước tính**, **Ổ cắm LAN**), đường cong hiệu suất PSU 80+ cho PC Desktop và trạng thái sạc/xả pin thực tế (mW) cho Laptop.
+
+![Chi tiết phần cứng và pin Laptop](docs/screenshots/hardware-laptop.png)
+
+### 4. Floating HUD siêu nhẹ với Linh vật thích ứng tác vụ
+Trên Windows, HUD được dựng bằng **Win32/GDI+ thuần** (0 WebView2, ~35 MB RAM ở chế độ nền), tự trong suốt khi chờ, hỗ trợ nhấp xuyên (`Alt + Click` để kéo hoặc cuộn đổi kích thước) và đổi trạng thái theo tác vụ (**Balanced · Freedom · Eco · Ultra · Game Mode · Render · Edit · Video**).
+
+![Các trạng thái Floating HUD của WattPulse](docs/screenshots/hud-preview.png)
+
+---
+
+## Tóm tắt khả năng chính
+
+- **Đo công suất & quy đổi tiền điện chính xác:** Hỗ trợ biểu giá **EVN 5 bậc (QĐ 2892)**, **EVN 6 bậc (QĐ 1279)** (cộng VAT & điện nền hộ gia đình) và **Giá cố định** (phòng trọ / văn phòng), dự báo cuối kỳ theo số ngày thực tế (`28/29/30/31` ngày).
+- **Hỗ trợ PC Desktop & Laptop:** Tự nhận diện trạng thái dùng pin / cắm sạc, đọc trực tiếp công suất xả/sạc pin (mW) hoặc `SystemPowerIn` trên Apple Silicon, tránh tính trùng màn hình tích hợp.
+- **Ổ cắm thông minh LAN (tùy chọn):** Hỗ trợ **Shelly Gen2/Gen3**, **TP-Link Tapo P110/P115**, **Tasmota** và **Home Assistant HTTP JSON**.
+- **WattPulse Enterprise (Beta):** Chế độ doanh nghiệp tách biệt **Máy nhân viên** và **Admin Console** (Zero-Trust RAM session, Argon2id + 2FA TOTP, cấp Enrollment Key, Unenroll OTP, xuất báo cáo CSV toàn đội máy). Xem hướng dẫn tại [enterprise/README.md](enterprise/README.md).
 
 ---
 
@@ -78,14 +110,6 @@ npm run tauri:build
 
 ---
 
-## Lộ trình phát triển / Roadmap
-
-- [x] **v2.0.0:** Kiến trúc Tauri v2 + Rust siêu nhẹ, UI Bundle kế thừa (`src/ui/`), hỗ trợ PC & Laptop trên Windows, Linux, macOS, phát hành tự động đa nền tảng.
-- [ ] **v2.1.0:** Tinh chỉnh cảm biến thực tế trên nhiều dòng laptop Linux/macOS (Wayland active window, Apple Silicon IOReport chi tiết CPU/GPU/ANE).
-- [ ] **WattPulse Enterprise (Sắp ra mắt):** Phiên bản dành cho doanh nghiệp & văn phòng — quản trị viên giám sát công suất, số điện kWh và chi phí tiền điện của **toàn bộ đội máy PC/Laptop nhân viên** từ 1 bảng điều khiển tập trung (hỗ trợ cả **Self-hosted Docker LAN** và **Cloud SaaS**), không cần lắp phần cứng đo điện.
-
----
-
 ## Giấy phép
 
-Phát hành theo giấy phép [MIT License](LICENSE).
+Phát hành theo giấy phép [MIT License](LICENSE). Nếu thấy WattPulse hữu ích, hãy tặng repo một **⭐ Star** để nhiều người biết tới hơn!
