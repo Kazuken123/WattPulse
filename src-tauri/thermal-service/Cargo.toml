@@ -12,7 +12,7 @@ name = "wattpulse-thermal"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_IO",
     "Win32_System_Memory",
