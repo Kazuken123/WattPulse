@@ -1,6 +1,6 @@
 [package]
 name = "wattpulse"
-version = "2.0.0"
+version = "2.1.0"
 description = "WattPulse — Real-time PC Power, EVN Electricity Cost, Native Win32 HUD & Smart Automation"
 authors = ["Kazuken123", "WattPulse Contributors"]
 license = "MIT"
