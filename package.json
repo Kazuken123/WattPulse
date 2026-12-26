@@ -15,6 +15,7 @@
     "build:icon": "powershell -ExecutionPolicy Bypass -File scripts/generate-icon.ps1",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build:renderer": "vite build",
+    "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "build": "npm run build:native && npm run build:icon && npm run build:electron && npm run build:renderer",
