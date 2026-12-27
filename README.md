@@ -13,7 +13,7 @@ Theo dõi công suất PC và laptop, ước tính tiền điện theo biểu gi
 [![CI](https://img.shields.io/github/actions/workflow/status/Kazuken123/WattPulse/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Kazuken123/WattPulse/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-096841?style=flat-square)](LICENSE)
 
-[**Tải bộ cài Windows x64**](https://github.com/Kazuken123/WattPulse/releases/latest) · [Tất cả bản phát hành](https://github.com/Kazuken123/WattPulse/releases) · [Tính năng](#tính-năng) · [Đóng góp](#đóng-góp)
+[**Tải Windows x64 (.exe)**](https://github.com/Kazuken123/WattPulse/releases/download/v2.1.0/WattPulse_2.1.0_x64-setup.exe) · [macOS và Linux](#tải-về-và-bắt-đầu) · [English quick start](#english-quick-start) · [Đóng góp](#đóng-góp)
 
 <img src="docs/screenshots/hud-pixel.gif" alt="Tám cảnh HUD WattPulse với mèo pixel tưới cây, ngủ, chơi game, dựng video, render và xem phim" width="704" />
 
@@ -21,15 +21,26 @@ Theo dõi công suất PC và laptop, ước tính tiền điện theo biểu gi
 
 ## Tải về và bắt đầu
 
-| Nền tảng | Gói cài đặt |
+| Nền tảng | Tải WattPulse v2.1.0 |
 |---|---|
-| Windows 10/11 x64 | [WattPulse v2.1.0 cho Windows](https://github.com/Kazuken123/WattPulse/releases/tag/v2.1.0) dùng bộ cài NSIS `_x64-setup.exe` |
-| macOS (Apple Silicon và Intel) | [WattPulse v2.0.0](https://github.com/Kazuken123/WattPulse/releases/tag/v2.0.0) có `_universal.dmg` |
-| Linux x64 | [WattPulse v2.0.0](https://github.com/Kazuken123/WattPulse/releases/tag/v2.0.0) có `_amd64.deb` và `_amd64.AppImage` |
+| Windows 10/11 x64 | [Bộ cài (.exe)](https://github.com/Kazuken123/WattPulse/releases/download/v2.1.0/WattPulse_2.1.0_x64-setup.exe) · [Bản chạy trực tiếp](https://github.com/Kazuken123/WattPulse/releases/download/v2.1.0/WattPulse-v2.1.0-Windows-x64-Portable.exe) |
+| macOS · Beta | [Universal (.dmg) cho Apple Silicon và Intel](https://github.com/Kazuken123/WattPulse/releases/download/v2.1.0/WattPulse_2.1.0_universal.dmg) |
+| Linux x64 · Beta | [Debian và Ubuntu (.deb)](https://github.com/Kazuken123/WattPulse/releases/download/v2.1.0/WattPulse_2.1.0_amd64.deb) · [AppImage](https://github.com/Kazuken123/WattPulse/releases/download/v2.1.0/WattPulse_2.1.0_amd64.AppImage) |
+
+Các tệp Windows chưa được ký số. Bạn có thể đối chiếu tệp tải về với [mã SHA-256 của cả 5 gói](https://github.com/Kazuken123/WattPulse/releases/download/v2.1.0/SHA256SUMS.txt?v=950300686).
+
+[Ghi chú v2.1.0](https://github.com/Kazuken123/WattPulse/releases/tag/v2.1.0) · [Tất cả bản phát hành](https://github.com/Kazuken123/WattPulse/releases) · [Nhật ký thay đổi](CHANGELOG.md)
 
 1. Mở WattPulse và chọn biểu giá phù hợp trong **Cài đặt → Giá điện**.
 2. Xem công suất hiện tại, điện năng theo ngày và dự báo chi phí cuối kỳ trong **Tổng quan**.
 3. Vào **Cài đặt → HUD** để bật bảng nổi và xem thử từng hoạt ảnh. Trên Windows, dùng **Ctrl + Shift + W** để hiện hoặc ẩn HUD.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png" />
+  <img src="docs/screenshots/overview-light.png" alt="Tổng quan WattPulse với biểu đồ điện năng theo giờ, hạn mức hôm nay và dự báo chi phí cuối kỳ" />
+</picture>
+
+*Dữ liệu minh họa · [Giao diện sáng](docs/screenshots/overview-light.png) · [Giao diện tối](docs/screenshots/overview-dark.png)*
 
 ## Tính năng
 
@@ -44,15 +55,6 @@ Theo dõi công suất PC và laptop, ước tính tiền điện theo biểu gi
 Trên Windows, HUD dùng Win32/GDI+ và chỉ cập nhật vùng mascot giữa các lần vẽ dữ liệu. Hoạt ảnh dừng khi ẩn HUD hoặc khi hệ điều hành bật giảm chuyển động.
 
 ![Bảng chọn tám hoạt ảnh trong Cài đặt HUD WattPulse](docs/screenshots/hud-settings.png)
-
-<details>
-<summary>Xem bảng điều khiển sáng và tối</summary>
-
-| Giao diện sáng | Giao diện tối |
-|---|---|
-| ![WattPulse Tổng quan sáng](docs/screenshots/overview-light.png) | ![WattPulse Tổng quan tối](docs/screenshots/overview-dark.png) |
-
-</details>
 
 ## Nguồn số liệu theo nền tảng
 
@@ -77,7 +79,18 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 npm run tauri:build
 ```
 
-[Nhật ký thay đổi](CHANGELOG.md) · [Tài liệu WattPulse Enterprise](enterprise/README.md)
+[Tài liệu WattPulse Enterprise](enterprise/README.md)
+
+## English quick start
+
+WattPulse estimates PC and laptop power use in watts, tracks energy in kWh and forecasts electricity costs in Vietnamese đồng. Hardware sensors vary by device. A compatible smart plug can provide readings at the wall.
+
+1. [Download WattPulse](#tải-về-và-bắt-đầu) for Windows x64, macOS (beta) or Linux x64 (beta). The Windows files are unsigned. The app interface is in Vietnamese.
+2. Open **Cài đặt → Giá điện** (Settings → Electricity rates). Choose a tiered EVN tariff or **Giá cố định** for a flat rate in ₫/kWh.
+3. Check **Tổng quan** (Overview) for daily energy use and **Ứng dụng** (Apps) for estimated usage by app.
+4. Open **Cài đặt → HUD** to enable the floating monitor. Each preview lasts 10 seconds, then the pixel mascot resumes the animation for your current activity. On Windows, **Ctrl + Shift + W** toggles the HUD.
+
+[Report an issue](https://github.com/Kazuken123/WattPulse/issues/new/choose) · [Contributing guide](CONTRIBUTING.md)
 
 ## Đóng góp
 
