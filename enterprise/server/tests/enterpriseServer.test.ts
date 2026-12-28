@@ -422,5 +422,98 @@ describe('WattPulse Enterprise Server — Zero-Trust Security & Fleet Seam', () 
     expect(csvRes.statusCode).toBe(200);
     expect(csvRes.body).toContain('Workstation-3D');
     expect(csvRes.body).toContain('88000');
+
+    // Switch to progressive evn-5-tier and enroll a second department device:
+    // sum of department month costs must reconcile with fleet monthCostVnd!
+    await app.inject({
+      method: 'PUT',
+      url: '/api/admin/policy',
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { tariffMode: 'evn-5-tier', vatPercent: 8 },
+    });
+    const { key: keyEng } = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/admin/enrollment-keys',
+        headers: { authorization: `Bearer ${ownerToken}` },
+        payload: { label: 'Eng', department: 'Kỹ thuật', maxUses: 5 },
+      })
+    ).json() as { key: string };
+    const { deviceToken: tok2 } = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/enroll',
+        payload: { enrollmentKey: keyEng, displayName: 'Build-Box', hostname: 'ENG-01', osPlatform: 'windows' },
+      })
+    ).json() as { deviceToken: string };
+    await app.inject({
+      method: 'POST',
+      url: '/api/telemetry/heartbeat',
+      headers: { authorization: `Bearer ${tok2}` },
+      payload: { wallWatts: 180, todayKwh: 5.0, monthKwh: 180.0, activeSec: 7200 },
+    });
+
+    const tieredOverview = (
+      await app.inject({
+        method: 'GET',
+        url: '/api/admin/overview',
+        headers: { authorization: `Bearer ${viewerLogin.accessToken}` },
+      })
+    ).json();
+    const sumDeptCost = tieredOverview.departments.reduce(
+      (s: number, d: { monthCostVnd: number }) => s + d.monthCostVnd,
+      0,
+    );
+    expect(Math.abs(sumDeptCost - tieredOverview.summary.monthCostVnd)).toBeLessThanOrEqual(2);
+
+    // Unenrolled devices must NOT inflate the progressive fleet rate of active devices
+    const { key: keyTemp } = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/admin/enrollment-keys',
+        headers: { authorization: `Bearer ${ownerToken}` },
+        payload: { label: 'Temp', department: 'Tạm', maxUses: 5 },
+      })
+    ).json() as { key: string };
+    const { deviceId: tempDevId, deviceToken: tokTemp } = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/enroll',
+        payload: { enrollmentKey: keyTemp, displayName: 'Retired-Node', hostname: 'RET-01', osPlatform: 'windows' },
+      })
+    ).json() as { deviceId: string; deviceToken: string };
+    await app.inject({
+      method: 'POST',
+      url: '/api/telemetry/heartbeat',
+      headers: { authorization: `Bearer ${tokTemp}` },
+      payload: { wallWatts: 250, todayKwh: 10.0, monthKwh: 200.0, activeSec: 7200 },
+    });
+    const unenrollRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/devices/${tempDevId}`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { status: 'unenrolled' },
+    });
+    expect(unenrollRes.statusCode).toBe(200);
+
+    const afterUnenrollOverview = (
+      await app.inject({
+        method: 'GET',
+        url: '/api/admin/overview',
+        headers: { authorization: `Bearer ${viewerLogin.accessToken}` },
+      })
+    ).json();
+    const afterUnenrollDevices = (
+      await app.inject({
+        method: 'GET',
+        url: '/api/admin/devices',
+        headers: { authorization: `Bearer ${viewerLogin.accessToken}` },
+      })
+    ).json() as { devices: Array<{ id: string; status: string; monthCostVnd: number }> };
+    const activeCostSum = afterUnenrollDevices.devices
+      .filter((d) => d.status !== 'unenrolled')
+      .reduce((s, d) => s + d.monthCostVnd, 0);
+    expect(Math.abs(activeCostSum - afterUnenrollOverview.summary.monthCostVnd)).toBeLessThanOrEqual(2);
+    expect(afterUnenrollOverview.summary.monthCostVnd).toBe(tieredOverview.summary.monthCostVnd);
   });
 });

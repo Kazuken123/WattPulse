@@ -1,11 +1,11 @@
 import type { OrganizationPolicy } from './types.js';
 
 const EVN_5_TIER = [
-  { limit: 100, rate: 1984 },
-  { limit: 200, rate: 2380 },
-  { limit: 400, rate: 2975 },
-  { limit: 700, rate: 3571 },
-  { limit: Infinity, rate: 3967 },
+  { limit: 100, rate: 1901 },
+  { limit: 200, rate: 2289 },
+  { limit: 400, rate: 2894 },
+  { limit: 700, rate: 3456 },
+  { limit: Infinity, rate: 3844 },
 ];
 
 const EVN_6_TIER = [

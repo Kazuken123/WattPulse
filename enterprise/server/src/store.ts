@@ -912,7 +912,12 @@ export class EnterpriseStore {
     return { tamperFlagged: tamperReason };
   }
 
-  toPublicDevice(row: DeviceInternalRow, policy: OrganizationPolicy, now: number): DeviceRecordPublic {
+  toPublicDevice(
+    row: DeviceInternalRow,
+    policy: OrganizationPolicy,
+    now: number,
+    fleetEffectiveRateVnd?: number,
+  ): DeviceRecordPublic {
     const offlineThresholdMs = Math.max(policy.offlineAlertMinutes * 60 * 1000, policy.telemetryIntervalSec * 3 * 1000);
     const seenAgeMs = row.lastSeenAt ? now - row.lastSeenAt : Number.MAX_SAFE_INTEGER;
     let presence: DevicePresence;
@@ -951,9 +956,15 @@ export class EnterpriseStore {
       onBattery: Boolean(row.onBattery),
       batteryPct: row.batteryPct,
       todayKwh,
-      todayCostVnd: computeCompanyCostVnd(todayKwh, policy),
+      todayCostVnd:
+        fleetEffectiveRateVnd !== undefined
+          ? Math.round(todayKwh * fleetEffectiveRateVnd)
+          : computeCompanyCostVnd(todayKwh, policy),
       monthKwh,
-      monthCostVnd: computeCompanyCostVnd(monthKwh, policy),
+      monthCostVnd:
+        fleetEffectiveRateVnd !== undefined
+          ? Math.round(monthKwh * fleetEffectiveRateVnd)
+          : computeCompanyCostVnd(monthKwh, policy),
       activeSecToday: row.todayDate === todayKey ? row.activeSecToday : 0,
       tamperReason: row.tamperReason,
     };
@@ -965,10 +976,21 @@ export class EnterpriseStore {
     const rows = this.db
       .prepare('SELECT * FROM devices WHERE org_id = ? ORDER BY enrolled_at DESC')
       .all(orgId);
-    return rows
+    const parsed = rows
       .map((r) => this.mapDeviceRow(r))
-      .filter((r): r is DeviceInternalRow => r !== null)
-      .map((r) => this.toPublicDevice(r, bundle.policy, now));
+      .filter((r): r is DeviceInternalRow => r !== null);
+    const monthKey = localMonthKey(now);
+    const fleetMonthKwh = parsed.reduce(
+      (sum, r) => sum + (r.status !== 'unenrolled' && r.monthKey === monthKey ? r.monthKwh : 0),
+      0,
+    );
+    const fleetEffRate =
+      bundle.policy.tariffMode !== 'fixed' && fleetMonthKwh > 0.001
+        ? computeCompanyCostVnd(fleetMonthKwh, bundle.policy) / fleetMonthKwh
+        : undefined;
+    return parsed.map((r) =>
+      this.toPublicDevice(r, bundle.policy, now, r.status !== 'unenrolled' ? fleetEffRate : undefined),
+    );
   }
 
   updateDeviceAdmin(
@@ -1131,17 +1153,36 @@ export class EnterpriseStore {
       }
     }
 
+    const fleetMonthCostVnd = computeCompanyCostVnd(monthKwh, bundle.policy);
+    const fleetEffRate =
+      bundle.policy.tariffMode !== 'fixed' && monthKwh > 0.001
+        ? fleetMonthCostVnd / monthKwh
+        : undefined;
+
     const departments = Array.from(deptMap.values())
       .map((dept) => ({
         ...dept,
-        todayCostVnd: computeCompanyCostVnd(dept.todayKwh, bundle.policy),
-        monthCostVnd: computeCompanyCostVnd(dept.monthKwh, bundle.policy),
+        todayCostVnd:
+          fleetEffRate !== undefined
+            ? Math.round(dept.todayKwh * fleetEffRate)
+            : computeCompanyCostVnd(dept.todayKwh, bundle.policy),
+        monthCostVnd:
+          fleetEffRate !== undefined
+            ? Math.round(dept.monthKwh * fleetEffRate)
+            : computeCompanyCostVnd(dept.monthKwh, bundle.policy),
       }))
       .sort((a, b) => b.monthKwh - a.monthKwh);
 
-    const dayOfMonth = Math.max(1, new Date(now).getDate());
-    const daysInMonth = new Date(new Date(now).getFullYear(), new Date(now).getMonth() + 1, 0).getDate();
-    const projectedMonthKwh = (monthKwh / dayOfMonth) * daysInMonth;
+    const nowDate = new Date(now);
+    const daysInMonth = new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0).getDate();
+    const fractionalElapsedDays = Math.min(
+      daysInMonth,
+      Math.max(
+        0.25,
+        nowDate.getDate() - 1 + (nowDate.getHours() + nowDate.getMinutes() / 60) / 24,
+      ),
+    );
+    const projectedMonthKwh = (monthKwh / fractionalElapsedDays) * daysInMonth;
 
     return {
       org: bundle.org,
@@ -1154,9 +1195,12 @@ export class EnterpriseStore {
         tamperAlerts,
         liveFleetWatts: Math.round(liveFleetWatts * 10) / 10,
         todayKwh: Math.round(todayKwh * 1000) / 1000,
-        todayCostVnd: computeCompanyCostVnd(todayKwh, bundle.policy),
+        todayCostVnd:
+          fleetEffRate !== undefined
+            ? Math.round(todayKwh * fleetEffRate)
+            : computeCompanyCostVnd(todayKwh, bundle.policy),
         monthKwh: Math.round(monthKwh * 1000) / 1000,
-        monthCostVnd: computeCompanyCostVnd(monthKwh, bundle.policy),
+        monthCostVnd: fleetMonthCostVnd,
         projectedMonthKwh: Math.round(projectedMonthKwh * 1000) / 1000,
         projectedMonthCostVnd: computeCompanyCostVnd(projectedMonthKwh, bundle.policy),
       },
