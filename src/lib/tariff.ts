@@ -5,6 +5,7 @@ import {
   DEFAULT_POWER_AUTOMATION,
   DEFAULT_SMART_PLUG_SETTINGS,
 } from './powerModes';
+import { activeKwhOf, DEFAULT_SLEEP_TRACKING_SETTINGS } from './sleepEnergy';
 
 /**
  * Biểu giá bán lẻ điện sinh hoạt 5 bậc mới nhất theo Quyết định 2892/QĐ-BCT
@@ -40,6 +41,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   psuEfficiency: 0.9,
   psuRatedWatts: 650,
   smartPlug: DEFAULT_SMART_PLUG_SETTINGS,
+  sleepTracking: DEFAULT_SLEEP_TRACKING_SETTINGS,
   theme: 'dark',
   hudVisible: true,
   hudExpanded: false,
@@ -107,7 +109,7 @@ export function getCurrentBillingCycle(now: Date = new Date(), billingStartDay =
     nextReset = new Date(y, m, startDay);
   }
 
-  const endDate = new Date(nextReset.getTime() - 86_400_000);
+  const endDate = new Date(nextReset.getFullYear(), nextReset.getMonth(), nextReset.getDate() - 1);
   const dateKeys: string[] = [];
   const cursor = new Date(startDate);
   while (cursor <= endDate) {
@@ -115,10 +117,9 @@ export function getCurrentBillingCycle(now: Date = new Date(), billingStartDay =
     cursor.setDate(cursor.getDate() + 1);
   }
 
-  const todayMidnight = new Date(y, m, todayDay);
   const daysElapsed = Math.max(
     1,
-    Math.min(dateKeys.length, Math.floor((todayMidnight.getTime() - startDate.getTime()) / 86_400_000) + 1)
+    Math.min(dateKeys.length, daysBetweenDateKeys(toDateKey(startDate), toDateKey(now)) + 1)
   );
   const daysRemaining = Math.max(0, dateKeys.length - daysElapsed);
 
@@ -219,19 +220,23 @@ export function calculatePcElectricityCost(pcKwh: number, settings: AppSettings)
   const safeKwh = Math.max(0, pcKwh);
 
   if (settings.tariffMode === 'fixed') {
-    const rate = Math.max(0, settings.fixedRateVnd);
+    const baseRate = Math.max(0, settings.fixedRateVnd);
+    const applyVat = settings.enterprise?.appMode === 'enterprise_employee';
+    const vatMult = applyVat ? 1 + Math.max(0, settings.vatPercent) / 100 : 1;
+    const rate = baseRate * vatMult;
+    const preVat = safeKwh * baseRate;
     const total = safeKwh * rate;
     return {
       kwh: safeKwh,
-      preVatVnd: total,
-      vatVnd: 0,
+      preVatVnd: preVat,
+      vatVnd: total - preVat,
       totalVnd: total,
       effectiveRateVndPerKwh: rate,
       breakdown: [
         {
           label: `Giá cố định (${Math.round(rate).toLocaleString('vi-VN')} ₫/kWh)`,
           kwh: safeKwh,
-          unitPricePreVat: rate,
+          unitPricePreVat: baseRate,
           unitPriceWithVat: rate,
           costVnd: total,
         },
@@ -294,7 +299,11 @@ export function calculatePcElectricityCost(pcKwh: number, settings: AppSettings)
  */
 export function getMarginalRateVndPerKwh(monthPcKwh: number, settings: AppSettings): number {
   if (settings.tariffMode === 'fixed') {
-    return Math.max(0, settings.fixedRateVnd);
+    const baseRate = Math.max(0, settings.fixedRateVnd);
+    if (settings.enterprise?.appMode === 'enterprise_employee') {
+      return baseRate * (1 + Math.max(0, settings.vatPercent) / 100);
+    }
+    return baseRate;
   }
   const tiers = getTiersForMode(settings.tariffMode);
   const pos = Math.max(0, settings.householdBaselineKwh) + Math.max(0, monthPcKwh);
@@ -342,10 +351,19 @@ export interface ForecastSummary {
 }
 
 export function computeForecast(params: {
-  completedDays: Array<{ date?: string; kwh: number; activeSec: number; sumWatts: number; samples: number }>;
+  completedDays: Array<{
+    date?: string;
+    kwh: number;
+    activeSec: number;
+    sumWatts: number;
+    samples: number;
+    sleepKwh?: number;
+    sleepSec?: number;
+  }>;
   todayKwh: number;
   todayActiveSec: number;
   todayAvgWatts: number;
+  todaySleepKwh?: number;
   liveWallWatts: number;
   settings: AppSettings;
   now?: Date;
@@ -359,6 +377,7 @@ export function computeForecast(params: {
     todayKwh,
     todayActiveSec,
     todayAvgWatts,
+    todaySleepKwh = 0,
     liveWallWatts,
     settings,
     now = new Date(),
@@ -430,27 +449,40 @@ export function computeForecast(params: {
     const spanDays = Math.max(1, daysBetweenDateKeys(windowStartKey, todayKey));
     const windowDays = datedCompleted.filter((d) => d.date >= windowStartKey && d.date < todayKey);
 
+    const totalKwh = windowDays.reduce((a, d) => a + d.kwh, 0);
+    const totalActiveKwh = windowDays.reduce((a, d) => a + activeKwhOf(d.kwh, d.sleepKwh), 0);
+    const totalHours = windowDays.reduce((a, d) => a + d.activeSec / 3600, 0);
     const totalW = windowDays.reduce((a, d) => a + d.sumWatts, 0);
     const totalSamples = windowDays.reduce((a, d) => a + d.samples, 0);
-    if (totalSamples > 0) avgWattsWhenOn = totalW / totalSamples;
+    if (totalHours > 0 && totalActiveKwh > 0) {
+      avgWattsWhenOn = (totalActiveKwh * 1000) / totalHours;
+    } else if (totalSamples > 0) {
+      avgWattsWhenOn = totalW / totalSamples;
+    }
 
-    const totalHours = windowDays.reduce((a, d) => a + d.activeSec / 3600, 0);
     avgDailyHours = totalHours / spanDays;
-    avgDailyKwh = windowDays.reduce((a, d) => a + d.kwh, 0) / spanDays;
+    avgDailyKwh = totalKwh / spanDays;
     isExtrapolated = false;
   } else if (validFullDays.length >= 1) {
+    const totalKwh = validFullDays.reduce((a, d) => a + d.kwh, 0);
+    const totalActiveKwh = validFullDays.reduce((a, d) => a + activeKwhOf(d.kwh, d.sleepKwh), 0);
+    const totalHours = validFullDays.reduce((a, d) => a + d.activeSec / 3600, 0);
     const totalW = validFullDays.reduce((a, d) => a + d.sumWatts, 0);
     const totalSamples = validFullDays.reduce((a, d) => a + d.samples, 0);
-    if (totalSamples > 0) avgWattsWhenOn = totalW / totalSamples;
+    if (totalHours > 0 && totalActiveKwh > 0) {
+      avgWattsWhenOn = (totalActiveKwh * 1000) / totalHours;
+    } else if (totalSamples > 0) {
+      avgWattsWhenOn = totalW / totalSamples;
+    }
 
-    const totalHours = validFullDays.reduce((a, d) => a + d.activeSec / 3600, 0);
     avgDailyHours = totalHours / validFullDays.length;
-    avgDailyKwh = validFullDays.reduce((a, d) => a + d.kwh, 0) / validFullDays.length;
+    avgDailyKwh = totalKwh / validFullDays.length;
     isExtrapolated = false;
   } else if (todayActiveSec >= 1800) {
     const observedHours = todayActiveSec / 3600;
+    const safeSleepKwh = Math.max(0, todaySleepKwh);
     avgDailyHours = Math.max(observedHours, settings.assumedDailyHoursForForecast);
-    avgDailyKwh = Math.max(todayKwh, (avgWattsWhenOn * avgDailyHours) / 1000);
+    avgDailyKwh = Math.max(todayKwh, (avgWattsWhenOn * avgDailyHours) / 1000 + safeSleepKwh);
     isExtrapolated = observedHours < 4;
   }
 

@@ -9,6 +9,7 @@ import {
   getCurrentBillingCycle,
   getMarginalRateVndPerKwh,
 } from '../src/lib/tariff';
+import { DEFAULT_ENTERPRISE_SETTINGS } from '../src/types/enterprise';
 
 describe('Vietnam EVN electricity tariff calculations', () => {
   it('computes EVN 5-tier (QD 2892/QD-BCT) bill with 8% VAT accurately across multiple tiers', () => {
@@ -232,5 +233,25 @@ describe('Vietnam EVN electricity tariff calculations', () => {
     expect(customCycle.startDateKey).toBe('2026-11-15');
     expect(customCycle.endDateKey).toBe('2026-12-14');
     expect(customCycle.daysInCycle).toBe(30);
+  });
+
+  it('applies VAT to fixed tariff only in enterprise_employee mode to match Enterprise server', () => {
+    const personal = {
+      ...DEFAULT_SETTINGS,
+      tariffMode: 'fixed' as const,
+      fixedRateVnd: 4000,
+      vatPercent: 10,
+    };
+    expect(calculatePcElectricityCost(20, personal).totalVnd).toBeCloseTo(80000, 2);
+
+    const employee = {
+      ...personal,
+      enterprise: {
+        ...DEFAULT_ENTERPRISE_SETTINGS,
+        appMode: 'enterprise_employee' as const,
+      },
+    };
+    expect(calculatePcElectricityCost(20, employee).totalVnd).toBeCloseTo(88000, 2);
+    expect(getMarginalRateVndPerKwh(20, employee)).toBeCloseTo(4400, 2);
   });
 });

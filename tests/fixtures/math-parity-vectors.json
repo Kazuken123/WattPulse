@@ -1,0 +1,1649 @@
+{
+  "tariffVectors": [
+    {
+      "name": "evn-5-tier zero kWh at baseline 0",
+      "mode": "evn-5-tier",
+      "baselineKwh": 0,
+      "pcKwh": 0,
+      "vatPercent": 8,
+      "fixedRateVnd": 3500,
+      "expectedTotalVnd": 0,
+      "expectedEffectiveRate": 2053.08,
+      "expectedMarginalRate": 2053.08
+    },
+    {
+      "name": "evn-5-tier exact tier-1 boundary (100 kWh)",
+      "mode": "evn-5-tier",
+      "baselineKwh": 0,
+      "pcKwh": 100,
+      "vatPercent": 8,
+      "fixedRateVnd": 3500,
+      "expectedTotalVnd": 205308,
+      "expectedEffectiveRate": 2053.08,
+      "expectedMarginalRate": 2472.12
+    },
+    {
+      "name": "evn-5-tier crossing tier-2 to tier-3 (baseline 150 + 60 kWh)",
+      "mode": "evn-5-tier",
+      "baselineKwh": 150,
+      "pcKwh": 60,
+      "vatPercent": 8,
+      "fixedRateVnd": 3500,
+      "expectedTotalVnd": 154861.2,
+      "expectedEffectiveRate": 2581.02,
+      "expectedMarginalRate": 3125.52
+    },
+    {
+      "name": "evn-5-tier spanning all 5 tiers (baseline 0 + 850 kWh)",
+      "mode": "evn-5-tier",
+      "baselineKwh": 0,
+      "pcKwh": 850,
+      "vatPercent": 10,
+      "fixedRateVnd": 3500,
+      "expectedTotalVnd": 2872320,
+      "expectedEffectiveRate": 3379.2,
+      "expectedMarginalRate": 4228.4
+    },
+    {
+      "name": "evn-6-tier legacy crossing tier-1 to tier-3 (baseline 25 + 100 kWh)",
+      "mode": "evn-6-tier",
+      "baselineKwh": 25,
+      "pcKwh": 100,
+      "vatPercent": 8,
+      "fixedRateVnd": 3500,
+      "expectedTotalVnd": 228528,
+      "expectedEffectiveRate": 2285.28,
+      "expectedMarginalRate": 2570.4
+    },
+    {
+      "name": "fixed tariff 3500 VND/kWh (123.45 kWh)",
+      "mode": "fixed",
+      "baselineKwh": 200,
+      "pcKwh": 123.45,
+      "vatPercent": 8,
+      "fixedRateVnd": 3500,
+      "expectedTotalVnd": 432075,
+      "expectedEffectiveRate": 3500,
+      "expectedMarginalRate": 3500
+    }
+  ],
+  "budgetInverseVectors": [
+    {
+      "name": "evn-5-tier 150k VND at baseline 150",
+      "mode": "evn-5-tier",
+      "baselineKwh": 150,
+      "vatPercent": 8,
+      "fixedRateVnd": 3500,
+      "targetVnd": 150000
+    },
+    {
+      "name": "evn-5-tier huge 25M VND (>3000 kWh) at baseline 0",
+      "mode": "evn-5-tier",
+      "baselineKwh": 0,
+      "vatPercent": 8,
+      "fixedRateVnd": 3500,
+      "targetVnd": 25000000
+    },
+    {
+      "name": "evn-6-tier 500k VND at baseline 80",
+      "mode": "evn-6-tier",
+      "baselineKwh": 80,
+      "vatPercent": 10,
+      "fixedRateVnd": 3500,
+      "targetVnd": 500000
+    },
+    {
+      "name": "fixed tariff 350k VND at 3500 VND/kWh",
+      "mode": "fixed",
+      "baselineKwh": 0,
+      "vatPercent": 8,
+      "fixedRateVnd": 3500,
+      "targetVnd": 350000
+    }
+  ],
+  "psuVectors": [
+    { "ratedEff": 0.9, "dcWatts": 25, "psuRatedWatts": 650 },
+    { "ratedEff": 0.9, "dcWatts": 100, "psuRatedWatts": 650 },
+    { "ratedEff": 0.9, "dcWatts": 260, "psuRatedWatts": 650 },
+    { "ratedEff": 0.9, "dcWatts": 580, "psuRatedWatts": 650 },
+    { "ratedEff": 0.85, "dcWatts": 450, "psuRatedWatts": 850 },
+    { "ratedEff": 0.94, "dcWatts": 15, "psuRatedWatts": 1000 }
+  ],
+  "refreshHzVectors": [
+    { "mode": "freedom", "rates": [60, 120, 144, 180], "expected": 180 },
+    { "mode": "balanced", "rates": [60, 120, 144, 180], "expected": 120 },
+    { "mode": "eco", "rates": [60, 120, 144, 180], "expected": 60 },
+    { "mode": "ultra", "rates": [60, 120, 144, 180], "expected": 60 },
+    { "mode": "balanced", "rates": [60, 100, 144], "expected": 100 },
+    { "mode": "balanced", "rates": [60, 75], "expected": 75 },
+    { "mode": "freedom", "rates": [60, 120, 240, 360], "expected": 360 },
+    { "mode": "balanced", "rates": [60, 120, 240, 360], "expected": 120 }
+  ],
+  "savingsVectors": [
+    {
+      "name": "freedom mode at baseline returns 0 W saved",
+      "actualWallWatts": 240,
+      "cpuWatts": 55,
+      "displayWatts": 48,
+      "cpuUtilPct": 45,
+      "gpuUtilPct": 88,
+      "userActive": true,
+      "psuEfficiency": 0.9,
+      "effectiveMode": "freedom",
+      "activePowerPlan": "high",
+      "currentRefreshHz": 240,
+      "maxRefreshHz": 240,
+      "monitorOffBySaver": false,
+      "expectedMonitorOnWatts": 48,
+      "mitigatedApps": [],
+      "expectedSavedTotal": 0,
+      "expectedCalibrationSource": "at-baseline"
+    },
+    {
+      "name": "eco 60Hz from 240Hz + saver plan + mitigated app",
+      "actualWallWatts": 115,
+      "cpuWatts": 24,
+      "displayWatts": 36,
+      "cpuUtilPct": 18,
+      "gpuUtilPct": 12,
+      "userActive": true,
+      "psuEfficiency": 0.9,
+      "effectiveMode": "eco",
+      "activePowerPlan": "saver",
+      "currentRefreshHz": 60,
+      "maxRefreshHz": 240,
+      "monitorOffBySaver": false,
+      "expectedMonitorOnWatts": 45,
+      "mitigatedApps": [{ "preWatts": 18.5, "liveWatts": 1.5 }],
+      "expectedCalibrationSource": "sensor-component"
+    },
+    {
+      "name": "afk monitor off with fallback expectedMonitorOnWatts",
+      "actualWallWatts": 58,
+      "cpuWatts": 10,
+      "displayWatts": 1.0,
+      "cpuUtilPct": 4,
+      "gpuUtilPct": 3,
+      "userActive": false,
+      "psuEfficiency": 0.9,
+      "effectiveMode": "ultra",
+      "activePowerPlan": "saver",
+      "currentRefreshHz": 60,
+      "maxRefreshHz": 180,
+      "monitorOffBySaver": true,
+      "expectedMonitorOnWatts": 0,
+      "mitigatedApps": [{ "preWatts": 25.0, "liveWatts": 0.5 }],
+      "expectedCalibrationSource": "sensor-component"
+    }
+  ],
+  "sleepPowerVectors": [
+    {
+      "name": "desktop S3 with 2 external monitors",
+      "state": "S3",
+      "acOnline": true,
+      "enabled": true,
+      "isLaptop": false,
+      "customPcSleepWatts": null,
+      "calibratedPcSleepWatts": null,
+      "externalMonitorCount": 2,
+      "externalMonitorStandbyWatts": 0.5,
+      "expectedPcWatts": 3.5,
+      "expectedDisplayWatts": 1.0,
+      "expectedTotalWatts": 4.5
+    },
+    {
+      "name": "desktop S0ix modern standby",
+      "state": "S0ix",
+      "acOnline": true,
+      "enabled": true,
+      "isLaptop": false,
+      "customPcSleepWatts": null,
+      "calibratedPcSleepWatts": null,
+      "externalMonitorCount": 1,
+      "externalMonitorStandbyWatts": 0.5,
+      "expectedPcWatts": 6.5,
+      "expectedDisplayWatts": 0.5,
+      "expectedTotalWatts": 7.0
+    },
+    {
+      "name": "S4 hibernate is strictly 0W",
+      "state": "S4",
+      "acOnline": true,
+      "enabled": true,
+      "isLaptop": false,
+      "customPcSleepWatts": 5.0,
+      "calibratedPcSleepWatts": 4.0,
+      "externalMonitorCount": 2,
+      "externalMonitorStandbyWatts": 0.5,
+      "expectedPcWatts": 0.0,
+      "expectedDisplayWatts": 0.0,
+      "expectedTotalWatts": 0.0
+    },
+    {
+      "name": "laptop on battery sleep is 0W AC (no double-counting)",
+      "state": "S0ix",
+      "acOnline": false,
+      "enabled": true,
+      "isLaptop": true,
+      "customPcSleepWatts": null,
+      "calibratedPcSleepWatts": null,
+      "externalMonitorCount": 1,
+      "externalMonitorStandbyWatts": 0.5,
+      "expectedPcWatts": 0.0,
+      "expectedDisplayWatts": 0.0,
+      "expectedTotalWatts": 0.0
+    },
+    {
+      "name": "laptop on AC S3 with calibrated EWMA watts",
+      "state": "S3",
+      "acOnline": true,
+      "enabled": true,
+      "isLaptop": true,
+      "customPcSleepWatts": null,
+      "calibratedPcSleepWatts": 1.85,
+      "externalMonitorCount": 1,
+      "externalMonitorStandbyWatts": 0.5,
+      "expectedPcWatts": 1.85,
+      "expectedDisplayWatts": 0.5,
+      "expectedTotalWatts": 2.35
+    }
+  ],
+  "laptopSleepVectors": [
+    {
+      "name": "unplugged overnight -> 0 AC kWh",
+      "acStart": false,
+      "acEnd": false,
+      "battStartWh": 55.0,
+      "battEndWh": 49.0,
+      "standbyWallWatts": 2.2,
+      "dtSec": 28800,
+      "chargerEfficiency": 0.88,
+      "expectedKwh": 0.0
+    },
+    {
+      "name": "plugged in overnight with 22 Wh recharge during sleep",
+      "acStart": true,
+      "acEnd": true,
+      "battStartWh": 30.0,
+      "battEndWh": 52.0,
+      "standbyWallWatts": 1.2,
+      "dtSec": 28800,
+      "chargerEfficiency": 0.88,
+      "expectedKwh": 0.0346
+    }
+  ],
+  "smartPlugSleepVectors": [
+    {
+      "name": "lifetime counter valid 2h sleep with EWMA calibration",
+      "counterKind": "lifetime",
+      "c0Kwh": 12.5,
+      "c1Kwh": 12.509,
+      "sameLocalDay": true,
+      "sameLocalMonth": true,
+      "month0Kwh": null,
+      "month1Kwh": null,
+      "dtSec": 7200,
+      "dtPostMidnightSec": 0,
+      "otherStripWatts": 0.0,
+      "modelTotalSleepWatts": 4.0,
+      "extDisplayStandbyWatts": 0.5,
+      "isLaptop": false,
+      "sleepState": "S3",
+      "prevCalibratedPcWatts": 3.5,
+      "expectedUsedPlug": true,
+      "expectedSleepKwh": 0.009,
+      "expectedCalibratedPcWatts": 3.6
+    },
+    {
+      "name": "counter reset falls back to model safely",
+      "counterKind": "lifetime",
+      "c0Kwh": 12.5,
+      "c1Kwh": 0.002,
+      "sameLocalDay": true,
+      "sameLocalMonth": true,
+      "month0Kwh": null,
+      "month1Kwh": null,
+      "dtSec": 7200,
+      "dtPostMidnightSec": 0,
+      "otherStripWatts": 0.0,
+      "modelTotalSleepWatts": 4.0,
+      "extDisplayStandbyWatts": 0.5,
+      "isLaptop": false,
+      "sleepState": "S3",
+      "prevCalibratedPcWatts": 3.5,
+      "expectedUsedPlug": false,
+      "expectedSleepKwh": 0.008,
+      "expectedCalibratedPcWatts": 3.5
+    },
+    {
+      "name": "shared power strip 30W fan spike rejected by sanity gate",
+      "counterKind": "lifetime",
+      "c0Kwh": 12.5,
+      "c1Kwh": 12.57,
+      "sameLocalDay": true,
+      "sameLocalMonth": true,
+      "month0Kwh": null,
+      "month1Kwh": null,
+      "dtSec": 7200,
+      "dtPostMidnightSec": 0,
+      "otherStripWatts": 0.0,
+      "modelTotalSleepWatts": 4.0,
+      "extDisplayStandbyWatts": 0.5,
+      "isLaptop": false,
+      "sleepState": "S3",
+      "prevCalibratedPcWatts": 3.5,
+      "expectedUsedPlug": false,
+      "expectedSleepKwh": 0.008,
+      "expectedCalibratedPcWatts": 3.5
+    }
+  ],
+  "idleScheduleVectors": [
+    {
+      "name": "daytime same-day active (19:00-21:30, Mon 20:00 -> 5400s)",
+      "schedules": [
+        {
+          "id": "s1",
+          "name": "Học tối",
+          "enabled": true,
+          "startTime": "19:00",
+          "endTime": "21:30",
+          "daysOfWeek": [1, 2, 3, 4, 5]
+        }
+      ],
+      "oneShotUntilMs": null,
+      "oneShotLabel": null,
+      "nowMs": 1700000000000,
+      "weekdayIso": 1,
+      "secOfDay": 72000,
+      "checkSingleSchedule": true,
+      "expectedSingleScheduleRemainingSec": 5400,
+      "expectedActive": true,
+      "expectedActiveUntilMs": 1700005400000,
+      "expectedRemainingSec": 5400,
+      "expectedMatchedScheduleNames": ["Học tối"],
+      "expectedOneshotActive": false,
+      "expectedOneshotLabel": null
+    },
+    {
+      "name": "daytime same-day inactive before start (19:00-21:30, Mon 18:59:59)",
+      "schedules": [
+        {
+          "id": "s1",
+          "name": "Học tối",
+          "enabled": true,
+          "startTime": "19:00",
+          "endTime": "21:30",
+          "daysOfWeek": [1, 2, 3, 4, 5]
+        }
+      ],
+      "oneShotUntilMs": null,
+      "oneShotLabel": null,
+      "nowMs": 1700000000000,
+      "weekdayIso": 1,
+      "secOfDay": 68399,
+      "checkSingleSchedule": true,
+      "expectedSingleScheduleRemainingSec": null,
+      "expectedActive": false,
+      "expectedActiveUntilMs": null,
+      "expectedRemainingSec": 0,
+      "expectedMatchedScheduleNames": [],
+      "expectedOneshotActive": false,
+      "expectedOneshotLabel": null
+    },
+    {
+      "name": "daytime same-day inactive after end (19:00-21:30, Mon 21:30:00)",
+      "schedules": [
+        {
+          "id": "s1",
+          "name": "Học tối",
+          "enabled": true,
+          "startTime": "19:00",
+          "endTime": "21:30",
+          "daysOfWeek": [1, 2, 3, 4, 5]
+        }
+      ],
+      "oneShotUntilMs": null,
+      "oneShotLabel": null,
+      "nowMs": 1700000000000,
+      "weekdayIso": 1,
+      "secOfDay": 77400,
+      "checkSingleSchedule": true,
+      "expectedSingleScheduleRemainingSec": null,
+      "expectedActive": false,
+      "expectedActiveUntilMs": null,
+      "expectedRemainingSec": 0,
+      "expectedMatchedScheduleNames": [],
+      "expectedOneshotActive": false,
+      "expectedOneshotLabel": null
+    },
+    {
+      "name": "daytime same-day inactive on wrong weekday (19:00-21:30 Mon-Fri, Sun 20:00)",
+      "schedules": [
+        {
+          "id": "s1",
+          "name": "Học tối",
+          "enabled": true,
+          "startTime": "19:00",
+          "endTime": "21:30",
+          "daysOfWeek": [1, 2, 3, 4, 5]
+        }
+      ],
+      "oneShotUntilMs": null,
+      "oneShotLabel": null,
+      "nowMs": 1700000000000,
+      "weekdayIso": 7,
+      "secOfDay": 72000,
+      "checkSingleSchedule": true,
+      "expectedSingleScheduleRemainingSec": null,
+      "expectedActive": false,
+      "expectedActiveUntilMs": null,
+      "expectedRemainingSec": 0,
+      "expectedMatchedScheduleNames": [],
+      "expectedOneshotActive": false,
+      "expectedOneshotLabel": null
+    },
+    {
+      "name": "cross-midnight evening active (22:30-01:30, Mon 23:00 -> 9000s)",
+      "schedules": [
+        {
+          "id": "night",
+          "name": "Ca đêm",
+          "enabled": true,
+          "startTime": "22:30",
+          "endTime": "01:30",
+          "daysOfWeek": [1]
+        }
+      ],
+      "oneShotUntilMs": null,
+      "oneShotLabel": null,
+      "nowMs": 1700000000000,
+      "weekdayIso": 1,
+      "secOfDay": 82800,
+      "checkSingleSchedule": true,
+      "expectedSingleScheduleRemainingSec": 9000,
+      "expectedActive": true,
+      "expectedActiveUntilMs": 1700009000000,
+      "expectedRemainingSec": 9000,
+      "expectedMatchedScheduleNames": ["Ca đêm"],
+      "expectedOneshotActive": false,
+      "expectedOneshotLabel": null
+    },
+    {
+      "name": "cross-midnight morning matching previous day (22:30-01:30 days [1], Tue 01:00 -> 1800s)",
+      "schedules": [
+        {
+          "id": "night",
+          "name": "Ca đêm",
+          "enabled": true,
+          "startTime": "22:30",
+          "endTime": "01:30",
+          "daysOfWeek": [1]
+        }
+      ],
+      "oneShotUntilMs": null,
+      "oneShotLabel": null,
+      "nowMs": 1700000000000,
+      "weekdayIso": 2,
+      "secOfDay": 3600,
+      "checkSingleSchedule": true,
+      "expectedSingleScheduleRemainingSec": 1800,
+      "expectedActive": true,
+      "expectedActiveUntilMs": 1700001800000,
+      "expectedRemainingSec": 1800,
+      "expectedMatchedScheduleNames": ["Ca đêm"],
+      "expectedOneshotActive": false,
+      "expectedOneshotLabel": null
+    },
+    {
+      "name": "cross-midnight morning NOT matching previous day (22:30-01:30 days [1], Wed 01:00 -> inactive)",
+      "schedules": [
+        {
+          "id": "night",
+          "name": "Ca đêm",
+          "enabled": true,
+          "startTime": "22:30",
+          "endTime": "01:30",
+          "daysOfWeek": [1]
+        }
+      ],
+      "oneShotUntilMs": null,
+      "oneShotLabel": null,
+      "nowMs": 1700000000000,
+      "weekdayIso": 3,
+      "secOfDay": 3600,
+      "checkSingleSchedule": true,
+      "expectedSingleScheduleRemainingSec": null,
+      "expectedActive": false,
+      "expectedActiveUntilMs": null,
+      "expectedRemainingSec": 0,
+      "expectedMatchedScheduleNames": [],
+      "expectedOneshotActive": false,
+      "expectedOneshotLabel": null
+    },
+    {
+      "name": "overlapping schedules + active one-shot union (19:00-21:00 + 20:30-21:30 + 1h one-shot at 19:30 -> 7200s)",
+      "schedules": [
+        {
+          "id": "s1",
+          "name": "Ca 1",
+          "enabled": true,
+          "startTime": "19:00",
+          "endTime": "21:00",
+          "daysOfWeek": [1]
+        },
+        {
+          "id": "s2",
+          "name": "Ca 2",
+          "enabled": true,
+          "startTime": "20:30",
+          "endTime": "21:30",
+          "daysOfWeek": [1]
+        }
+      ],
+      "oneShotUntilMs": 1700003600000,
+      "oneShotLabel": "Chép bài",
+      "nowMs": 1700000000000,
+      "weekdayIso": 1,
+      "secOfDay": 70200,
+      "checkSingleSchedule": false,
+      "expectedSingleScheduleRemainingSec": null,
+      "expectedActive": true,
+      "expectedActiveUntilMs": 1700007200000,
+      "expectedRemainingSec": 7200,
+      "expectedMatchedScheduleNames": ["Ca 1", "Ca 2"],
+      "expectedOneshotActive": true,
+      "expectedOneshotLabel": "Chép bài"
+    },
+    {
+      "name": "exact minute boundary at end (22:30-01:30 days [1], Tue 01:30 -> inactive)",
+      "schedules": [
+        {
+          "id": "night",
+          "name": "Ca đêm",
+          "enabled": true,
+          "startTime": "22:30",
+          "endTime": "01:30",
+          "daysOfWeek": [1]
+        }
+      ],
+      "oneShotUntilMs": null,
+      "oneShotLabel": null,
+      "nowMs": 1700000000000,
+      "weekdayIso": 2,
+      "secOfDay": 5400,
+      "checkSingleSchedule": true,
+      "expectedSingleScheduleRemainingSec": null,
+      "expectedActive": false,
+      "expectedActiveUntilMs": null,
+      "expectedRemainingSec": 0,
+      "expectedMatchedScheduleNames": [],
+      "expectedOneshotActive": false,
+      "expectedOneshotLabel": null
+    }
+  ],
+  "idleTimelineVectors": [
+    {
+      "name": "monitor-off only 15m",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "sleepToShutdownSupported": false,
+      "expectedMonitorOffAtMin": 15,
+      "expectedSleepAtMin": null,
+      "expectedShutdownAtMin": null,
+      "expectedRelativeSummaryVi": "Tắt màn hình sau 15 phút"
+    },
+    {
+      "name": "7m -> skip sleep -> +30m shutdown = 37m (S3 supported = true)",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 7,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 30
+      },
+      "sleepToShutdownSupported": true,
+      "expectedMonitorOffAtMin": 7,
+      "expectedSleepAtMin": null,
+      "expectedShutdownAtMin": 37,
+      "expectedRelativeSummaryVi": "Tắt màn hình sau 7 phút → Tắt máy sau +30 phút (tổng 37 phút)"
+    },
+    {
+      "name": "7m -> skip sleep -> +30m shutdown = 37m (S0ix supported = false, skip-sleep still valid)",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 7,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 30
+      },
+      "sleepToShutdownSupported": false,
+      "expectedMonitorOffAtMin": 7,
+      "expectedSleepAtMin": null,
+      "expectedShutdownAtMin": 37,
+      "expectedRelativeSummaryVi": "Tắt màn hình sau 7 phút → Tắt máy sau +30 phút (tổng 37 phút)"
+    },
+    {
+      "name": "10m -> +20m sleep -> +30m shutdown = 60m (S3 wake scheduler supported = true)",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 10,
+        "sleepEnabled": true,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 30
+      },
+      "sleepToShutdownSupported": true,
+      "expectedMonitorOffAtMin": 10,
+      "expectedSleepAtMin": 30,
+      "expectedShutdownAtMin": 60,
+      "expectedRelativeSummaryVi": "Tắt màn hình sau 10 phút → Ngủ sau +20 phút (tổng 30 phút) → Tắt máy sau +30 phút (tổng 60 phút)"
+    },
+    {
+      "name": "10m -> +20m sleep -> +30m shutdown blocked on S0ix (supported = false -> shutdownAtMin: null)",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 10,
+        "sleepEnabled": true,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 30
+      },
+      "sleepToShutdownSupported": false,
+      "expectedMonitorOffAtMin": 10,
+      "expectedSleepAtMin": 30,
+      "expectedShutdownAtMin": null,
+      "expectedRelativeSummaryVi": "Tắt màn hình sau 10 phút → Ngủ sau +20 phút (tổng 30 phút) → Không thể bật Ngủ → Tắt máy trên máy này (hãy tắt Ngủ để dùng Bỏ qua Ngủ → Tắt máy)"
+    },
+    {
+      "name": "counterexample (d): 10m -> +15m sleep -> +45m shutdown blocked without active wake scheduler",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 10,
+        "sleepEnabled": true,
+        "sleepAfterMin": 15,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 45
+      },
+      "sleepToShutdownSupported": false,
+      "expectedMonitorOffAtMin": 10,
+      "expectedSleepAtMin": 25,
+      "expectedShutdownAtMin": null,
+      "expectedRelativeSummaryVi": "Tắt màn hình sau 10 phút → Ngủ sau +15 phút (tổng 25 phút) → Không thể bật Ngủ → Tắt máy trên máy này (hãy tắt Ngủ để dùng Bỏ qua Ngủ → Tắt máy)"
+    },
+    {
+      "name": "monitor-off disabled + sleep 20m -> monitorOffAtMin: null, sleepAtMin: 20",
+      "profile": {
+        "monitorOffEnabled": false,
+        "monitorOffMin": 15,
+        "sleepEnabled": true,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "sleepToShutdownSupported": false,
+      "expectedMonitorOffAtMin": null,
+      "expectedSleepAtMin": 20,
+      "expectedShutdownAtMin": null,
+      "expectedRelativeSummaryVi": "Ngủ sau 20 phút"
+    },
+    {
+      "name": "clamping extreme inputs (0 -> 1, 2000 -> 1440)",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 0,
+        "sleepEnabled": true,
+        "sleepAfterMin": 2000,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 2000
+      },
+      "sleepToShutdownSupported": true,
+      "expectedMonitorOffAtMin": 1,
+      "expectedSleepAtMin": 1441,
+      "expectedShutdownAtMin": 2881,
+      "expectedRelativeSummaryVi": "Tắt màn hình sau 1 phút → Ngủ sau +1440 phút (tổng 1441 phút) → Tắt máy sau +1440 phút (tổng 2881 phút)"
+    }
+  ],
+  "idleSafetyDominanceVectors": [
+    {
+      "name": "game AFK + Blender Render active -> allowMonitorOff=true, allowSleep=false, allowShutdown=false, freezeBlocked=[\"blender\"]",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 10,
+        "sleepEnabled": true,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [],
+      "mediaActivity": [],
+      "presentationModeActive": false,
+      "foregroundAppKey": "valorant",
+      "apps": [
+        {
+          "appKey": "valorant",
+          "name": "VALORANT",
+          "exeName": "VALORANT-Win64-Shipping.exe",
+          "exePath": "",
+          "watts": 45.0,
+          "cpuWatts": 15.0,
+          "gpuWatts": 30.0,
+          "cpuPct": 22.0,
+          "gpuPct": 35.0,
+          "ramMb": 4200.0,
+          "isForeground": true,
+          "windowTitle": "VALORANT",
+          "category": "game"
+        },
+        {
+          "appKey": "blender",
+          "name": "Blender",
+          "exeName": "blender.exe",
+          "exePath": "",
+          "watts": 85.0,
+          "cpuWatts": 35.0,
+          "gpuWatts": 50.0,
+          "cpuPct": 48.0,
+          "gpuPct": 72.0,
+          "ramMb": 6400.0,
+          "isForeground": false,
+          "windowTitle": "Blender",
+          "category": "creative"
+        }
+      ],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "Hỗ trợ S3 RTC wake"
+      },
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": false,
+      "expectedAllowShutdown": false,
+      "expectedFreezeBlockedAppKeys": ["blender"],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": ["render_workload", "unsaved_work"]
+    },
+    {
+      "name": "Opera GX visible muted GSMTC video -> allowMonitorOff=false",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [
+        {
+          "appKey": "operagx",
+          "name": "Opera GX",
+          "exeHint": "opera.exe",
+          "enabled": true,
+          "allowAudio": true,
+          "allowVideo": true,
+          "allowPresentation": true
+        }
+      ],
+      "mediaActivity": [
+        {
+          "appKey": "operagx",
+          "name": "Opera GX",
+          "audioActive": true,
+          "audioPeak": 0.15,
+          "audioMuted": true,
+          "gsmtcPlaying": true,
+          "gsmtcIsVideo": true,
+          "windowVisible": true,
+          "isPresentationWindow": false,
+          "videoDecodePct": 0.0,
+          "videoDecodeAttributed": true
+        }
+      ],
+      "presentationModeActive": false,
+      "foregroundAppKey": "operagx",
+      "apps": [],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "OK"
+      },
+      "expectedAllowMonitorOff": false,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": ["media_video"],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "Opera GX minimized muted video -> allowMonitorOff=true",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [
+        {
+          "appKey": "operagx",
+          "name": "Opera GX",
+          "exeHint": "opera.exe",
+          "enabled": true,
+          "allowAudio": true,
+          "allowVideo": true,
+          "allowPresentation": true
+        }
+      ],
+      "mediaActivity": [
+        {
+          "appKey": "operagx",
+          "name": "Opera GX",
+          "audioActive": true,
+          "audioPeak": 0.15,
+          "audioMuted": true,
+          "gsmtcPlaying": true,
+          "gsmtcIsVideo": true,
+          "windowVisible": false,
+          "isPresentationWindow": false,
+          "videoDecodePct": 12.0,
+          "videoDecodeAttributed": true
+        }
+      ],
+      "presentationModeActive": false,
+      "foregroundAppKey": "explorer",
+      "apps": [],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "OK"
+      },
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "Spotify minimized playing unmuted audio -> allowMonitorOff=false",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [
+        {
+          "appKey": "spotify",
+          "name": "Spotify",
+          "exeHint": "Spotify.exe",
+          "enabled": true,
+          "allowAudio": true,
+          "allowVideo": false,
+          "allowPresentation": false
+        }
+      ],
+      "mediaActivity": [
+        {
+          "appKey": "spotify",
+          "name": "Spotify",
+          "audioActive": true,
+          "audioPeak": 0.25,
+          "audioMuted": false,
+          "gsmtcPlaying": true,
+          "gsmtcIsVideo": false,
+          "windowVisible": false,
+          "isPresentationWindow": false,
+          "videoDecodePct": 0.0,
+          "videoDecodeAttributed": true
+        }
+      ],
+      "presentationModeActive": false,
+      "foregroundAppKey": "explorer",
+      "apps": [],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "OK"
+      },
+      "expectedAllowMonitorOff": false,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": ["media_audio"],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "manual monitor-off latched while schedule + Spotify audio active -> allowMonitorOff=true",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": true,
+        "activeUntilMs": 1700003600000,
+        "remainingSec": 3600,
+        "matchedScheduleNames": ["Học tối"],
+        "oneshotActive": true,
+        "oneshotLabel": "Giữ sáng 1 giờ"
+      },
+      "keepAwakeApps": [
+        {
+          "appKey": "spotify",
+          "name": "Spotify",
+          "exeHint": "Spotify.exe",
+          "enabled": true,
+          "allowAudio": true,
+          "allowVideo": true,
+          "allowPresentation": true
+        }
+      ],
+      "mediaActivity": [
+        {
+          "appKey": "spotify",
+          "name": "Spotify",
+          "audioActive": true,
+          "audioPeak": 0.25,
+          "audioMuted": false,
+          "gsmtcPlaying": true,
+          "gsmtcIsVideo": false,
+          "windowVisible": false,
+          "isPresentationWindow": false,
+          "videoDecodePct": 0.0,
+          "videoDecodeAttributed": true
+        }
+      ],
+      "presentationModeActive": true,
+      "foregroundAppKey": "powerpnt",
+      "apps": [],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": true,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "OK"
+      },
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "unsaved work (vscode) with protectUnsavedWork=true -> allowMonitorOff=true, allowSleep=true, allowShutdown=false",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": true,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [],
+      "mediaActivity": [],
+      "presentationModeActive": false,
+      "foregroundAppKey": "vscode",
+      "apps": [
+        {
+          "appKey": "vscode",
+          "name": "Visual Studio Code",
+          "exeName": "Code.exe",
+          "exePath": "",
+          "watts": 3.5,
+          "cpuWatts": 2.5,
+          "gpuWatts": 1.0,
+          "cpuPct": 2.0,
+          "gpuPct": 0.5,
+          "ramMb": 1200.0,
+          "isForeground": true,
+          "windowTitle": "idlePolicy.ts - Visual Studio Code",
+          "category": "dev"
+        }
+      ],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "OK"
+      },
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": false,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": ["unsaved_work"]
+    },
+    {
+      "name": "counterexample (a): selected Opera GX idle with unattributed videoDecodePct=25 while unselected VLC decodes 30% -> allowMonitorOff=true",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [
+        {
+          "appKey": "operagx",
+          "name": "Opera GX",
+          "exeHint": "opera.exe",
+          "enabled": true,
+          "allowAudio": true,
+          "allowVideo": true,
+          "allowPresentation": true
+        }
+      ],
+      "mediaActivity": [
+        {
+          "appKey": "operagx",
+          "name": "Opera GX",
+          "audioActive": false,
+          "audioPeak": 0.0,
+          "audioMuted": false,
+          "gsmtcPlaying": false,
+          "gsmtcIsVideo": false,
+          "windowVisible": true,
+          "isPresentationWindow": false,
+          "videoDecodePct": 25.0,
+          "videoDecodeAttributed": false
+        },
+        {
+          "appKey": "vlc",
+          "name": "VLC media player",
+          "audioActive": false,
+          "audioPeak": 0.0,
+          "audioMuted": true,
+          "gsmtcPlaying": true,
+          "gsmtcIsVideo": true,
+          "windowVisible": true,
+          "isPresentationWindow": false,
+          "videoDecodePct": 30.0,
+          "videoDecodeAttributed": true
+        }
+      ],
+      "presentationModeActive": false,
+      "foregroundAppKey": "operagx",
+      "apps": [],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "OK"
+      },
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "counterexample (b): selected Chrome static F11 fullscreen (isPresentationWindow=false, presentationModeActive=false) -> allowMonitorOff=true",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [
+        {
+          "appKey": "chrome",
+          "name": "Google Chrome",
+          "exeHint": "chrome.exe",
+          "enabled": true,
+          "allowAudio": true,
+          "allowVideo": true,
+          "allowPresentation": true
+        }
+      ],
+      "mediaActivity": [
+        {
+          "appKey": "chrome",
+          "name": "Google Chrome",
+          "audioActive": false,
+          "audioPeak": 0.0,
+          "audioMuted": false,
+          "gsmtcPlaying": false,
+          "gsmtcIsVideo": false,
+          "windowVisible": true,
+          "isPresentationWindow": false,
+          "videoDecodePct": 0.0,
+          "videoDecodeAttributed": true
+        }
+      ],
+      "presentationModeActive": false,
+      "foregroundAppKey": "chrome",
+      "apps": [],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "OK"
+      },
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "counterexample (c): genuine per-PID attributed video decode on selected Opera GX (12%, attributed=true) -> allowMonitorOff=false",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 15,
+        "sleepEnabled": false,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": false,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [
+        {
+          "appKey": "operagx",
+          "name": "Opera GX",
+          "exeHint": "opera.exe",
+          "enabled": true,
+          "allowAudio": true,
+          "allowVideo": true,
+          "allowPresentation": true
+        }
+      ],
+      "mediaActivity": [
+        {
+          "appKey": "operagx",
+          "name": "Opera GX",
+          "audioActive": false,
+          "audioPeak": 0.0,
+          "audioMuted": true,
+          "gsmtcPlaying": false,
+          "gsmtcIsVideo": false,
+          "windowVisible": true,
+          "isPresentationWindow": false,
+          "videoDecodePct": 12.0,
+          "videoDecodeAttributed": true
+        }
+      ],
+      "presentationModeActive": false,
+      "foregroundAppKey": "operagx",
+      "apps": [],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": true,
+        "code": "supported_s3_rtc",
+        "reasonVi": "OK"
+      },
+      "expectedAllowMonitorOff": false,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": ["media_video"],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "counterexample (d): Sleep->Shutdown unsupported when wake scheduler unavailable (supported=false) -> allowShutdown=false",
+      "profile": {
+        "monitorOffEnabled": true,
+        "monitorOffMin": 10,
+        "sleepEnabled": true,
+        "sleepAfterMin": 20,
+        "shutdownEnabled": true,
+        "shutdownAfterMin": 30
+      },
+      "keepAwakeWindow": {
+        "active": false,
+        "activeUntilMs": null,
+        "remainingSec": 0,
+        "matchedScheduleNames": [],
+        "oneshotActive": false,
+        "oneshotLabel": null
+      },
+      "keepAwakeApps": [],
+      "mediaActivity": [],
+      "presentationModeActive": false,
+      "foregroundAppKey": "explorer",
+      "apps": [],
+      "gpuVideoEncodePct": 0.0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {
+        "supported": false,
+        "code": "unsupported_no_wake_scheduler",
+        "reasonVi": "Chưa có bộ lập lịch đánh thức phần cứng (wake timer) đang hoạt động cho chuỗi Ngủ → Tắt máy."
+      },
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": false,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": ["capability"]
+    },
+    {
+      "name": "Idle generic Python with the ambiguous-job switch off",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [],
+      "mediaActivity": [],
+      "presentationModeActive": false,
+      "foregroundAppKey": "opera",
+      "apps": [{"appKey":"python","name":"python","exeName":"python.exe","exePath":"","watts":0,"cpuWatts":0,"gpuWatts":0,"cpuPct":0,"gpuPct":0,"ramMb":30,"isForeground":false,"windowTitle":"","category":"dev"}],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": ["python"],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "Idle generic Python with the ambiguous-job switch on",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [],
+      "mediaActivity": [],
+      "presentationModeActive": false,
+      "foregroundAppKey": "opera",
+      "apps": [{"appKey":"python","name":"python","exeName":"python.exe","exePath":"","watts":0,"cpuWatts":0,"gpuWatts":0,"cpuPct":0,"gpuPct":0,"ramMb":30,"isForeground":false,"windowTitle":"","category":"dev"}],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": false,
+      "expectedAllowShutdown": false,
+      "expectedFreezeBlockedAppKeys": ["python"],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": ["ambiguous_workload"]
+    },
+    {
+      "name": "Idle design editor only blocks shutdown for potential unsaved work",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [],
+      "mediaActivity": [],
+      "presentationModeActive": false,
+      "foregroundAppKey": "opera",
+      "apps": [{"appKey":"figma","name":"figma","exeName":"figma.exe","exePath":"","watts":0,"cpuWatts":0,"gpuWatts":0,"cpuPct":0,"gpuPct":0,"ramMb":30,"isForeground":false,"windowTitle":"","category":"creative"}],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": true,
+      "blockOnAmbiguousWorkload": true,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": false,
+      "expectedFreezeBlockedAppKeys": ["figma"],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": ["unsaved_work"]
+    },
+    {
+      "name": "Unknown progress in a dedicated FFmpeg job remains protected with the switch off",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [],
+      "mediaActivity": [],
+      "presentationModeActive": false,
+      "foregroundAppKey": "opera",
+      "apps": [{"appKey":"ffmpeg","name":"ffmpeg","exeName":"ffmpeg.exe","exePath":"","watts":0,"cpuWatts":0,"gpuWatts":0,"cpuPct":0,"gpuPct":0,"ramMb":30,"isForeground":false,"windowTitle":"","category":"creative"}],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": false,
+      "expectedAllowShutdown": false,
+      "expectedFreezeBlockedAppKeys": ["ffmpeg"],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": ["ambiguous_workload"]
+    },
+    {
+      "name": "Active Blender remains protected with the switch off",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [],
+      "mediaActivity": [],
+      "presentationModeActive": false,
+      "foregroundAppKey": "opera",
+      "apps": [{"appKey":"blender","name":"blender","exeName":"blender.exe","exePath":"","watts":0,"cpuWatts":0,"gpuWatts":0,"cpuPct":30,"gpuPct":0,"ramMb":30,"isForeground":false,"windowTitle":"","category":"creative"}],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": false,
+      "expectedAllowShutdown": false,
+      "expectedFreezeBlockedAppKeys": ["blender"],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": ["render_workload"]
+    },
+    {
+      "name": "Global presentation and an advancing untyped browser session with unrelated decode are insufficient",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [{"appKey":"opera","name":"opera","exeHint":"","enabled":true,"allowAudio":false,"allowVideo":true,"allowPresentation":true}],
+      "mediaActivity": [{"appKey":"opera","name":"opera","audioActive":false,"audioPeak":0,"audioMuted":true,"gsmtcPlaying":true,"gsmtcIsVideo":false,"windowVisible":true,"isPresentationWindow":false,"videoDecodePct":25,"videoDecodeAttributed":false},{"appKey":"vlc","name":"vlc","audioActive":false,"audioPeak":0,"audioMuted":true,"gsmtcPlaying":true,"gsmtcIsVideo":true,"windowVisible":true,"isPresentationWindow":false,"videoDecodePct":45,"videoDecodeAttributed":true}],
+      "presentationModeActive": true,
+      "foregroundAppKey": "opera",
+      "apps": [],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "App-matched confirmed video holds for a visible selected browser",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [{"appKey":"opera","name":"opera","exeHint":"","enabled":true,"allowAudio":false,"allowVideo":true,"allowPresentation":true}],
+      "mediaActivity": [{"appKey":"opera","name":"opera","audioActive":false,"audioPeak":0,"audioMuted":true,"gsmtcPlaying":true,"gsmtcIsVideo":true,"windowVisible":true,"isPresentationWindow":false,"videoDecodePct":0,"videoDecodeAttributed":false}],
+      "presentationModeActive": true,
+      "foregroundAppKey": "opera",
+      "apps": [],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": false,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": ["media_video"],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "App-matched paused video does not hold the display",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [{"appKey":"opera","name":"opera","exeHint":"","enabled":true,"allowAudio":false,"allowVideo":true,"allowPresentation":true}],
+      "mediaActivity": [{"appKey":"opera","name":"opera","audioActive":false,"audioPeak":0,"audioMuted":true,"gsmtcPlaying":false,"gsmtcIsVideo":true,"windowVisible":true,"isPresentationWindow":false,"videoDecodePct":0,"videoDecodeAttributed":false}],
+      "presentationModeActive": true,
+      "foregroundAppKey": "opera",
+      "apps": [],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "App-matched video decode works independently of an untyped GSMTC session",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [{"appKey":"opera","name":"opera","exeHint":"","enabled":true,"allowAudio":false,"allowVideo":true,"allowPresentation":true}],
+      "mediaActivity": [{"appKey":"opera","name":"opera","audioActive":false,"audioPeak":0,"audioMuted":true,"gsmtcPlaying":true,"gsmtcIsVideo":false,"windowVisible":true,"isPresentationWindow":false,"videoDecodePct":7,"videoDecodeAttributed":true}],
+      "presentationModeActive": true,
+      "foregroundAppKey": "opera",
+      "apps": [],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": false,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": ["media_video"],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "A visible verified slideshow may hold the display",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [],
+      "mediaActivity": [{"appKey":"powerpnt","name":"powerpnt","audioActive":false,"audioPeak":0,"audioMuted":true,"gsmtcPlaying":false,"gsmtcIsVideo":false,"windowVisible":true,"isPresentationWindow":true,"videoDecodePct":0,"videoDecodeAttributed":false}],
+      "presentationModeActive": false,
+      "foregroundAppKey": "powerpnt",
+      "apps": [],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": false,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": ["presentation"],
+      "expectedSystemBlockerKinds": []
+    },
+    {
+      "name": "An explicit disabled slideshow rule suppresses automatic detection",
+      "profile": {"monitorOffEnabled":true,"monitorOffMin":10,"sleepEnabled":false,"sleepAfterMin":20,"shutdownEnabled":true,"shutdownAfterMin":30},
+      "keepAwakeWindow": {"active":false,"activeUntilMs":null,"remainingSec":0,"matchedScheduleNames":[],"oneshotActive":false,"oneshotLabel":null},
+      "keepAwakeApps": [{"appKey":"powerpnt","name":"powerpnt","exeHint":"","enabled":false,"allowAudio":false,"allowVideo":true,"allowPresentation":true}],
+      "mediaActivity": [{"appKey":"powerpnt","name":"powerpnt","audioActive":false,"audioPeak":0,"audioMuted":true,"gsmtcPlaying":false,"gsmtcIsVideo":false,"windowVisible":true,"isPresentationWindow":true,"videoDecodePct":0,"videoDecodeAttributed":false}],
+      "presentationModeActive": true,
+      "foregroundAppKey": "powerpnt",
+      "apps": [],
+      "gpuVideoEncodePct": 0,
+      "protectUnsavedWork": false,
+      "blockOnAmbiguousWorkload": false,
+      "unsavedWorkAppKeys": [],
+      "ambiguousWorkloadActive": false,
+      "ambiguousWorkloadLabel": null,
+      "ambiguousWorkloadKeys": [],
+      "manualMonitorOffLatched": false,
+      "sleepToShutdownCapability": {"supported":false,"code":"unsupported_no_wake_scheduler","reasonVi":"No wake scheduler."},
+      "expectedAllowMonitorOff": true,
+      "expectedAllowSleep": true,
+      "expectedAllowShutdown": true,
+      "expectedFreezeBlockedAppKeys": [],
+      "expectedDisplayBlockerKinds": [],
+      "expectedSystemBlockerKinds": []
+    }
+  ]
+}

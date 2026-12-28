@@ -346,6 +346,7 @@ mod tests {
             discharge_watts: Some(18.5),
             charge_watts: None,
             system_input_watts: None,
+            remaining_wh: None,
         });
 
         let payload = build_heartbeat_payload(&snap, &AppSettings::default());

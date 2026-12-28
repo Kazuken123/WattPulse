@@ -94,13 +94,18 @@ fn merge_stats(prev: Option<&WorkloadBucketStats>, sample: TelemetryPoint) -> Wo
     }
 }
 
+const MAX_SANE_OBSERVED_WALL_WATTS: f64 = 2500.0;
+
 pub fn observe_baseline_sample(
     profile: &mut BaselineProfileState,
     bucket_id: &str,
     app_key: Option<&str>,
     sample: TelemetryPoint,
 ) {
-    if !sample.wall_watts.is_finite() || sample.wall_watts < 20.0 {
+    if !sample.wall_watts.is_finite()
+        || sample.wall_watts < 20.0
+        || sample.wall_watts > MAX_SANE_OBSERVED_WALL_WATTS
+    {
         return;
     }
     let merged = merge_stats(profile.buckets.get(bucket_id), sample);
@@ -132,7 +137,10 @@ pub fn observe_setup_sample(
     bucket_id: &str,
     sample: TelemetryPoint,
 ) {
-    if !sample.wall_watts.is_finite() || sample.wall_watts < 20.0 {
+    if !sample.wall_watts.is_finite()
+        || sample.wall_watts < 20.0
+        || sample.wall_watts > MAX_SANE_OBSERVED_WALL_WATTS
+    {
         return;
     }
     let merged = merge_stats(profile.setup_buckets.get(bucket_id), sample);
@@ -257,6 +265,11 @@ pub fn evaluate_tick_savings(input: &SavingsEvalInput<'_>) -> TickSavingsEvaluat
         comp_mode_hz_w += (input.cpu_watts.max(0.0) * cpu_factor) / eff;
     }
 
+    let is_load_comparable = |r: &WorkloadBucketStats| {
+        (input.gpu_util_pct - r.avg_gpu_util).abs() <= 25.0
+            && (input.cpu_util_pct - r.avg_cpu_util).abs() <= 30.0
+    };
+
     let app_ref = input
         .foreground_app_key
         .and_then(|ak| {
@@ -266,13 +279,13 @@ pub fn evaluate_tick_savings(input: &SavingsEvalInput<'_>) -> TickSavingsEvaluat
                 input.profile.app_buckets.get(&format!("{ak}|{bucket_id}"))
             }
         })
-        .filter(|s| s.samples >= MIN_CALIBRATED_SAMPLES);
+        .filter(|s| s.samples >= MIN_CALIBRATED_SAMPLES && is_load_comparable(s));
 
     let global_ref = input
         .profile
         .buckets
         .get(bucket_id)
-        .filter(|s| s.samples >= MIN_CALIBRATED_SAMPLES);
+        .filter(|s| s.samples >= MIN_CALIBRATED_SAMPLES && is_load_comparable(s));
 
     let (chosen_ref, cal_source) = if let Some(r) = app_ref {
         (Some(r), "app-bucket-calibrated")
@@ -294,20 +307,93 @@ pub fn evaluate_tick_savings(input: &SavingsEvalInput<'_>) -> TickSavingsEvaluat
         saved_total = empirical_delta.clamp(direct_floor, physical_ceiling);
     }
 
-    let mon_off_w = saved_total.min(raw_mon_off_w);
-    let rem = (saved_total - mon_off_w).max(0.0);
-    let app_w = rem.min(raw_app_w);
-    let mode_w = (rem - app_w).max(0.0);
-
     let r1 = |v: f64| (v * 10.0).round() / 10.0;
+    let saved_total_r = r1(saved_total);
+    let mon_off_r = saved_total_r.min(r1(saved_total.min(raw_mon_off_w)));
+    let rem_r = r1(saved_total_r - mon_off_r).max(0.0);
+    let app_r = rem_r.min(r1((saved_total - raw_mon_off_w).max(0.0).min(raw_app_w)));
+    let mode_r = r1(rem_r - app_r).max(0.0);
+
     TickSavingsEvaluation {
         bucket_id: bucket_id.into(),
         bucket_label: bucket_label.into(),
         calibration_source: cal_source.into(),
         baseline_wall_watts: r1(input.actual_wall_watts + saved_total),
-        saved_watts_total: r1(saved_total),
-        mode_and_hz_watts: r1(mode_w),
-        app_mitigation_watts: r1(app_w),
-        monitor_off_watts: r1(mon_off_w),
+        saved_watts_total: saved_total_r,
+        mode_and_hz_watts: mode_r,
+        app_mitigation_watts: app_r,
+        monitor_off_watts: mon_off_r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_insane_wall_watts_spikes_in_baseline_observation() {
+        let mut profile = BaselineProfileState::default();
+        observe_baseline_sample(
+            &mut profile,
+            "game-heavy",
+            Some("zenless-zone-zero"),
+            TelemetryPoint {
+                wall_watts: 1_636_723.6,
+                cpu_watts: 40.0,
+                gpu_watts: 1_422_000.0,
+                display_watts: 48.0,
+                cpu_util_pct: 25.0,
+                gpu_util_pct: 95.0,
+                ts: 1000,
+            },
+        );
+        assert!(profile.buckets.is_empty());
+        assert!(profile.app_buckets.is_empty());
+    }
+
+    #[test]
+    fn cpu_compile_does_not_claim_phantom_savings_against_gpu_game_baseline() {
+        let mut profile = BaselineProfileState::default();
+        for i in 0..10 {
+            observe_baseline_sample(
+                &mut profile,
+                "game-heavy",
+                None,
+                TelemetryPoint {
+                    wall_watts: 275.0,
+                    cpu_watts: 35.0,
+                    gpu_watts: 140.0,
+                    display_watts: 48.0,
+                    cpu_util_pct: 21.0,
+                    gpu_util_pct: 97.0,
+                    ts: 1000 + i * 1000,
+                },
+            );
+        }
+        // CPU-bound rustc compile (88% CPU, 12% GPU, 172W wall) in Balanced plan
+        let res = evaluate_tick_savings(&SavingsEvalInput {
+            actual_wall_watts: 172.0,
+            cpu_watts: 65.0,
+            display_watts: 48.0,
+            cpu_util_pct: 88.0,
+            gpu_util_pct: 12.0,
+            user_active: true,
+            foreground_app_key: Some("antigravity"),
+            psu_efficiency: 0.88,
+            effective_mode: "balanced",
+            active_power_plan: "balanced",
+            current_refresh_hz: 180,
+            max_refresh_hz: 180,
+            monitor_off_by_saver: false,
+            expected_monitor_on_watts: 48.0,
+            mitigated_apps: &[],
+            profile: &profile,
+        });
+        assert_eq!(res.calibration_source, "sensor-component");
+        assert!(
+            res.saved_watts_total < 10.0,
+            "CPU compile must not claim ~68W phantom savings from GPU baseline, got {:.1}W",
+            res.saved_watts_total
+        );
     }
 }

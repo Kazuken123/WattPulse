@@ -134,13 +134,21 @@ function mergeStats(prev: WorkloadBucketStats | undefined, sample: TelemetryPoin
  * Records a real unoptimized baseline tick (Tự do / 180Hz / monitor ON / no mitigated apps)
  * into both global workload-bucket stats and per-(appKey|bucket) stats.
  */
+const MAX_SANE_OBSERVED_WALL_WATTS = 2500;
+
 export function observeBaselineSample(
   profile: BaselineProfileState,
   bucketId: WorkloadBucketId,
   appKey: string | undefined,
   sample: TelemetryPoint
 ): void {
-  if (!Number.isFinite(sample.wallWatts) || sample.wallWatts < 20) return;
+  if (
+    !Number.isFinite(sample.wallWatts) ||
+    sample.wallWatts < 20 ||
+    sample.wallWatts > MAX_SANE_OBSERVED_WALL_WATTS
+  ) {
+    return;
+  }
 
   profile.buckets[bucketId] = mergeStats(profile.buckets[bucketId], sample);
 
@@ -167,11 +175,18 @@ export function observeSetupSample(
   bucketId: WorkloadBucketId,
   sample: TelemetryPoint
 ): void {
-  if (!Number.isFinite(sample.wallWatts) || sample.wallWatts < 20) return;
+  if (
+    !Number.isFinite(sample.wallWatts) ||
+    sample.wallWatts < 20 ||
+    sample.wallWatts > MAX_SANE_OBSERVED_WALL_WATTS
+  ) {
+    return;
+  }
   profile.setupBuckets[bucketId] = mergeStats(profile.setupBuckets[bucketId], sample);
 }
 
 function monitorHzFactor(hz: number): number {
+  if (hz >= 240) return 1.24;
   if (hz >= 165) return 1.18;
   if (hz >= 120) return 1.1;
   return 1.0;
@@ -257,7 +272,7 @@ export function evaluateTickSavings(params: {
 
   // 2. Direct physical savings from AFK Auto-Monitor-Off
   const rawMonitorOffW = monitorOffBySaver
-    ? Math.max(0, (expectedMonitorOnWatts > 5 ? expectedMonitorOnWatts : 52) - displayWatts)
+    ? Math.max(0, (expectedMonitorOnWatts > 5 ? expectedMonitorOnWatts : 45) - displayWatts)
     : 0;
 
   // 3. Check whether Power Mode / Refresh Rate lever is actively reducing draw right now
@@ -308,14 +323,18 @@ export function evaluateTickSavings(params: {
   }
 
   // 5. Check for real empirical Freedom/180Hz baseline in the EXACT same (appKey|bucket) or workload bucket!
+  // Only compare empirically when actual GPU/CPU load is genuinely comparable to the baseline bucket
+  // (prevents a 12%-GPU CPU build from claiming phantom savings against a 97%-GPU game baseline).
+  const isLoadComparable = (r: WorkloadBucketStats) =>
+    Math.abs(gpuUtilPct - r.avgGpuUtil) <= 25 && Math.abs(cpuUtilPct - r.avgCpuUtil) <= 30;
   const appBucketKey = foregroundAppKey ? `${foregroundAppKey}|${bucketId}` : '';
   const appRef = appBucketKey ? profile.appBuckets[appBucketKey] : undefined;
   const globalRef = profile.buckets[bucketId];
 
   const chosenRef =
-    appRef && appRef.samples >= MIN_CALIBRATED_SAMPLES
+    appRef && appRef.samples >= MIN_CALIBRATED_SAMPLES && isLoadComparable(appRef)
       ? { ref: appRef, source: 'app-bucket-calibrated' as const }
-      : globalRef && globalRef.samples >= MIN_CALIBRATED_SAMPLES
+      : globalRef && globalRef.samples >= MIN_CALIBRATED_SAMPLES && isLoadComparable(globalRef)
         ? { ref: globalRef, source: 'bucket-calibrated' as const }
         : null;
 
@@ -351,20 +370,22 @@ export function evaluateTickSavings(params: {
   }
 
   // 6. Clean non-overlapping decomposition across the 3 levers so parts always sum to savedWattsTotal
-  const monitorOffWatts = Math.min(savedWattsTotal, rawMonitorOffW);
-  const remAfterMon = Math.max(0, savedWattsTotal - monitorOffWatts);
-  const appMitigationWatts = Math.min(remAfterMon, rawAppMitigationW);
-  const modeAndHzWatts = Math.max(0, remAfterMon - appMitigationWatts);
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const savedTotalR = r1(savedWattsTotal);
+  const monOffR = Math.min(savedTotalR, r1(Math.min(savedWattsTotal, rawMonitorOffW)));
+  const remAfterMonR = Math.max(0, r1(savedTotalR - monOffR));
+  const appMitR = Math.min(remAfterMonR, r1(Math.min(Math.max(0, savedWattsTotal - rawMonitorOffW), rawAppMitigationW)));
+  const modeHzR = Math.max(0, r1(remAfterMonR - appMitR));
 
   return {
     bucketId,
     bucketLabel,
     calibrationSource,
-    baselineWallWatts: Math.round((actualWallWatts + savedWattsTotal) * 10) / 10,
-    savedWattsTotal: Math.round(savedWattsTotal * 10) / 10,
-    modeAndHzWatts: Math.round(modeAndHzWatts * 10) / 10,
-    appMitigationWatts: Math.round(appMitigationWatts * 10) / 10,
-    monitorOffWatts: Math.round(monitorOffWatts * 10) / 10,
+    baselineWallWatts: r1(actualWallWatts + savedWattsTotal),
+    savedWattsTotal: savedTotalR,
+    modeAndHzWatts: modeHzR,
+    appMitigationWatts: appMitR,
+    monitorOffWatts: monOffR,
   };
 }
 
@@ -419,6 +440,11 @@ export function computeHistoricalBeforeAfter(
     : validDays;
 
   const avgWattsOf = (list: DayRecord[]) => {
+    const totalKwh = list.reduce((a, d) => a + d.kwh, 0);
+    const totalActiveSec = list.reduce((a, d) => a + d.activeSec, 0);
+    if (totalActiveSec > 0 && totalKwh > 0) {
+      return (totalKwh * 3_600_000) / totalActiveSec;
+    }
     const sumW = list.reduce((a, d) => a + d.sumWatts, 0);
     const sumSamples = list.reduce((a, d) => a + d.samples, 0);
     return sumSamples > 0 ? sumW / sumSamples : 0;

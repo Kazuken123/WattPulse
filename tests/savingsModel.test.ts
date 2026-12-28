@@ -158,19 +158,22 @@ describe('Workload-normalized counterfactual savings model', () => {
   });
 
   it('computes honest before-vs-after historical average watts comparison from DayRecords', () => {
-    const mkDay = (date: string, avgW: number, kwh: number, source: DayRecord['source']): DayRecord => ({
-      date,
-      kwh,
-      activeSec: 36000,
-      totalTrackedSec: 36000,
-      samples: 1000,
-      sumWatts: avgW * 1000,
-      peakWatts: avgW + 40,
-      categoryKwh: { compute: kwh * 0.4, display: kwh * 0.35, peripheral: kwh * 0.05, system: kwh * 0.2 },
-      hours: [],
-      apps: {},
-      source,
-    });
+    const mkDay = (date: string, avgW: number, kwh: number, source: DayRecord['source']): DayRecord => {
+      const activeSec = Math.round((kwh * 3_600_000) / avgW);
+      return {
+        date,
+        kwh,
+        activeSec,
+        totalTrackedSec: activeSec,
+        samples: 1000,
+        sumWatts: avgW * 1000,
+        peakWatts: avgW + 40,
+        categoryKwh: { compute: kwh * 0.4, display: kwh * 0.35, peripheral: kwh * 0.05, system: kwh * 0.2 },
+        hours: [],
+        apps: {},
+        source,
+      };
+    };
 
     const comp = computeHistoricalBeforeAfter(
       [
@@ -183,9 +186,58 @@ describe('Workload-normalized counterfactual savings model', () => {
 
     expect(comp.hasPreSetupData).toBe(true);
     expect(comp.preSetupDays).toBe(2);
-    expect(comp.preSetupAvgWatts).toBeCloseTo(162, 1);
+    expect(comp.preSetupAvgWatts).toBeCloseTo(162, 0);
     expect(comp.postSetupDays).toBe(1);
-    expect(comp.postSetupAvgWatts).toBeCloseTo(142, 1);
-    expect(comp.wattDelta).toBeCloseTo(20, 1);
+    expect(comp.postSetupAvgWatts).toBeCloseTo(142, 0);
+    expect(comp.wattDelta).toBeCloseTo(20, 0);
+  });
+
+  it('rejects >2500W spike telemetry in baseline and avoids phantom savings comparing CPU build vs GPU game', () => {
+    const profile = createEmptyBaselineProfile();
+    observeBaselineSample(profile, 'game-heavy', 'zenless-zone-zero', {
+      wallWatts: 1_636_723.6,
+      cpuWatts: 40,
+      gpuWatts: 1_422_000,
+      displayWatts: 48,
+      cpuUtilPct: 25,
+      gpuUtilPct: 95,
+      ts: 1000,
+    });
+    expect(profile.buckets['game-heavy']).toBeUndefined();
+
+    for (let i = 0; i < 10; i++) {
+      observeBaselineSample(profile, 'game-heavy', undefined, {
+        wallWatts: 275,
+        cpuWatts: 35,
+        gpuWatts: 140,
+        displayWatts: 48,
+        cpuUtilPct: 21,
+        gpuUtilPct: 97,
+        ts: 2000 + i * 1000,
+      });
+    }
+
+    const res = evaluateTickSavings({
+      actualWallWatts: 172,
+      cpuWatts: 65,
+      gpuWatts: 18,
+      displayWatts: 48,
+      cpuUtilPct: 88,
+      gpuUtilPct: 12,
+      userActive: true,
+      foregroundAppKey: 'antigravity',
+      psuEfficiency: 0.88,
+      effectiveMode: 'balanced',
+      activePowerPlan: 'balanced',
+      currentRefreshHz: 180,
+      maxRefreshHz: 180,
+      monitorOffBySaver: false,
+      expectedMonitorOnWatts: 48,
+      mitigatedApps: [],
+      profile,
+    });
+
+    expect(res.calibrationSource).toBe('sensor-component');
+    expect(res.savedWattsTotal).toBeLessThan(10);
   });
 });

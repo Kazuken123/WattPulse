@@ -93,10 +93,20 @@ pub struct BillCalculation {
     pub effective_rate_vnd_per_kwh: f64,
 }
 
+fn fixed_effective_rate_vnd(settings: &AppSettings) -> f64 {
+    let base = settings.fixed_rate_vnd.max(0.0);
+    if settings.enterprise.app_mode == "enterprise_employee" {
+        let vat_mult = 1.0 + settings.vat_percent.max(0.0) / 100.0;
+        base * vat_mult
+    } else {
+        base
+    }
+}
+
 pub fn calculate_pc_electricity_cost(pc_kwh: f64, settings: &AppSettings) -> BillCalculation {
     let safe_kwh = pc_kwh.max(0.0);
     if settings.tariff_mode == "fixed" {
-        let rate = settings.fixed_rate_vnd.max(0.0);
+        let rate = fixed_effective_rate_vnd(settings);
         return BillCalculation {
             total_vnd: safe_kwh * rate,
             effective_rate_vnd_per_kwh: rate,
@@ -145,7 +155,7 @@ pub fn calculate_pc_electricity_cost(pc_kwh: f64, settings: &AppSettings) -> Bil
 
 pub fn get_marginal_rate_vnd_per_kwh(month_pc_kwh: f64, settings: &AppSettings) -> f64 {
     if settings.tariff_mode == "fixed" {
-        return settings.fixed_rate_vnd.max(0.0);
+        return fixed_effective_rate_vnd(settings);
     }
     let tiers = get_tiers_for_mode(&settings.tariff_mode);
     let pos = settings.household_baseline_kwh.max(0.0) + month_pc_kwh.max(0.0);
@@ -162,25 +172,45 @@ pub fn kwh_to_vnd(kwh: f64, rate: f64) -> f64 {
 }
 
 pub fn solve_monthly_kwh_for_vnd_budget(target_vnd: f64, settings: &AppSettings) -> f64 {
-    let goal = target_vnd.max(0.0);
+    let goal = if target_vnd.is_finite() {
+        target_vnd.max(0.0)
+    } else {
+        0.0
+    };
     if goal <= 0.0 {
         return 0.0;
     }
     if settings.tariff_mode == "fixed" {
-        return goal / settings.fixed_rate_vnd.max(1.0);
+        return goal / fixed_effective_rate_vnd(settings).max(1.0);
     }
-    let mut lo = 0.0_f64;
-    let mut hi = 3000.0_f64;
-    for _ in 0..32 {
-        let mid = (lo + hi) * 0.5;
-        let cost = calculate_pc_electricity_cost(mid, settings).total_vnd;
-        if cost < goal {
-            lo = mid;
-        } else {
-            hi = mid;
+
+    let tiers = get_tiers_for_mode(&settings.tariff_mode);
+    let start = settings.household_baseline_kwh.max(0.0);
+    let vat_mult = 1.0 + settings.vat_percent.max(0.0) / 100.0;
+    let mut rem_pre_vat = goal / vat_mult;
+    let mut kwh = 0.0_f64;
+    let mut prev = 0.0_f64;
+
+    for tier in tiers {
+        if rem_pre_vat <= 0.0 {
+            break;
+        }
+        match tier.up_to_kwh {
+            None => {
+                kwh += rem_pre_vat / tier.price_vnd;
+                rem_pre_vat = 0.0;
+            }
+            Some(upper) => {
+                let cap_kwh = (upper - start.max(prev)).max(0.0);
+                let max_tier_pre_vat = cap_kwh * tier.price_vnd;
+                let take_pre_vat = rem_pre_vat.min(max_tier_pre_vat);
+                kwh += take_pre_vat / tier.price_vnd;
+                rem_pre_vat -= take_pre_vat;
+                prev = upper;
+            }
         }
     }
-    (lo + hi) * 0.5
+    kwh
 }
 
 pub fn compute_budget_progress(
@@ -221,17 +251,34 @@ pub fn compute_budget_progress(
         )
     };
 
-    let month_pct = if monthly_goal_vnd > 0.0 {
-        (month_spent_vnd / monthly_goal_vnd) * 100.0
+    let (month_pct, today_pct) = if budget.monthly_goal_type == "kwh" {
+        let mp = if monthly_goal_kwh > 0.0 {
+            (month_spent_kwh / monthly_goal_kwh) * 100.0
+        } else {
+            0.0
+        };
+        let tp = if daily_cap_kwh > 0.001 {
+            (today_spent_kwh / daily_cap_kwh) * 100.0
+        } else if today_spent_kwh > 0.0 {
+            100.0
+        } else {
+            0.0
+        };
+        (mp, tp)
     } else {
-        0.0
-    };
-    let today_pct = if daily_cap_vnd > 1.0 {
-        (today_spent_vnd / daily_cap_vnd) * 100.0
-    } else if today_spent_vnd > 0.0 {
-        100.0
-    } else {
-        0.0
+        let mp = if monthly_goal_vnd > 0.0 {
+            (month_spent_vnd / monthly_goal_vnd) * 100.0
+        } else {
+            0.0
+        };
+        let tp = if daily_cap_vnd > 1.0 {
+            (today_spent_vnd / daily_cap_vnd) * 100.0
+        } else if today_spent_vnd > 0.0 {
+            100.0
+        } else {
+            0.0
+        };
+        (mp, tp)
     };
 
     let daily_time_cap_sec = budget.daily_time_cap_hours.max(0.5) * 3600.0;
@@ -410,5 +457,37 @@ mod tests {
         assert!(idle < mid);
         assert!((mid - 0.90).abs() < 0.015);
         assert!(full < mid);
+    }
+
+    #[test]
+    fn kwh_budget_goal_uses_kwh_percentage_under_progressive_tiers() {
+        let mut s = AppSettings::default();
+        s.tariff_mode = "evn-5-tier".into();
+        s.household_baseline_kwh = 0.0;
+        s.vat_percent = 8.0;
+        s.budget.enabled = true;
+        s.budget.monthly_goal_type = "kwh".into();
+        s.budget.monthly_goal_kwh = 200.0;
+        s.budget.daily_cap_strategy = "fixed".into();
+
+        // Spent exactly 100 kWh out of 200 kWh goal -> must be exactly 50%, NOT ~45.3% from Tier 1 vs Tier 2 VND!
+        let spent_vnd = calculate_pc_electricity_cost(100.0, &s).total_vnd;
+        let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let prog = compute_budget_progress(100.0, spent_vnd, 5.0, spent_vnd * 0.05, 3600.0, &s, today);
+        assert!((prog.month_pct - 50.0).abs() < 0.01, "expected 50%, got {}", prog.month_pct);
+    }
+
+    #[test]
+    fn fixed_tariff_applies_vat_only_in_enterprise_employee_mode() {
+        let mut personal = AppSettings::default();
+        personal.tariff_mode = "fixed".into();
+        personal.fixed_rate_vnd = 4000.0;
+        personal.vat_percent = 10.0;
+        assert!((calculate_pc_electricity_cost(10.0, &personal).total_vnd - 40_000.0).abs() < 0.01);
+
+        let mut employee = personal.clone();
+        employee.enterprise.app_mode = "enterprise_employee".into();
+        assert!((calculate_pc_electricity_cost(10.0, &employee).total_vnd - 44_000.0).abs() < 0.01);
+        assert!((get_marginal_rate_vnd_per_kwh(10.0, &employee) - 4400.0).abs() < 0.01);
     }
 }

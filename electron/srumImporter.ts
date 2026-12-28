@@ -76,6 +76,7 @@ export function parseSrumCsv(csvContent: string, maxDaysBack = 30): SrumParseRes
   const cpuEIdx = findCol('cpuenergyconsumption', 'cpuenergy');
   const fgIdx = findCol('foreground', 'isinforeground');
   const faceIdx = findCol('facetime', 'activeduration', 'duration');
+  const faceIsFacetime = faceIdx >= 0 && headers[faceIdx].includes('facetime');
 
   if (appIdx === -1 || timeIdx === -1) {
     return { records: [], rowCount: 0, hasEnergyMj: false };
@@ -107,10 +108,11 @@ export function parseSrumCsv(csvContent: string, maxDaysBack = 30): SrumParseRes
     let activeSec = 0;
     if (faceIdx >= 0) {
       const rawDur = Number(cols[faceIdx]) || 0;
-      // FaceTime in SRUM is often in 100ns ticks or milliseconds or seconds; normalize safely
-      if (rawDur > 1e8) activeSec = Math.min(3600, rawDur / 1e7);
+      if (!Number.isFinite(rawDur) || rawDur <= 0) activeSec = 0;
+      else if (faceIsFacetime && rawDur > 3600) activeSec = Math.min(3600, rawDur / 1e7);
+      else if (rawDur > 3_600_000) activeSec = Math.min(3600, rawDur / 1e7);
       else if (rawDur > 3600) activeSec = Math.min(3600, rawDur / 1000);
-      else activeSec = Math.max(0, rawDur);
+      else activeSec = rawDur;
     } else if (isFg) {
       // Standard SRUM energy row represents up to 1 active hourly slice when Foreground=1
       activeSec = 300;
