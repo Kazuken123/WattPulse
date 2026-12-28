@@ -1,6 +1,6 @@
 {
   "name": "wattpulse",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "WattPulse — Real-time PC & Laptop power consumption, electricity cost (EVN), hardware breakdown, and smart energy automation for Windows, Linux, and macOS",
   "license": "MIT",
   "repository": {
@@ -37,6 +37,7 @@
     "build": "npm run build:native && npm run build:icon && npm run build:electron && npm run build:renderer",
     "dev:renderer": "vite",
     "test": "vitest run --dir tests",
+    "verify:math": "node scripts/verify-math.mjs",
     "pack:win": "npm run build && electron-builder --win portable dir"
   },
   "dependencies": {
@@ -57,10 +58,12 @@
     "@vitejs/plugin-react": "^4.5.2",
     "electron": "^36.3.2",
     "electron-builder": "^26.0.12",
+    "fast-check": "^5.0.1",
     "tailwindcss": "^4.1.8",
     "typescript": "^5.8.3",
     "vite": "^6.3.5",
-    "vitest": "^3.1.4"
+    "vitest": "^3.1.4",
+    "z3-solver": "^5.5.0"
   },
   "build": {
     "appId": "com.wattpulse.pcenergy",
