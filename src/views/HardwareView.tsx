@@ -1,14 +1,19 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
   ComponentCategory,
   CustomAccessory,
+  HistoryPayload,
   LiveSnapshot,
 } from '../types/telemetry';
 import { SelectDropdown } from '../components/SelectDropdown';
 import { AnimatedNumber } from '../components/AnimatedNumber';
-import { formatVnd, formatWatts } from '../lib/format';
+import { formatDurationVi, formatKwh, formatVnd, formatWatts } from '../lib/format';
 import { getMarginalRateVndPerKwh } from '../lib/tariff';
+import {
+  computeHardwarePeriodBreakdown,
+  type HardwarePeriodScope,
+} from '../lib/hardwareBreakdown';
 import {
   Button,
   Collapsible,
@@ -24,6 +29,7 @@ import {
 
 interface HardwareViewProps {
   snapshot: LiveSnapshot | null;
+  history?: HistoryPayload;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
 }
@@ -41,6 +47,7 @@ const sourceMeta = {
   sensor: { label: 'Cảm biến', badgeClass: 'bg-[var(--accent-cost-soft)] text-[var(--accent-cost)]' },
   'usb-spec': { label: 'Thông số USB', badgeClass: 'bg-[var(--accent-energy-soft)] text-[var(--accent-energy)]' },
   custom: { label: 'Tùy chỉnh', badgeClass: 'bg-[var(--accent-warn-soft)] text-[var(--accent-warn)]' },
+  mixed: { label: 'Cảm biến + ước tính', badgeClass: 'bg-[var(--accent-energy-soft)] text-[var(--accent-energy)]' },
   estimated: { label: 'Ước tính', badgeClass: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]' },
 } as const;
 
@@ -199,7 +206,234 @@ function PowerBreakdown({ snapshot, settings }: Pick<HardwareViewProps, 'snapsho
   );
 }
 
-export function HardwareView({ snapshot, settings, onUpdateSettings }: HardwareViewProps) {
+function HardwareEnergyBreakdownCard({
+  snapshot,
+  history,
+  settings,
+  activeFilter,
+  onSelectCategory,
+}: {
+  snapshot: LiveSnapshot | null;
+  history?: HistoryPayload;
+  settings: AppSettings;
+  activeFilter: FilterCat;
+  onSelectCategory: (cat: ComponentCategory) => void;
+}) {
+  const [scope, setScope] = useState<HardwarePeriodScope>('today');
+  const [showSystemDetails, setShowSystemDetails] = useState(true);
+
+  const breakdown = useMemo(
+    () =>
+      computeHardwarePeriodBreakdown({
+        history,
+        snapshot,
+        settings,
+        scope,
+      }),
+    [history, snapshot, settings, scope]
+  );
+
+  if (breakdown.totalKwh <= 0.0001 && !snapshot) return null;
+
+  return (
+    <SurfaceCard padding="none" className="px-5 py-4 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+            Điện năng tích lũy theo phần cứng · {breakdown.periodLabel}
+          </h2>
+          <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)] font-mono-num">
+            Tổng{' '}
+            <strong className="text-[var(--text-primary)]">
+              {formatKwh(breakdown.totalKwh)}
+            </strong>{' '}
+            ·{' '}
+            <strong className="text-[var(--accent-cost)]">
+              {formatVnd(breakdown.totalCostVnd)}
+            </strong>
+            {breakdown.activeSec > 0 && ` · Bật ${formatDurationVi(breakdown.activeSec)}`}
+            {breakdown.sleepSec >= 60 && ` · Ngủ ${formatDurationVi(breakdown.sleepSec)}`}
+          </p>
+        </div>
+
+        <SegmentedControl<HardwarePeriodScope>
+          id="hw-energy-scope"
+          size="sm"
+          value={scope}
+          onChange={setScope}
+          options={[
+            { value: 'today', label: 'Hôm nay' },
+            { value: 'month', label: settings.billingStartDay > 1 ? 'Kỳ này' : 'Tháng này' },
+          ]}
+        />
+      </div>
+
+      {/* Stacked proportion bar for cumulative kWh across all 4 hardware groups */}
+      <div
+        aria-hidden="true"
+        className="h-2 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden flex"
+      >
+        {breakdown.rows.map((row) => (
+          <div
+            key={row.category}
+            style={{
+              width: `${row.sharePct}%`,
+              background: `var(--bar-${row.category})`,
+              transition: 'width 260ms ease-out',
+            }}
+          />
+        ))}
+      </div>
+
+      {/* 4 Reconciled Hardware Group Rows */}
+      <div className="divide-y divide-[var(--border-hairline)]">
+        {breakdown.rows.map((row) => {
+          const src = sourceMeta[row.sourceKind] ?? sourceMeta.estimated;
+          const isSelected = activeFilter === row.category;
+          const isCompute = row.category === 'compute';
+          const isSystem = row.category === 'system';
+
+          return (
+            <div key={row.category} className="py-2.5 first:pt-1 last:pb-1">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => onSelectCategory(row.category)}
+                  className="flex flex-1 min-w-[200px] items-center gap-2.5 text-left rounded-lg px-1.5 py-1 -mx-1.5 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                  title={`Lọc bảng linh kiện bên dưới theo nhóm ${row.label}`}
+                >
+                  <span
+                    className="h-2.5 w-2.5 rounded-sm shrink-0"
+                    style={{ background: `var(--bar-${row.category})` }}
+                  />
+                  <span
+                    className={`text-[13px] font-semibold truncate ${
+                      isSelected ? 'text-[var(--accent-energy)]' : 'text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {row.label}
+                  </span>
+                  <span
+                    className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold shrink-0 ${src.badgeClass}`}
+                  >
+                    {row.sourceLabel}
+                  </span>
+                  {row.liveWatts > 0 && (
+                    <span className="hidden sm:inline font-mono-num text-[11px] text-[var(--text-tertiary)] shrink-0">
+                      Hiện tại {formatWatts(row.liveWatts)}
+                    </span>
+                  )}
+                </button>
+
+                <div className="flex items-center gap-3 font-mono-num text-right shrink-0">
+                  <span className="text-[11.5px] text-[var(--text-secondary)] w-9">
+                    {row.displaySharePct}%
+                  </span>
+                  <span className="text-[13px] font-semibold text-[var(--text-primary)] min-w-[82px]">
+                    {formatKwh(row.kwh, true)}
+                  </span>
+                  <span className="text-[12.5px] font-medium text-[var(--accent-cost)] min-w-[68px]">
+                    {formatVnd(row.displayCostVnd)}
+                  </span>
+                </div>
+              </div>
+
+              {/* CPU & GPU: show dynamic apps vs static silicon idle split (reconciles directly with Apps tab!) */}
+              {isCompute && breakdown.computeTotalKwh > 0.0001 && (
+                <div className="mt-1.5 ml-5 pl-3 border-l-2 border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11.5px] text-[var(--text-secondary)] font-mono-num">
+                  <span>
+                    Tải động ứng dụng:{' '}
+                    <strong className="text-[var(--text-primary)]">
+                      {formatKwh(breakdown.appsDynamicKwh, true)}
+                    </strong>{' '}
+                    ({formatVnd(breakdown.appsDynamicVnd)})
+                  </span>
+                  <span>
+                    CPU/GPU nền tĩnh:{' '}
+                    <strong className="text-[var(--text-primary)]">
+                      {formatKwh(breakdown.computeStaticIdleKwh, true)}
+                    </strong>{' '}
+                    ({formatVnd(breakdown.computeStaticIdleVnd)})
+                  </span>
+                </div>
+              )}
+
+              {/* System & PSU: show itemized breakdown (Motherboard, PSU loss, RAM, Cooling, SSD, Sleep) */}
+              {isSystem && breakdown.systemBreakdown.length > 0 && (
+                <div className="mt-1.5 ml-5 pl-3 border-l-2 border-[var(--border-hairline)] space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowSystemDetails((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <span>
+                      {showSystemDetails
+                        ? 'Ẩn chi tiết bo mạch, PSU, RAM, quạt, SSD & ngủ'
+                        : 'Xem chi tiết bo mạch, PSU, RAM, quạt, SSD & ngủ'}
+                    </span>
+                    <UiIcon
+                      name="caret.down"
+                      size={11}
+                      weight="bold"
+                      className={`transition-transform ${showSystemDetails ? 'rotate-180' : ''}`}
+                    />
+                  </button>
+                  {showSystemDetails && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 pt-0.5 text-[11.5px] font-mono-num">
+                      {breakdown.systemBreakdown.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 text-[var(--text-secondary)]"
+                        >
+                          <span className="truncate" title={item.name}>
+                            {item.name}
+                            {item.liveWatts > 0 && !item.isExactSleep && (
+                              <span className="text-[var(--text-tertiary)]">
+                                {' '}
+                                ({formatWatts(item.liveWatts, 1)})
+                              </span>
+                            )}
+                          </span>
+                          <span className="whitespace-nowrap shrink-0 text-[var(--text-primary)]">
+                            {item.isExactSleep ? '' : '~'}
+                            {formatKwh(item.estKwh, true)} · {formatVnd(item.estCostVnd)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Transparency strip: measured hardware sensors vs model estimates */}
+      <div className="pt-2.5 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-tertiary)]">
+        {breakdown.meteredBySmartPlug ? (
+          <span>
+            Tổng điện năng được đo trực tiếp từ <strong className="text-[var(--accent-cost)]">ổ cắm thông minh LAN</strong>.
+          </span>
+        ) : (
+          <span>
+            Đo thực từ cảm biến:{' '}
+            <strong className="font-mono-num text-[var(--accent-cost)]">
+              {formatWatts(breakdown.measuredLiveWatts)} ({Math.round(breakdown.measuredSharePct)}%)
+            </strong>{' '}
+            · Ước tính từ mô hình linh kiện:{' '}
+            <strong className="font-mono-num text-[var(--text-primary)]">
+              {formatWatts(breakdown.estimatedLiveWatts)} ({100 - Math.round(breakdown.measuredSharePct)}%)
+            </strong>
+          </span>
+        )}
+        <span>Nhấn vào từng nhóm hoặc biểu tượng hiệu chỉnh bên dưới để đặt lại công suất thực tế.</span>
+      </div>
+    </SurfaceCard>
+  );
+}
+
+export function HardwareView({ snapshot, history, settings, onUpdateSettings }: HardwareViewProps) {
   const [filter, setFilter] = useState<FilterCat>('all');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
@@ -353,6 +587,18 @@ export function HardwareView({ snapshot, settings, onUpdateSettings }: HardwareV
       </Collapsible>
 
       <PowerBreakdown snapshot={snapshot} settings={settings} />
+
+      <HardwareEnergyBreakdownCard
+        snapshot={snapshot}
+        history={history}
+        settings={settings}
+        activeFilter={filter}
+        onSelectCategory={(cat) => {
+          setFilter((prev) => (prev === cat ? 'all' : cat));
+          setEditingId(null);
+          setRemovingId(null);
+        }}
+      />
 
       <SegmentedControl<FilterCat>
         id="hw-filter"

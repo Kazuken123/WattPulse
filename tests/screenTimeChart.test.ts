@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeChartYAxisScale,
   findDefaultInteractiveBarIndex,
   findNextInteractiveBarIndex,
   hasChartBarData,
@@ -79,5 +80,25 @@ describe('ScreenTimeChart empty-bar detail gating', () => {
     expect(findDefaultInteractiveBarIndex(emptyBars, 'energy', 'kwh')).toBe(-1);
     expect(findNextInteractiveBarIndex(emptyBars, 'energy', 'kwh', 0, 'next')).toBe(-1);
     expect(findNextInteractiveBarIndex(emptyBars, 'energy', 'kwh', 0, 'first')).toBe(-1);
+  });
+
+  it('chooses even-halvable Y-axis ticks so the midpoint is always exactly half of the ceiling', () => {
+    // Previously rawMax=0.192 gave ceil=0.25 and midpoint=0.125 which formatted as 0,13 != 0,25/2
+    const kwhScale = computeChartYAxisScale(0.192, 'energy', 'kwh');
+    expect(kwhScale.yTicks[2]).toBe(0.24);
+    expect(kwhScale.yTicks[1]).toBe(0.12);
+
+    for (const raw of [0.003, 0.015, 0.08, 0.192, 0.42, 1.35, 3.7]) {
+      const s = computeChartYAxisScale(raw, 'energy', 'kwh');
+      expect(s.yTicks[1] * 2).toBeCloseTo(s.yTicks[2], 6);
+    }
+    for (const raw of [15, 140, 480, 1800, 9500]) {
+      const s = computeChartYAxisScale(raw, 'cost', 'kwh');
+      expect(s.yTicks[1] * 2).toBeCloseTo(s.yTicks[2], 6);
+    }
+    for (const raw of [60, 180, 420, 1250]) {
+      const s = computeChartYAxisScale(raw, 'energy', 'watts');
+      expect(s.yTicks[1] * 2).toBeCloseTo(s.yTicks[2], 6);
+    }
   });
 });

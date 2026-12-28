@@ -77,4 +77,15 @@ describe('SidebarSensorSummary compute metric blocks', () => {
       hasTemp: false,
     });
   });
+
+  it('reconciles CPU + GPU + display + peripheral + system watts to wallWatts', () => {
+    const snap = makeSnapshot();
+    const sumParts =
+      snap.cpuWatts +
+      snap.gpuWatts +
+      snap.displayWatts +
+      snap.peripheralWatts +
+      snap.categoryWatts.system;
+    expect(sumParts).toBeCloseTo(snap.wallWatts, 1);
+  });
 });

@@ -8,6 +8,7 @@ import {
   computePsuEfficiencyAtLoad,
   isAppProtected,
   resolveModeTargetHz,
+  resolveTodayBudgetCardState,
   solveMonthlyKwhForVndBudget,
 } from '../src/lib/powerModes';
 import { PowerAutomationEngine } from '../electron/automationEngine';
@@ -84,6 +85,70 @@ describe('Power Modes, Adaptive Daily Caps & Monthly Goal Engine', () => {
     expect(adaptiveDec.dailyCapVnd).toBeCloseTo(54884 / 7, 1);
     expect(adaptiveDec.todayTimePct).toBeGreaterThan(100);
     expect(adaptiveDec.status).toBe('exceeded');
+  });
+
+  it('keeps today electricity card safe at 17% and labels time/month cap breaches distinctly', () => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      tariffMode: 'evn-6-tier' as const,
+      vatPercent: 8,
+      householdBaselineKwh: 150,
+      billingStartDay: 1,
+      budget: {
+        ...DEFAULT_BUDGET_SETTINGS,
+        monthlyGoalType: 'vnd' as const,
+        monthlyGoalVnd: 150000,
+        dailyCapStrategy: 'adaptive' as const,
+        dailyTimeCapEnabled: true,
+        dailyTimeCapHours: 9,
+      },
+    };
+
+    // Exact 2026-12-28 bug repro: today electricity is 17% (safe), active time is 11.19h / 9h (124%)
+    const timeExceededOnly = computeBudgetProgress({
+      monthSpentKwh: 29.234,
+      monthSpentVnd: 75143,
+      todaySpentKwh: 1.26,
+      todaySpentVnd: 3238,
+      todayActiveSec: 11.19 * 3600,
+      settings,
+      now: new Date(2026, 11, 28),
+    });
+    expect(timeExceededOnly.status).toBe('exceeded');
+    expect(Math.round(timeExceededOnly.todayPct)).toBe(17);
+
+    const card = resolveTodayBudgetCardState(timeExceededOnly, true);
+    expect(card.energyStatus).toBe('safe');
+    expect(card.badgeLabel).toBe('Vượt giờ dùng');
+    expect(card.badgeTone).toBe('danger');
+    expect(card.secondaryNote).toContain('9g');
+
+    // Today's electricity actually exceeded -> bar and badge both reflect electricity breach
+    const energyExceeded = resolveTodayBudgetCardState(
+      { ...timeExceededOnly, todayPct: 108, todayTimePct: 50 },
+      true
+    );
+    expect(energyExceeded.energyStatus).toBe('exceeded');
+    expect(energyExceeded.badgeLabel).toBe('Đã vượt');
+    expect(energyExceeded.badgeTone).toBe('danger');
+
+    // Monthly goal exceeded while today's cap is still safe -> distinct label, safe today bar
+    const monthExceeded = resolveTodayBudgetCardState(
+      { ...timeExceededOnly, todayPct: 17, monthPct: 105, todayTimePct: 40 },
+      true
+    );
+    expect(monthExceeded.energyStatus).toBe('safe');
+    expect(monthExceeded.badgeLabel).toBe('Vượt kỳ này');
+    expect(monthExceeded.badgeTone).toBe('danger');
+
+    // All safe -> no badge
+    const allSafe = resolveTodayBudgetCardState(
+      { ...timeExceededOnly, todayPct: 17, monthPct: 50, todayTimePct: 40, status: 'safe' },
+      true
+    );
+    expect(allSafe.energyStatus).toBe('safe');
+    expect(allSafe.badgeLabel).toBeNull();
+    expect(allSafe.secondaryNote).toBeNull();
   });
 
   it('always protects core Windows/WattPulse processes regardless of user whitelist edits', () => {
@@ -410,5 +475,32 @@ describe('Power Modes, Adaptive Daily Caps & Monthly Goal Engine', () => {
     const r3 = engine.processTick({ ...gameRaw, ts: t0 + 6000 }, snap, settings, {});
     expect(r3.automation.gameBoostActive).toBe(true);
     expect(r3.automation.effectiveMode).toBe('freedom');
+  });
+
+  it('computes exact kWh percentage when monthlyGoalType is kwh under progressive EVN tiers', () => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      tariffMode: 'evn-5-tier' as const,
+      householdBaselineKwh: 0,
+      vatPercent: 8,
+      budget: {
+        ...DEFAULT_BUDGET_SETTINGS,
+        enabled: true,
+        monthlyGoalType: 'kwh' as const,
+        monthlyGoalKwh: 200,
+        dailyCapStrategy: 'even' as const,
+      },
+    };
+    const spent100Vnd = calculatePcElectricityCost(100, settings).totalVnd;
+    const prog = computeBudgetProgress({
+      monthSpentKwh: 100,
+      monthSpentVnd: spent100Vnd,
+      todaySpentKwh: 5,
+      todaySpentVnd: spent100Vnd * 0.05,
+      todayActiveSec: 3600,
+      settings,
+      now: new Date(2026, 11, 15, 12, 0),
+    });
+    expect(prog.monthPct).toBeCloseTo(50, 2);
   });
 });

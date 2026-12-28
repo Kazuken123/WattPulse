@@ -4,7 +4,7 @@ import {
   formatLivePowerBadge,
   getUsageListColumnLabels,
 } from '../src/components/AppUsageList';
-import { formatKwh, formatWatts } from '../src/lib/format';
+import { allocateLargestRemainder, formatKwh, formatWatts } from '../src/lib/format';
 import type { HourAppAccumulated } from '../src/types/telemetry';
 
 const hour: HourAppAccumulated = {
@@ -14,12 +14,12 @@ const hour: HourAppAccumulated = {
 };
 
 describe('Dashboard usage summaries', () => {
-  it('weights averages by sample count and retains the peak over the whole period', () => {
-    const first = { ...hour, sumWatts: 120, samples: 3 };
-    const next = { ...hour, sumWatts: 80, samples: 1, peakWatts: 80 };
+  it('computes time-weighted average watts across periods and retains the peak over the whole period', () => {
+    const first = { ...hour, kwh: 0.03, foregroundSec: 900, backgroundSec: 1800, sumWatts: 120, samples: 3 };
+    const next = { ...hour, kwh: 0.02, foregroundSec: 300, backgroundSec: 600, sumWatts: 80, samples: 1, peakWatts: 80 };
     const rows = aggregateAppUsage([{ sample: first }, { sample: next }], [], {}, 2500);
-    expect(rows[0]).toMatchObject({ avgWatts: 50, kwh: 0.04, costVnd: 100, peakWatts: 80 });
-    expect(first.kwh).toBe(0.02);
+    expect(rows[0]).toMatchObject({ avgWatts: 50, kwh: 0.05, costVnd: 125, peakWatts: 80 });
+    expect(first.kwh).toBe(0.03);
   });
 
   it('uses the tracked duration when hourly samples are unavailable', () => {
@@ -28,8 +28,15 @@ describe('Dashboard usage summaries', () => {
     expect(aggregateAppUsage([], [], {}, 2500)).toEqual([]);
   });
 
-  it('uses the same decimal separator for watts and small energy readings', () => {
+  it('uses the same decimal separator for watts and small energy readings and converts >=1000 W to kW', () => {
     expect(formatWatts(12.5)).toBe('12,5 W');
+    expect(formatWatts(999.9, 1)).toBe('999,9 W');
+    expect(formatWatts(999.9, 0)).toBe('1 kW');
+    expect(formatWatts(1000)).toBe('1 kW');
+    expect(formatWatts(1250)).toBe('1,25 kW');
+    expect(formatWatts(1500)).toBe('1,5 kW');
+    expect(formatWatts(12500)).toBe('12,5 kW');
+    expect(formatWatts(125400)).toBe('125,4 kW');
     expect(formatKwh(0.0125, true)).toBe('12,5 Wh');
   });
 
@@ -48,5 +55,13 @@ describe('Dashboard usage summaries', () => {
     });
     expect(formatLivePowerBadge(0.3)).toBeNull();
     expect(formatLivePowerBadge(1.4)).toBe('Hiện tại 1,4 W');
+  });
+
+  it('allocates rounded integer VND parts via largest remainder so categories sum identically to total', () => {
+    // Reproduces 2026-12-28 category costs that previously rounded to 345+125+58+42+9.9 = 579.9 != 581
+    const raw = [345.33, 125.18, 58.42, 42.35, 9.9];
+    const allocated = allocateLargestRemainder(raw, 581);
+    expect(allocated).toEqual([345, 125, 59, 42, 10]);
+    expect(allocated.reduce((a, b) => a + b, 0)).toBe(581);
   });
 });

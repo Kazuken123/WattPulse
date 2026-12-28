@@ -21,6 +21,7 @@ import {
 import {
   buildCategoryBreakdown,
   buildCategoryDetailBreakdown,
+  computeAppWallReconciliation,
   computeExpandedDonutSlicePath,
   DONUT_CENTER,
   getAppMetricValue,
@@ -28,7 +29,13 @@ import {
   type AppChartMetric,
   type DonutSlice,
 } from '../lib/appCategories';
-import { formatDurationVi, formatKwh, formatVnd, formatWatts } from '../lib/format';
+import {
+  allocateLargestRemainder,
+  formatDurationVi,
+  formatKwh,
+  formatVnd,
+  formatWatts,
+} from '../lib/format';
 
 interface AppCategoryChartProps {
   apps: DisplayAppRow[];
@@ -42,6 +49,10 @@ interface AppCategoryChartProps {
   onSwitchToEnergy?: () => void;
   onResetToday?: () => void;
   periodLabel: string;
+  wallTotalKwh?: number;
+  computeTotalKwh?: number;
+  effectiveRateVndPerKwh?: number;
+  onOpenHardware?: () => void;
 }
 
 const SLICE_SPRING = UI_SPRING.donutSlice;
@@ -117,9 +128,10 @@ const AnimatedDonutSlice = memo(function AnimatedDonutSlice({
   );
 });
 
-function formatSharePct(pct: number): string {
+function formatSharePct(pct: number, hasOtherPositive = false): string {
   if (!Number.isFinite(pct) || pct <= 0) return '0%';
   if (pct < 1) return '<1%';
+  if (hasOtherPositive && pct > 99 && pct < 100) return '>99%';
   return `${Math.round(pct)}%`;
 }
 
@@ -191,6 +203,10 @@ export const AppCategoryChart = memo(function AppCategoryChart({
   onSwitchToEnergy,
   onResetToday,
   periodLabel,
+  wallTotalKwh,
+  computeTotalKwh,
+  effectiveRateVndPerKwh = 0,
+  onOpenHardware,
 }: AppCategoryChartProps) {
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [expandedAppKey, setExpandedAppKey] = useState<string | null>(null);
@@ -262,6 +278,51 @@ export const AppCategoryChart = memo(function AppCategoryChart({
   const totalMetricValue = isDrilled
     ? detail?.totalMetricValue ?? 0
     : overview.totalMetricValue;
+
+  const reconciliation = useMemo(() => {
+    if (wallTotalKwh === undefined || wallTotalKwh <= 0.0001 || metric === 'time') return null;
+    return computeAppWallReconciliation({
+      wallKwh: wallTotalKwh,
+      visibleAppsKwh: overview.totalKwh,
+      hiddenBackgroundKwh: hideBackgroundSystem ? overview.hiddenBackgroundKwh : 0,
+      effectiveRateVndPerKwh,
+      computeKwh: computeTotalKwh,
+    });
+  }, [
+    wallTotalKwh,
+    computeTotalKwh,
+    metric,
+    overview.totalKwh,
+    overview.hiddenBackgroundKwh,
+    hideBackgroundSystem,
+    effectiveRateVndPerKwh,
+  ]);
+
+  // Exact-sum rounded VND & percentage allocations for sibling category rows so right-side items
+  // ALWAYS sum cleanly to the donut center readout (no 579,9 != 581 rounding drift).
+  const { categoryDisplayCostById, categoryDisplayPctById } = useMemo(() => {
+    const costMap = new Map<AppCategoryId, number>();
+    const pctMap = new Map<AppCategoryId, number>();
+    const cats = overview.categories;
+    if (cats.length === 0) {
+      return { categoryDisplayCostById: costMap, categoryDisplayPctById: pctMap };
+    }
+    if (overview.totalCostVnd >= 10) {
+      const allocCosts = allocateLargestRemainder(
+        cats.map((c) => c.costVnd),
+        Math.round(overview.totalCostVnd)
+      );
+      cats.forEach((c, i) => costMap.set(c.id, allocCosts[i]));
+    }
+    if (cats.every((c) => c.sharePct >= 0.5)) {
+      const allocPcts = allocateLargestRemainder(
+        cats.map((c) => c.sharePct),
+        100
+      );
+      cats.forEach((c, i) => pctMap.set(c.id, allocPcts[i]));
+    }
+    return { categoryDisplayCostById: costMap, categoryDisplayPctById: pctMap };
+  }, [overview.categories, overview.totalCostVnd]);
 
   const heroColorClass =
     metric === 'cost'
@@ -481,37 +542,57 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                       ? hoveredSlice.label
                       : isDrilled
                         ? selectedCatMeta?.label ?? 'Danh mục'
-                        : 'Tổng cộng'}
+                        : metric === 'time'
+                          ? 'Thời gian dùng'
+                          : hideBackgroundSystem && overview.hiddenBackgroundCount > 0
+                            ? 'Ứng dụng đã lọc'
+                            : 'Điện ứng dụng'}
                   </span>
-                  <span
-                    className={`mt-0.5 font-mono-num text-[19px] font-bold tracking-tight leading-tight whitespace-nowrap ${
-                      hoveredSlice ? 'text-[var(--text-primary)]' : heroColorClass
-                    }`}
-                  >
-                    {hoveredSlice
-                      ? formatPrimaryMetric(
-                          metric,
-                          hoveredSlice.kwh,
-                          hoveredSlice.costVnd,
-                          hoveredSlice.foregroundSec
-                        )
-                      : formatPrimaryMetric(metric, totalKwh, totalCostVnd, totalForegroundSec)}
-                  </span>
-                  <span className="mt-0.5 font-mono-num text-[11px] text-[var(--text-secondary)] truncate max-w-[124px]">
-                    {hoveredSlice
-                      ? `${formatSharePct(hoveredSlice.sharePct)} · ${formatCompactCenterSub(
-                          metric,
-                          hoveredSlice.kwh,
-                          hoveredSlice.costVnd,
-                          hoveredSlice.foregroundSec,
-                          !isDrilled && hoveredSlice.categoryId === 'system' && !hideBackgroundSystem
-                        )}`
-                      : metric === 'cost'
-                        ? `≈ ${formatChartEnergy(totalKwh)}`
-                        : metric === 'energy'
-                          ? `≈ ${formatVnd(totalCostVnd)}`
-                          : `≈ ${formatChartEnergy(totalKwh)}`}
-                  </span>
+                  {(() => {
+                    const hoveredCostVnd =
+                      !isDrilled && hoveredSlice?.categoryId
+                        ? categoryDisplayCostById.get(hoveredSlice.categoryId) ?? hoveredSlice.costVnd
+                        : hoveredSlice?.costVnd ?? 0;
+                    const hoveredPctLabel =
+                      !isDrilled && hoveredSlice?.categoryId && categoryDisplayPctById.has(hoveredSlice.categoryId)
+                        ? `${categoryDisplayPctById.get(hoveredSlice.categoryId)}%`
+                        : hoveredSlice
+                          ? formatSharePct(hoveredSlice.sharePct, activeSlices.length > 1)
+                          : '';
+                    return (
+                      <>
+                        <span
+                          className={`mt-0.5 font-mono-num text-[19px] font-bold tracking-tight leading-tight whitespace-nowrap ${
+                            hoveredSlice ? 'text-[var(--text-primary)]' : heroColorClass
+                          }`}
+                        >
+                          {hoveredSlice
+                            ? formatPrimaryMetric(
+                                metric,
+                                hoveredSlice.kwh,
+                                hoveredCostVnd,
+                                hoveredSlice.foregroundSec
+                              )
+                            : formatPrimaryMetric(metric, totalKwh, totalCostVnd, totalForegroundSec)}
+                        </span>
+                        <span className="mt-0.5 font-mono-num text-[11px] text-[var(--text-secondary)] truncate max-w-[124px]">
+                          {hoveredSlice
+                            ? `${hoveredPctLabel} · ${formatCompactCenterSub(
+                                metric,
+                                hoveredSlice.kwh,
+                                hoveredCostVnd,
+                                hoveredSlice.foregroundSec,
+                                !isDrilled && hoveredSlice.categoryId === 'system' && !hideBackgroundSystem
+                              )}`
+                            : metric === 'cost'
+                              ? `≈ ${formatChartEnergy(totalKwh)}`
+                              : metric === 'energy'
+                                ? `≈ ${formatVnd(totalCostVnd)}`
+                                : `≈ ${formatChartEnergy(totalKwh)}`}
+                        </span>
+                      </>
+                    );
+                  })()}
                   {hoveredSlice && !isDrilled && (
                     <span className="mt-1 text-[10px] font-medium text-[var(--accent-energy)]">
                       Nhấn xem chi tiết
@@ -534,6 +615,105 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                     : '0s'}
               </span>
             </div>
+
+            {!isDrilled && reconciliation && (() => {
+              const hasHiddenBg =
+                hideBackgroundSystem && reconciliation.hiddenBackgroundKwh > 0.00005;
+              const hasIdleCompute = reconciliation.unattributedComputeKwh > 0.0001;
+              const costAlloc =
+                metric === 'cost' && reconciliation.wallCostVnd >= 10
+                  ? allocateLargestRemainder(
+                      [
+                        reconciliation.visibleAppsCostVnd,
+                        hasHiddenBg ? reconciliation.hiddenBackgroundCostVnd : 0,
+                        hasIdleCompute ? reconciliation.unattributedComputeCostVnd : 0,
+                        reconciliation.hardwareOverheadCostVnd,
+                      ],
+                      Math.round(reconciliation.wallCostVnd)
+                    )
+                  : null;
+              const idleComputePct =
+                reconciliation.wallKwh > 1e-9
+                  ? (reconciliation.unattributedComputeKwh / reconciliation.wallKwh) * 100
+                  : 0;
+              return (
+                <div
+                  className="mt-2 w-full rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2 space-y-1 text-[11px]"
+                  title="Tải động ứng dụng + CPU/GPU nền tĩnh bằng đúng mục CPU & GPU ở Tổng quan. Phần còn lại là Màn hình, Ngoại vi và Hệ thống (bo mạch, RAM, SSD, quạt, hao hụt PSU, chế độ ngủ)."
+                >
+                  <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
+                    <span className="truncate">
+                      {hasHiddenBg ? 'Ứng dụng hiển thị' : 'Tải động ứng dụng'}
+                    </span>
+                    <span className="font-mono-num text-[var(--text-primary)] whitespace-nowrap">
+                      {metric === 'cost'
+                        ? formatVnd(costAlloc ? costAlloc[0] : reconciliation.visibleAppsCostVnd)
+                        : formatChartEnergy(reconciliation.visibleAppsKwh)}
+                      {!hasHiddenBg && ` · ${formatSharePct(reconciliation.appsSharePct)}`}
+                    </span>
+                  </div>
+                  {hasHiddenBg && (
+                    <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
+                      <span className="truncate">Tiến trình nền đã ẩn</span>
+                      <span className="font-mono-num text-[var(--text-secondary)] whitespace-nowrap">
+                        {metric === 'cost'
+                          ? formatVnd(costAlloc ? costAlloc[1] : reconciliation.hiddenBackgroundCostVnd)
+                          : formatChartEnergy(reconciliation.hiddenBackgroundKwh)}
+                      </span>
+                    </div>
+                  )}
+                  {hasIdleCompute && (
+                    <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
+                      <span className="truncate">CPU/GPU nền tĩnh</span>
+                      <span className="font-mono-num text-[var(--text-secondary)] whitespace-nowrap">
+                        {metric === 'cost'
+                          ? formatVnd(costAlloc ? costAlloc[2] : reconciliation.unattributedComputeCostVnd)
+                          : formatChartEnergy(reconciliation.unattributedComputeKwh)}
+                        {` · ${formatSharePct(idleComputePct)}`}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
+                    <span className="truncate">
+                      {hasIdleCompute ? 'Màn hình, ngoại vi & hệ thống' : 'Màn hình, hệ thống & nền'}
+                    </span>
+                    <span className="font-mono-num text-[var(--text-secondary)] whitespace-nowrap">
+                      {metric === 'cost'
+                        ? formatVnd(
+                            costAlloc
+                              ? costAlloc[3]
+                              : hasIdleCompute
+                                ? reconciliation.hardwareOverheadCostVnd
+                                : reconciliation.overheadCostVnd
+                          )
+                        : formatChartEnergy(
+                            hasIdleCompute
+                              ? reconciliation.hardwareOverheadKwh
+                              : reconciliation.overheadKwh
+                          )}
+                    </span>
+                  </div>
+                  <div className="pt-1 border-t border-[var(--border-hairline)] flex items-center justify-between gap-2 font-semibold text-[var(--text-primary)]">
+                    <span className="truncate">Tổng cả máy</span>
+                    <span className="font-mono-num whitespace-nowrap">
+                      {metric === 'cost'
+                        ? `${formatVnd(reconciliation.wallCostVnd)} · ${formatChartEnergy(reconciliation.wallKwh)}`
+                        : `${formatChartEnergy(reconciliation.wallKwh)} · ${formatVnd(reconciliation.wallCostVnd)}`}
+                    </span>
+                  </div>
+                  {onOpenHardware && (
+                    <button
+                      type="button"
+                      onClick={onOpenHardware}
+                      className="pt-1 w-full flex items-center justify-between text-[10.5px] font-medium text-[var(--accent-energy)] hover:underline cursor-pointer"
+                    >
+                      <span>Xem chi tiết Màn hình, Ngoại vi &amp; Hệ thống</span>
+                      <span>Phần cứng →</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Right: Synchronized Category Breakdown OR Drilled-In App Comparison List */}
@@ -543,10 +723,15 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                 {overview.categories.map((cat) => {
                   const iconName = getAppCategoryIconName(cat.id);
                   const isHovered = hoveredKey === cat.id;
+                  const topAppVal = cat.topApp ? getAppMetricValue(cat.topApp, metric) : 0;
                   const topAppShare =
-                    cat.topApp && cat.metricValue > 0
-                      ? (getAppMetricValue(cat.topApp, metric) / cat.metricValue) * 100
-                      : 0;
+                    cat.topApp && cat.metricValue > 0 ? (topAppVal / cat.metricValue) * 100 : 0;
+                  const hasOtherPositiveInGroup =
+                    cat.appCount > 1 && cat.metricValue - topAppVal > 1e-9;
+                  const displayCostVnd = categoryDisplayCostById.get(cat.id) ?? cat.costVnd;
+                  const displaySharePctLabel = categoryDisplayPctById.has(cat.id)
+                    ? `${categoryDisplayPctById.get(cat.id)}%`
+                    : formatSharePct(cat.sharePct, overview.categories.length > 1);
 
                   return (
                     <button
@@ -588,7 +773,7 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                             title={
                               cat.appCount === 1
                                 ? `Chỉ có ${cat.topApp.name}`
-                                : `Nhiều nhất: ${cat.topApp.name} · ${formatSharePct(topAppShare)} trong nhóm`
+                                : `Nhiều nhất: ${cat.topApp.name} · ${formatSharePct(topAppShare, hasOtherPositiveInGroup)} trong nhóm`
                             }
                           >
                             {cat.appCount === 1 ? (
@@ -607,7 +792,7 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                                   </span>
                                 </span>
                                 <span className="font-mono-num text-[var(--text-tertiary)] whitespace-nowrap shrink-0">
-                                  · {formatSharePct(topAppShare)} nhóm
+                                  · {formatSharePct(topAppShare, hasOtherPositiveInGroup)} nhóm
                                 </span>
                               </>
                             )}
@@ -621,20 +806,20 @@ export const AppCategoryChart = memo(function AppCategoryChart({
                             className="flex-1 min-w-[44px]"
                           />
                           <span className="font-mono-num text-[11px] text-[var(--text-secondary)] min-w-[54px] text-right shrink-0 whitespace-nowrap">
-                            {formatSharePct(cat.sharePct)} tổng
+                            {displaySharePctLabel} tổng
                           </span>
                         </div>
                       </div>
 
                       <div className="shrink-0 text-right min-w-[96px] @[520px]:w-[126px]">
                         <div className="font-mono-num text-[13.5px] font-semibold text-[var(--text-primary)] whitespace-nowrap">
-                          {formatPrimaryMetric(metric, cat.kwh, cat.costVnd, cat.foregroundSec)}
+                          {formatPrimaryMetric(metric, cat.kwh, displayCostVnd, cat.foregroundSec)}
                         </div>
                         <div className="font-mono-num text-[11px] text-[var(--text-secondary)] truncate">
                           {formatSecondaryMetric(
                             metric,
                             cat.kwh,
-                            cat.costVnd,
+                            displayCostVnd,
                             cat.foregroundSec,
                             cat.id === 'system' && !hideBackgroundSystem
                           )}

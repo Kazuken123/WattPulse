@@ -1,5 +1,6 @@
 import type { DayRecord } from '../types/telemetry';
 import { formatLocalDateKey } from './format';
+import { activeAvgWatts } from './sleepEnergy';
 import { kwhToVnd } from './tariff';
 
 const VI_WEEKDAY_SHORT = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
@@ -41,6 +42,8 @@ export interface DailySummaryItem {
   kwh: number;
   costVnd: number;
   activeSec: number;
+  sleepSec: number;
+  sleepKwh: number;
   avgWatts: number;
   peakWatts: number;
   savedKwh: number;
@@ -60,7 +63,7 @@ export function findEarliestRecordedDateKey(
   hasLiveTodayData = false
 ): string | null {
   const earliest = days
-    .filter((d) => d.kwh > 0.0001 || d.activeSec >= 10)
+    .filter((d) => d.kwh > 0.0001 || d.activeSec >= 10 || (d.sleepSec ?? 0) >= 60)
     .map((d) => d.date)
     .sort()[0];
   if (earliest) return earliest;
@@ -140,19 +143,21 @@ function buildDailySummaryItem(params: {
   const activeSec = isToday
     ? Math.max(rec?.activeSec ?? 0, liveTodayActiveSec ?? 0)
     : rec?.activeSec ?? 0;
+  const sleepSec = rec?.sleepSec ?? 0;
+  const sleepKwh = rec?.sleepKwh ?? 0;
 
+  // Exclude sleep_kwh from active average watts so short-wake days never explode!
   const avgWatts =
-    rec && rec.samples > 0
+    activeAvgWatts(kwh, sleepKwh, activeSec) ??
+    (rec && rec.samples > 0
       ? rec.sumWatts / rec.samples
       : isToday && (liveWallWatts ?? 0) > 0
         ? liveWallWatts ?? 0
-        : activeSec > 60 && kwh > 0
-          ? (kwh * 3_600_000) / activeSec
-          : 0;
+        : 0);
 
   const peakWatts = Math.max(rec?.peakWatts ?? 0, isToday ? liveWallWatts ?? 0 : 0);
   const savedKwh = rec?.savedKwh ?? 0;
-  const hasData = !isFuture && (kwh > 0.0001 || activeSec >= 10);
+  const hasData = !isFuture && (kwh > 0.0001 || activeSec >= 10 || sleepSec >= 60);
   const isBeforeFirstRecord =
     !isFuture &&
     !hasData &&
@@ -169,6 +174,8 @@ function buildDailySummaryItem(params: {
     kwh,
     costVnd,
     activeSec,
+    sleepSec,
+    sleepKwh,
     avgWatts,
     peakWatts,
     savedKwh,
@@ -186,7 +193,7 @@ function buildDailySummaryItem(params: {
  */
 export function getMinWeekOffset(days: DayRecord[], todayKey: string): number {
   const earliest = days
-    .filter((d) => d.kwh > 0.0001 || d.activeSec >= 10)
+    .filter((d) => d.kwh > 0.0001 || d.activeSec >= 10 || (d.sleepSec ?? 0) >= 60)
     .map((d) => d.date)
     .sort()[0];
   if (!earliest || earliest >= todayKey) return 0;
@@ -500,7 +507,7 @@ export function buildDayPickerOptions(params: {
  */
 export function getEarliestRecordedDateKey(days: DayRecord[], todayKey: string): string {
   const earliest = days
-    .filter((d) => d.kwh > 0.0001 || d.activeSec >= 10)
+    .filter((d) => d.kwh > 0.0001 || d.activeSec >= 10 || (d.sleepSec ?? 0) >= 60)
     .map((d) => d.date)
     .sort()[0];
   if (!earliest) return shiftDateKey(todayKey, -1);

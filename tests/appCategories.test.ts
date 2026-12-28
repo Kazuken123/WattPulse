@@ -4,10 +4,13 @@ import {
   buildCategoryBreakdown,
   buildCategoryDetailBreakdown,
   classifyApp,
+  computeAppWallReconciliation,
   computeExpandedDonutSlicePath,
   describeDonutArcPath,
   getAppDisplayName,
   resolveAppHistoryBuckets,
+  resolvePeriodComputeKwh,
+  resolvePeriodWallKwh,
 } from '../src/lib/appCategories';
 import type { DayRecord } from '../src/types/telemetry';
 
@@ -476,5 +479,178 @@ describe('resolveAppHistoryBuckets calendar & scope resolution', () => {
     });
     expect(todayViaPicker.isViewingPastDay).toBe(false);
     expect(Object.keys(todayViaPicker.buckets[0])).toEqual(['antigravity']);
+  });
+});
+
+describe('App-to-wall energy reconciliation', () => {
+  it('reconciles 2026-12-28 app dynamic draw (574 VND) against total PC wall energy (3251 VND) exactly', () => {
+    const recon = computeAppWallReconciliation({
+      wallKwh: 1.2647,
+      visibleAppsKwh: 0.2237,
+      hiddenBackgroundKwh: 0,
+      effectiveRateVndPerKwh: 2570.4,
+    });
+    expect(recon.allAppsKwh).toBeCloseTo(0.2237, 6);
+    expect(recon.overheadKwh).toBeCloseTo(1.041, 4);
+    expect(recon.allAppsKwh + recon.overheadKwh).toBeCloseTo(recon.wallKwh, 8);
+    expect(recon.visibleAppsCostVnd + recon.hiddenBackgroundCostVnd + recon.overheadCostVnd).toBeCloseTo(
+      recon.wallCostVnd,
+      6
+    );
+    expect(recon.appsSharePct).toBeCloseTo((0.2237 / 1.2647) * 100, 2);
+  });
+
+  it('tracks hidden background processes separately so visible + hidden + overhead still equals wall total', () => {
+    const recon = computeAppWallReconciliation({
+      wallKwh: 1.2647,
+      visibleAppsKwh: 0.19,
+      hiddenBackgroundKwh: 0.0337,
+      effectiveRateVndPerKwh: 2570.4,
+    });
+    expect(recon.allAppsKwh).toBeCloseTo(0.2237, 6);
+    expect(recon.visibleAppsKwh + recon.hiddenBackgroundKwh + recon.overheadKwh).toBeCloseTo(
+      recon.wallKwh,
+      8
+    );
+    expect(recon.overheadKwh).toBeGreaterThan(0);
+  });
+
+  it('never produces negative overhead if app sum slightly exceeds wall total', () => {
+    const recon = computeAppWallReconciliation({
+      wallKwh: 0.1,
+      visibleAppsKwh: 0.12,
+      hiddenBackgroundKwh: 0,
+      effectiveRateVndPerKwh: 2500,
+    });
+    expect(recon.overheadKwh).toBe(0);
+    expect(recon.overheadCostVnd).toBe(0);
+    expect(recon.appsSharePct).toBe(100);
+  });
+
+  it('resolves matching period wall kWh for today, hour, past day, week and month scopes', () => {
+    const mkDayWithWall = (date: string, kwh: number, hour10Kwh = 0): DayRecord => ({
+      date,
+      kwh,
+      activeSec: 3600,
+      totalTrackedSec: 3600,
+      samples: 10,
+      sumWatts: 1000,
+      peakWatts: 150,
+      categoryKwh: { compute: kwh * 0.4, display: kwh * 0.3, peripheral: kwh * 0.05, system: kwh * 0.25 },
+      hours: Array.from({ length: 24 }, (_, h) => ({
+        hour: h,
+        kwh: h === 10 ? hour10Kwh : 0,
+        activeSec: h === 10 ? 3600 : 0,
+        samples: h === 10 ? 10 : 0,
+        sumWatts: h === 10 ? 1000 : 0,
+        peakWatts: h === 10 ? 150 : 0,
+        categoryKwh: { compute: 0, display: 0, peripheral: 0, system: 0 },
+        apps: {},
+      })),
+      apps: {},
+    });
+    const days = [
+      mkDayWithWall('2026-12-26', 1.8),
+      mkDayWithWall('2026-12-27', 2.9),
+      mkDayWithWall('2026-12-28', 1.2, 0.18),
+    ];
+    expect(
+      resolvePeriodWallKwh({
+        days,
+        scope: 'today',
+        selectedDate: null,
+        todayKey: '2026-12-28',
+        curHour: 10,
+        weekStart: '2026-12-22',
+        billingStartDateKey: '2026-12-01',
+        currentYearPrefix: '2026-',
+        liveTodayKwh: 1.26,
+        liveMonthKwh: 29.2,
+      })
+    ).toBeCloseTo(1.26, 6);
+    expect(
+      resolvePeriodWallKwh({
+        days,
+        scope: 'hour',
+        selectedDate: null,
+        todayKey: '2026-12-28',
+        curHour: 10,
+        weekStart: '2026-12-22',
+        billingStartDateKey: '2026-12-01',
+        currentYearPrefix: '2026-',
+        liveTodayKwh: 1.26,
+        liveMonthKwh: 29.2,
+      })
+    ).toBeCloseTo(0.24, 6);
+    expect(
+      resolvePeriodWallKwh({
+        days,
+        scope: 'today',
+        selectedDate: '2026-12-27',
+        todayKey: '2026-12-28',
+        curHour: 10,
+        weekStart: '2026-12-22',
+        billingStartDateKey: '2026-12-01',
+        currentYearPrefix: '2026-',
+        liveTodayKwh: 1.26,
+        liveMonthKwh: 29.2,
+      })
+    ).toBeCloseTo(2.9, 6);
+    expect(
+      resolvePeriodWallKwh({
+        days,
+        scope: 'week',
+        selectedDate: null,
+        todayKey: '2026-12-28',
+        curHour: 10,
+        weekStart: '2026-12-22',
+        billingStartDateKey: '2026-12-01',
+        currentYearPrefix: '2026-',
+        liveTodayKwh: 1.26,
+        liveMonthKwh: 29.2,
+      })
+    ).toBeCloseTo(1.8 + 2.9 + 1.26, 6);
+    expect(
+      resolvePeriodWallKwh({
+        days,
+        scope: 'month',
+        selectedDate: null,
+        todayKey: '2026-12-28',
+        curHour: 10,
+        weekStart: '2026-12-22',
+        billingStartDateKey: '2026-12-01',
+        currentYearPrefix: '2026-',
+        liveTodayKwh: 1.26,
+        liveMonthKwh: 29.2,
+      })
+    ).toBeCloseTo(29.2, 6);
+
+    // Compute kWh resolution & 3-way reconciliation matches Overview CPU & GPU (0.407 kWh) vs Apps (0.226 kWh)
+    const compToday = resolvePeriodComputeKwh({
+      days,
+      scope: 'today',
+      selectedDate: null,
+      todayKey: '2026-12-28',
+      curHour: 10,
+      weekStart: '2026-12-22',
+      billingStartDateKey: '2026-12-01',
+      currentYearPrefix: '2026-',
+      liveTodayKwh: 1.26,
+      liveComputeShare: 0.4,
+    });
+    expect(compToday).toBeCloseTo(1.2 * 0.4 + 0.06 * 0.4, 6);
+
+    const fullRecon = computeAppWallReconciliation({
+      wallKwh: 1.354,
+      computeKwh: 0.407,
+      visibleAppsKwh: 0.226,
+      hiddenBackgroundKwh: 0,
+      effectiveRateVndPerKwh: 2570.4,
+    });
+    expect(fullRecon.unattributedComputeKwh).toBeCloseTo(0.181, 6);
+    expect(fullRecon.hardwareOverheadKwh).toBeCloseTo(0.947, 6);
+    expect(
+      fullRecon.allAppsKwh + fullRecon.unattributedComputeKwh + fullRecon.hardwareOverheadKwh
+    ).toBeCloseTo(1.354, 6);
   });
 });

@@ -103,6 +103,45 @@ export const chartColors = (metric: MetricMode) => ({
   system: 'var(--bar-system)',
 });
 
+export function computeChartYAxisScale(
+  rawMax: number,
+  metricMode: MetricMode,
+  unitKind: ChartUnitKind
+): { maxVal: number; yTicks: [number, number, number] } {
+  let ceil = Math.max(0, rawMax) * 1.22;
+  if (ceil <= 0) {
+    ceil = metricMode === 'cost' ? 100 : unitKind === 'watts' ? 160 : 0.04;
+  } else if (metricMode === 'cost') {
+    const step =
+      ceil > 5000 ? 1000 : ceil > 1000 ? 200 : ceil > 200 ? 40 : ceil > 40 ? 10 : ceil > 10 ? 4 : 2;
+    ceil = Math.ceil(ceil / step) * step;
+  } else if (unitKind === 'watts') {
+    const step = ceil > 2000 ? 400 : ceil > 1000 ? 200 : ceil > 200 ? 40 : 20;
+    ceil = Math.ceil(ceil / step) * step;
+  } else {
+    // Even-halvable kWh steps so the middle tick (ceil / 2) is ALWAYS exact to displayed precision
+    // (e.g. 0,24 / 0,12 kWh instead of 0,25 / 0,13 kWh).
+    const step =
+      ceil > 2
+        ? 0.4
+        : ceil > 0.5
+          ? 0.2
+          : ceil > 0.1
+            ? 0.04
+            : ceil > 0.02
+              ? 0.02
+              : ceil > 0.004
+                ? 0.004
+                : 0.002;
+    ceil = Math.ceil(ceil / step) * step;
+  }
+  const cleanCeil = Math.round(ceil * 10000) / 10000;
+  return {
+    maxVal: cleanCeil,
+    yTicks: [0, Math.round(cleanCeil * 5000) / 10000, cleanCeil],
+  };
+}
+
 export const ScreenTimeChart = memo(function ScreenTimeChart({
   data,
   metricMode,
@@ -141,26 +180,7 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
   const { maxVal, yTicks } = useMemo(() => {
     const vals = data.map((d) => getChartBarValue(d, metricMode, unitKind));
     const rawMax = Math.max(...vals, averageValue, 0);
-    // Clean nice ceiling (handles both Day-1 tiny Wh readings and full-week kWh/VND cleanly)
-    let ceil = rawMax * 1.22;
-    if (ceil <= 0) {
-      ceil = metricMode === 'cost' ? 100 : unitKind === 'watts' ? 150 : 0.05;
-    } else if (metricMode === 'cost') {
-      const step =
-        ceil > 5000 ? 1000 : ceil > 1000 ? 250 : ceil > 200 ? 50 : ceil > 40 ? 10 : ceil > 10 ? 5 : 2;
-      ceil = Math.ceil(ceil / step) * step;
-    } else if (unitKind === 'watts') {
-      const step = ceil > 200 ? 50 : 25;
-      ceil = Math.ceil(ceil / step) * step;
-    } else {
-      const step =
-        ceil > 2 ? 0.5 : ceil > 0.5 ? 0.1 : ceil > 0.1 ? 0.05 : ceil > 0.02 ? 0.01 : ceil > 0.004 ? 0.002 : 0.001;
-      ceil = Math.ceil(ceil / step) * step;
-    }
-    return {
-      maxVal: ceil,
-      yTicks: [0, ceil * 0.5, ceil],
-    };
+    return computeChartYAxisScale(rawMax, metricMode, unitKind);
   }, [data, metricMode, averageValue, unitKind]);
 
   const formatAxisVal = (v: number): string => {
@@ -169,7 +189,7 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
       if (v >= 1000) return `${(v / 1000).toFixed(v >= 10000 ? 0 : 1).replace('.', ',')}k ₫`;
       return `${Math.round(v)} ₫`;
     }
-    if (unitKind === 'watts') return `${Math.round(v)} W`;
+    if (unitKind === 'watts') return formatWatts(v, 0);
     if (v < 0.01) return `${(v * 1000).toFixed(1).replace('.', ',')} Wh`;
     if (v < 0.1) return `${Math.round(v * 1000)} Wh`;
     return `${v.toFixed(v >= 2 ? 1 : 2).replace('.', ',')} kWh`;

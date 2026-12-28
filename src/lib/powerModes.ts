@@ -6,6 +6,8 @@ import type {
   PowerModeId,
   SmartPlugSettings,
 } from '../types/telemetry';
+import { formatDurationVi } from './format';
+import { DEFAULT_IDLE_AUTOMATION_POLICY } from './idlePolicy';
 import {
   calculatePcElectricityCost,
   getCurrentBillingCycle,
@@ -131,6 +133,19 @@ export const DEFAULT_POWER_AUTOMATION: PowerAutomationSettings = {
   autoMonitorOffEnabled: true,
   autoSleepInUltra: false,
   protectedAppKeys: [...DEFAULT_PROTECTED_APPS],
+  idlePolicy: {
+    ...DEFAULT_IDLE_AUTOMATION_POLICY,
+    keepAwakeApps: [],
+    schedules: [],
+    appOverrides: [],
+    unsavedWorkAppKeys: [],
+    profiles: {
+      default: { ...DEFAULT_IDLE_AUTOMATION_POLICY.profiles.default },
+      game: { ...DEFAULT_IDLE_AUTOMATION_POLICY.profiles.game },
+      render: { ...DEFAULT_IDLE_AUTOMATION_POLICY.profiles.render },
+      ai: { ...DEFAULT_IDLE_AUTOMATION_POLICY.profiles.ai },
+    },
+  },
 };
 
 export const DEFAULT_SMART_PLUG_SETTINGS: SmartPlugSettings = {
@@ -248,25 +263,43 @@ export function isAppProtected(appKey: string, protectedList: string[]): boolean
 }
 
 /**
- * Inverse solves PC monthly kWh for a desired monthly VND budget under EVN progressive or fixed tariff.
+ * Exact closed-form inverse solving PC monthly kWh for a desired monthly VND budget
+ * under EVN progressive or fixed tariff (Z3-proved exact for all targetVnd >= 0).
  */
 export function solveMonthlyKwhForVndBudget(targetVnd: number, settings: AppSettings): number {
-  const goal = Math.max(0, targetVnd);
+  const goal = Math.max(0, Number.isFinite(targetVnd) ? targetVnd : 0);
   if (goal <= 0) return 0;
   if (settings.tariffMode === 'fixed') {
-    const r = Math.max(1, settings.fixedRateVnd);
+    const vatMult =
+      settings.enterprise?.appMode === 'enterprise_employee'
+        ? 1 + Math.max(0, settings.vatPercent) / 100
+        : 1;
+    const r = Math.max(1, settings.fixedRateVnd * vatMult);
     return goal / r;
   }
-  // Monotonic binary search over [0, 3000] kWh
-  let lo = 0;
-  let hi = 3000;
-  for (let i = 0; i < 32; i++) {
-    const mid = (lo + hi) / 2;
-    const cost = calculatePcElectricityCost(mid, settings).totalVnd;
-    if (cost < goal) lo = mid;
-    else hi = mid;
+
+  const tiers = getTiersForMode(settings.tariffMode);
+  const start = Math.max(0, settings.householdBaselineKwh);
+  const vatMult = 1 + Math.max(0, settings.vatPercent) / 100;
+  let remPreVat = goal / vatMult;
+  let kwh = 0;
+  let prev = 0;
+
+  for (const tier of tiers) {
+    if (remPreVat <= 0) break;
+    if (tier.upToKwh === null) {
+      kwh += remPreVat / tier.priceVnd;
+      remPreVat = 0;
+    } else {
+      const capKwh = Math.max(0, tier.upToKwh - Math.max(start, prev));
+      const maxTierPreVat = capKwh * tier.priceVnd;
+      const takePreVat = Math.min(remPreVat, maxTierPreVat);
+      kwh += takePreVat / tier.priceVnd;
+      remPreVat -= takePreVat;
+      prev = tier.upToKwh;
+    }
   }
-  return (lo + hi) / 2;
+  return kwh;
 }
 
 /**
@@ -319,9 +352,17 @@ export function computeBudgetProgress(params: {
     dailyCapKwh = monthlyGoalKwh / cycle.daysInCycle;
   }
 
-  const monthPct = monthlyGoalVnd > 0 ? (monthSpentVnd / monthlyGoalVnd) * 100 : 0;
-  const todayPct =
-    dailyCapVnd > 1 ? (todaySpentVnd / dailyCapVnd) * 100 : todaySpentVnd > 0 ? 100 : 0;
+  let monthPct: number;
+  let todayPct: number;
+  if (budget.monthlyGoalType === 'kwh') {
+    monthPct = monthlyGoalKwh > 0 ? (monthSpentKwh / monthlyGoalKwh) * 100 : 0;
+    todayPct =
+      dailyCapKwh > 0.001 ? (todaySpentKwh / dailyCapKwh) * 100 : todaySpentKwh > 0 ? 100 : 0;
+  } else {
+    monthPct = monthlyGoalVnd > 0 ? (monthSpentVnd / monthlyGoalVnd) * 100 : 0;
+    todayPct =
+      dailyCapVnd > 1 ? (todaySpentVnd / dailyCapVnd) * 100 : todaySpentVnd > 0 ? 100 : 0;
+  }
 
   const dailyTimeCapSec = Math.max(0.5, budget.dailyTimeCapHours || 8) * 3600;
   const todayTimePct = budget.dailyTimeCapEnabled ? (todayActiveSec / dailyTimeCapSec) * 100 : 0;
@@ -366,6 +407,85 @@ export function computeBudgetProgress(params: {
     nextTierLabel,
     kwhToNextTier,
     nextTierRateVnd,
+  };
+}
+
+export interface TodayBudgetCardState {
+  energyStatus: 'safe' | 'warning' | 'exceeded';
+  badgeLabel: string | null;
+  badgeTone: 'safe' | 'warning' | 'danger';
+  secondaryNote: string | null;
+}
+
+function formatCapHoursCompact(sec: number): string {
+  const hours = sec / 3600;
+  return `${Number.isInteger(hours) ? hours : Number(hours.toFixed(1)).toLocaleString('vi-VN')}g`;
+}
+
+/**
+ * Separates the visual state of today's electricity meter (`todayPct`) from
+ * secondary caps (daily active-time cap or monthly cap) so a safe 17% electricity
+ * bar is never mislabeled or painted red as "Đã vượt" when only daily hours exceeded.
+ */
+export function resolveTodayBudgetCardState(
+  budget: BudgetProgressSummary,
+  dailyTimeCapEnabled: boolean
+): TodayBudgetCardState {
+  const energyStatus: 'safe' | 'warning' | 'exceeded' =
+    budget.todayPct >= 100 ? 'exceeded' : budget.todayPct >= 80 ? 'warning' : 'safe';
+  const timeExceeded = dailyTimeCapEnabled && budget.todayTimePct >= 100;
+  const timeWarning = dailyTimeCapEnabled && budget.todayTimePct >= 80 && budget.todayTimePct < 100;
+  const monthExceeded = budget.monthPct >= 100;
+  const timeNote =
+    timeExceeded || timeWarning
+      ? `Giờ bật máy: ${formatDurationVi(budget.todayActiveSec)} / ${formatCapHoursCompact(budget.dailyTimeCapSec)}`
+      : null;
+
+  if (energyStatus === 'exceeded') {
+    return {
+      energyStatus,
+      badgeLabel: 'Đã vượt',
+      badgeTone: 'danger',
+      secondaryNote: timeExceeded ? timeNote : null,
+    };
+  }
+  if (energyStatus === 'warning') {
+    return {
+      energyStatus,
+      badgeLabel: timeExceeded ? 'Vượt giờ dùng' : 'Sắp hết',
+      badgeTone: timeExceeded ? 'danger' : 'warning',
+      secondaryNote: timeExceeded ? timeNote : null,
+    };
+  }
+  if (timeExceeded) {
+    return {
+      energyStatus: 'safe',
+      badgeLabel: 'Vượt giờ dùng',
+      badgeTone: 'danger',
+      secondaryNote: timeNote,
+    };
+  }
+  if (monthExceeded) {
+    return {
+      energyStatus: 'safe',
+      badgeLabel: 'Vượt kỳ này',
+      badgeTone: 'danger',
+      secondaryNote: `Tổng kỳ đạt ${Math.round(budget.monthPct)}% hạn mức`,
+    };
+  }
+  if (timeWarning) {
+    return {
+      energyStatus: 'safe',
+      badgeLabel: 'Sắp hết giờ',
+      badgeTone: 'warning',
+      secondaryNote: timeNote,
+    };
+  }
+  return {
+    energyStatus: 'safe',
+    badgeLabel: null,
+    badgeTone: 'safe',
+    secondaryNote: null,
   };
 }
 

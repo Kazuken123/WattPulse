@@ -1,5 +1,14 @@
 export function formatWatts(w: number, decimals = 1): string {
   if (!Number.isFinite(w)) return '0 W';
+  const rounded = Number(w.toFixed(decimals));
+  if (Math.abs(rounded) >= 1000) {
+    const kw = w / 1000;
+    const kwDecimals = Math.abs(kw) >= 100 ? 1 : 2;
+    const trimmed = kw
+      .toFixed(kwDecimals)
+      .replace(/\.?0+$/, '');
+    return `${trimmed.replace('.', ',')} kW`;
+  }
   return `${w.toFixed(decimals).replace('.', ',')} W`;
 }
 
@@ -29,6 +38,40 @@ export function formatVnd(vnd: number, compact = false): string {
     return `${vnd.toFixed(1).replace('.', ',')} ₫`;
   }
   return `${Math.round(vnd).toLocaleString('vi-VN')} ₫`;
+}
+
+/**
+ * Largest-remainder (Hamilton) integer apportionment so sibling rounded VND or percentage rows
+ * ALWAYS sum strictly to their displayed total without losing/gaining 1–2 units to rounding drift.
+ */
+export function allocateLargestRemainder(values: number[], targetSum?: number): number[] {
+  if (values.length === 0) return [];
+  const clean = values.map((v) => (Number.isFinite(v) && v > 0 ? v : 0));
+  const rawTotal = clean.reduce((a, b) => a + b, 0);
+  const goal =
+    targetSum !== undefined && Number.isFinite(targetSum)
+      ? Math.max(0, Math.round(targetSum))
+      : Math.round(rawTotal);
+
+  if (goal === 0 || rawTotal <= 0) {
+    return clean.map(() => 0);
+  }
+
+  const scale = goal / rawTotal;
+  const scaled = clean.map((v) => v * scale);
+  const floors = scaled.map((v) => Math.floor(v));
+  let remainder = goal - floors.reduce((a, b) => a + b, 0);
+
+  const order = scaled
+    .map((v, i) => ({ i, frac: v - floors[i], raw: clean[i] }))
+    .sort((a, b) => b.frac - a.frac || b.raw - a.raw || a.i - b.i);
+
+  const out = [...floors];
+  for (let k = 0; k < order.length && remainder > 0; k++) {
+    out[order[k].i] += 1;
+    remainder -= 1;
+  }
+  return out;
 }
 
 export function formatDurationVi(totalSeconds: number): string {

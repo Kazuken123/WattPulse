@@ -1,4 +1,5 @@
 import type { DisplayAppRow } from '../components/AppUsageList';
+import { kwhToVnd } from './tariff';
 import type {
   AppAccumulated,
   AppCategoryId,
@@ -65,6 +66,206 @@ export function resolveAppHistoryBuckets(params: {
       .filter((d) => d.date >= start && d.date <= todayKey)
       .map((d) => d.apps),
     isViewingPastDay: false,
+  };
+}
+
+export interface AppWallReconciliation {
+  wallKwh: number;
+  wallCostVnd: number;
+  visibleAppsKwh: number;
+  visibleAppsCostVnd: number;
+  hiddenBackgroundKwh: number;
+  hiddenBackgroundCostVnd: number;
+  allAppsKwh: number;
+  allAppsCostVnd: number;
+  /** Portion of measured CPU/GPU compute energy not attributed to live app dynamic load (silicon idle baseline + short-lived OS tasks). */
+  unattributedComputeKwh: number;
+  unattributedComputeCostVnd: number;
+  /** Display + Peripherals + Motherboard/RAM/SSD/Cooling/PSU + Sleep standby energy. */
+  hardwareOverheadKwh: number;
+  hardwareOverheadCostVnd: number;
+  overheadKwh: number;
+  overheadCostVnd: number;
+  appsSharePct: number;
+  computeSharePct: number;
+}
+
+/**
+ * Resolves the total PC wall energy (kWh) for the exact same time window selected
+ * in Apps history (`hour`, `today`, `week`, `month`, `year`, or calendar past day).
+ */
+export function resolvePeriodWallKwh(params: {
+  days: DayRecord[];
+  scope: AppHistoryScopeKind;
+  selectedDate: string | null;
+  todayKey: string;
+  curHour: number;
+  weekStart: string;
+  billingStartDateKey: string;
+  currentYearPrefix: string;
+  liveTodayKwh?: number;
+  liveMonthKwh?: number;
+}): number {
+  const {
+    days,
+    scope,
+    selectedDate,
+    todayKey,
+    curHour,
+    weekStart,
+    billingStartDateKey,
+    currentYearPrefix,
+    liveTodayKwh = 0,
+    liveMonthKwh = 0,
+  } = params;
+
+  const isViewingPastDay = selectedDate !== null && selectedDate !== todayKey;
+  if (isViewingPastDay && selectedDate) {
+    return Math.max(0, days.find((d) => d.date === selectedDate)?.kwh ?? 0);
+  }
+
+  const todayRec = days.find((d) => d.date === todayKey);
+  const liveExtraToday = Math.max(0, liveTodayKwh - (todayRec?.kwh ?? 0));
+
+  if (scope === 'hour') {
+    return Math.max(0, (todayRec?.hours[curHour]?.kwh ?? 0) + liveExtraToday);
+  }
+  if (scope === 'today') {
+    return Math.max(todayRec?.kwh ?? 0, liveTodayKwh, 0);
+  }
+
+  const start =
+    scope === 'year'
+      ? currentYearPrefix
+      : scope === 'month'
+        ? billingStartDateKey
+        : weekStart;
+
+  const histSum = days
+    .filter((d) => d.date >= start && d.date <= todayKey)
+    .reduce((acc, d) => acc + Math.max(0, d.kwh), 0);
+
+  if (scope === 'month') {
+    return Math.max(histSum + liveExtraToday, liveMonthKwh, 0);
+  }
+  return Math.max(0, histSum + liveExtraToday);
+}
+
+/**
+ * Resolves the total measured CPU+GPU compute energy (kWh) for the exact same time window
+ * selected in Apps history so Apps reconciliation matches Overview's `CPU & GPU` readout 1:1.
+ */
+export function resolvePeriodComputeKwh(params: {
+  days: DayRecord[];
+  scope: AppHistoryScopeKind;
+  selectedDate: string | null;
+  todayKey: string;
+  curHour: number;
+  weekStart: string;
+  billingStartDateKey: string;
+  currentYearPrefix: string;
+  liveTodayKwh?: number;
+  liveComputeShare?: number;
+}): number {
+  const {
+    days,
+    scope,
+    selectedDate,
+    todayKey,
+    curHour,
+    weekStart,
+    billingStartDateKey,
+    currentYearPrefix,
+    liveTodayKwh = 0,
+    liveComputeShare = 0,
+  } = params;
+
+  const isViewingPastDay = selectedDate !== null && selectedDate !== todayKey;
+  if (isViewingPastDay && selectedDate) {
+    return Math.max(0, days.find((d) => d.date === selectedDate)?.categoryKwh.compute ?? 0);
+  }
+
+  const todayRec = days.find((d) => d.date === todayKey);
+  const liveExtraCompute =
+    Math.max(0, liveTodayKwh - (todayRec?.kwh ?? 0)) *
+    Math.max(0, Math.min(1, liveComputeShare));
+
+  if (scope === 'hour') {
+    return Math.max(0, (todayRec?.hours[curHour]?.categoryKwh.compute ?? 0) + liveExtraCompute);
+  }
+  if (scope === 'today') {
+    return Math.max(0, (todayRec?.categoryKwh.compute ?? 0) + liveExtraCompute);
+  }
+
+  const start =
+    scope === 'year'
+      ? currentYearPrefix
+      : scope === 'month'
+        ? billingStartDateKey
+        : weekStart;
+
+  const histSum = days
+    .filter((d) => d.date >= start && d.date <= todayKey)
+    .reduce((acc, d) => acc + Math.max(0, d.categoryKwh.compute), 0);
+
+  return Math.max(0, histSum + liveExtraCompute);
+}
+
+/**
+ * Reconciles per-app attributed dynamic compute energy (CPU/GPU) against both
+ * measured total CPU/GPU compute energy and total machine wall energy so:
+ *   visibleApps + hiddenBackground + unattributedCompute + hardwareOverhead === wallKwh.
+ */
+export function computeAppWallReconciliation(params: {
+  wallKwh: number;
+  visibleAppsKwh: number;
+  hiddenBackgroundKwh: number;
+  effectiveRateVndPerKwh: number;
+  computeKwh?: number;
+}): AppWallReconciliation {
+  const rate = Math.max(0, params.effectiveRateVndPerKwh);
+  const visibleAppsKwh = Math.max(0, params.visibleAppsKwh);
+  const hiddenBackgroundKwh = Math.max(0, params.hiddenBackgroundKwh);
+  const allAppsKwh = visibleAppsKwh + hiddenBackgroundKwh;
+  const wallKwh = Math.max(allAppsKwh, Math.max(0, params.wallKwh));
+
+  const boundedComputeKwh =
+    params.computeKwh !== undefined && Number.isFinite(params.computeKwh)
+      ? Math.min(wallKwh, Math.max(allAppsKwh, Math.max(0, params.computeKwh)))
+      : allAppsKwh;
+  const unattributedComputeKwh = Math.max(0, boundedComputeKwh - allAppsKwh);
+  const hardwareOverheadKwh = Math.max(0, wallKwh - boundedComputeKwh);
+  const overheadKwh = unattributedComputeKwh + hardwareOverheadKwh;
+
+  const visibleAppsCostVnd = kwhToVnd(visibleAppsKwh, rate);
+  const hiddenBackgroundCostVnd = kwhToVnd(hiddenBackgroundKwh, rate);
+  const allAppsCostVnd = visibleAppsCostVnd + hiddenBackgroundCostVnd;
+  const wallCostVnd = kwhToVnd(wallKwh, rate);
+  const unattributedComputeCostVnd = kwhToVnd(unattributedComputeKwh, rate);
+  const hardwareOverheadCostVnd = Math.max(0, wallCostVnd - allAppsCostVnd - unattributedComputeCostVnd);
+  const overheadCostVnd = Math.max(0, wallCostVnd - allAppsCostVnd);
+  const appsSharePct =
+    wallKwh > 1e-9 ? Math.min(100, Math.max(0, (allAppsKwh / wallKwh) * 100)) : 0;
+  const computeSharePct =
+    wallKwh > 1e-9 ? Math.min(100, Math.max(0, (boundedComputeKwh / wallKwh) * 100)) : 0;
+
+  return {
+    wallKwh,
+    wallCostVnd,
+    visibleAppsKwh,
+    visibleAppsCostVnd,
+    hiddenBackgroundKwh,
+    hiddenBackgroundCostVnd,
+    allAppsKwh,
+    allAppsCostVnd,
+    unattributedComputeKwh,
+    unattributedComputeCostVnd,
+    hardwareOverheadKwh,
+    hardwareOverheadCostVnd,
+    overheadKwh,
+    overheadCostVnd,
+    appsSharePct,
+    computeSharePct,
   };
 }
 

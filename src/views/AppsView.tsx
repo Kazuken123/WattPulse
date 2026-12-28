@@ -6,6 +6,7 @@ import {
   getMarginalRateVndPerKwh,
 } from '../lib/tariff';
 import {
+  allocateLargestRemainder,
   formatDurationVi,
   formatKwh,
   formatLocalDateKey,
@@ -15,7 +16,10 @@ import {
 import { formatDayStepperLabel, shiftDateKey } from '../lib/dailyHistory';
 import {
   classifyApp,
+  computeAppWallReconciliation,
   resolveAppHistoryBuckets,
+  resolvePeriodComputeKwh,
+  resolvePeriodWallKwh,
   type AppCategoryId,
   type AppChartMetric,
   type AppHistoryScopeKind,
@@ -37,6 +41,7 @@ interface AppsViewProps {
   metricMode: MetricMode;
   onMetricModeChange: (m: MetricMode) => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onOpenHardware?: () => void;
 }
 
 export function AppsView({
@@ -46,6 +51,7 @@ export function AppsView({
   metricMode,
   onMetricModeChange: _onMetricModeChange,
   onUpdateSettings,
+  onOpenHardware,
 }: AppsViewProps) {
   // Independent local unit controls so switching History metric never silently alters Live or Overview.
   const [liveMetricMode, setLiveMetricMode] = useState<MetricMode>(metricMode);
@@ -80,7 +86,7 @@ export function AppsView({
         .filter((d) => d.date >= billingCycle.startDateKey && d.date <= billingCycle.endDateKey)
         .reduce((a, d) => a + d.kwh, 0)
     );
-    return mKwh > 0.05
+    return mKwh > 0.01
       ? calculatePcElectricityCost(mKwh, settings).effectiveRateVndPerKwh
       : getMarginalRateVndPerKwh(mKwh, settings);
   }, [history.days, billingCycle, snapshot?.monthKwh, settings]);
@@ -196,20 +202,99 @@ export function AppsView({
     [buckets, isViewingPastDay, snapshot?.apps, history.appIcons, effectiveRate]
   );
 
+  const periodWallKwh = useMemo(
+    () =>
+      resolvePeriodWallKwh({
+        days: history.days,
+        scope,
+        selectedDate,
+        todayKey,
+        curHour,
+        weekStart,
+        billingStartDateKey: billingCycle.startDateKey,
+        currentYearPrefix,
+        liveTodayKwh: snapshot?.todayKwh ?? 0,
+        liveMonthKwh: snapshot?.monthKwh ?? 0,
+      }),
+    [
+      history.days,
+      scope,
+      selectedDate,
+      todayKey,
+      curHour,
+      weekStart,
+      billingCycle.startDateKey,
+      currentYearPrefix,
+      snapshot?.todayKwh,
+      snapshot?.monthKwh,
+    ]
+  );
+
+  const periodComputeKwh = useMemo(() => {
+    const cw = snapshot?.categoryWatts;
+    const catSum = cw ? cw.compute + cw.display + cw.peripheral + cw.system : 0;
+    const liveComputeShare = cw && catSum > 0.1 ? cw.compute / catSum : 0;
+    return resolvePeriodComputeKwh({
+      days: history.days,
+      scope,
+      selectedDate,
+      todayKey,
+      curHour,
+      weekStart,
+      billingStartDateKey: billingCycle.startDateKey,
+      currentYearPrefix,
+      liveTodayKwh: snapshot?.todayKwh ?? 0,
+      liveComputeShare,
+    });
+  }, [
+    history.days,
+    scope,
+    selectedDate,
+    todayKey,
+    curHour,
+    weekStart,
+    billingCycle.startDateKey,
+    currentYearPrefix,
+    snapshot?.todayKwh,
+    snapshot?.categoryWatts,
+  ]);
+
   // Synchronize the background system process filter across BOTH List and Donut views
-  const { listRows, hiddenBackgroundCount } = useMemo(() => {
+  const { listRows, hiddenBackgroundCount, visibleAppsKwh, hiddenBackgroundKwh } = useMemo(() => {
     let hidden = 0;
+    let visKwh = 0;
+    let hidKwh = 0;
     const filtered: typeof rows = [];
     for (const row of rows) {
       const cls = classifyApp(row, settings.customAppCategories);
       if (cls.isBackgroundSystem) {
         hidden++;
-        if (hideBackgroundSystem) continue;
+        if (hideBackgroundSystem) {
+          hidKwh += row.kwh;
+          continue;
+        }
       }
+      visKwh += row.kwh;
       filtered.push(row);
     }
-    return { listRows: filtered, hiddenBackgroundCount: hidden };
+    return {
+      listRows: filtered,
+      hiddenBackgroundCount: hidden,
+      visibleAppsKwh: visKwh,
+      hiddenBackgroundKwh: hidKwh,
+    };
   }, [rows, settings.customAppCategories, hideBackgroundSystem]);
+
+  const listReconciliation = useMemo(() => {
+    if (activeMetric === 'time' || periodWallKwh <= 0.0001) return null;
+    return computeAppWallReconciliation({
+      wallKwh: periodWallKwh,
+      visibleAppsKwh,
+      hiddenBackgroundKwh,
+      effectiveRateVndPerKwh: effectiveRate,
+      computeKwh: periodComputeKwh,
+    });
+  }, [activeMetric, periodWallKwh, periodComputeKwh, visibleAppsKwh, hiddenBackgroundKwh, effectiveRate]);
 
   const topLiveNow = snapshot?.apps.reduce(
     (top, row) => (row.watts > top.watts ? row : top),
@@ -399,15 +484,83 @@ export function AppsView({
             onSwitchToEnergy={() => handleActiveMetricChange('energy')}
             onResetToday={isViewingPastDay ? () => handleSelectCalendarDate(todayKey) : undefined}
             periodLabel={periodLabel}
+            wallTotalKwh={periodWallKwh}
+            computeTotalKwh={periodComputeKwh}
+            effectiveRateVndPerKwh={effectiveRate}
+            onOpenHardware={onOpenHardware}
           />
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2.5 border-y border-[var(--border-hairline)] py-2.5 text-[12px] text-[var(--text-secondary)]">
-              <span>
-                {hideBackgroundSystem && hiddenBackgroundCount > 0
-                  ? `Đang hiển thị ${listRows.length} ứng dụng (đã ẩn ${hiddenBackgroundCount} tiến trình nền · tổng % tính sau lọc).`
-                  : `Đang hiển thị ${listRows.length} ứng dụng · tỷ trọng tính trên tổng ứng dụng trong ${periodLabel.toLowerCase()}.`}
-              </span>
+              <div className="min-w-0 space-y-0.5">
+                <div>
+                  {hideBackgroundSystem && hiddenBackgroundCount > 0
+                    ? `Đang hiển thị ${listRows.length} ứng dụng (đã ẩn ${hiddenBackgroundCount} tiến trình nền · tổng % tính sau lọc).`
+                    : `Đang hiển thị ${listRows.length} ứng dụng · tỷ trọng tính trên phần tải động CPU/GPU theo ứng dụng trong ${periodLabel.toLowerCase()}.`}
+                </div>
+                {listReconciliation && (() => {
+                  const hasHidden = hideBackgroundSystem && listReconciliation.hiddenBackgroundKwh > 0.00005;
+                  const hasIdleCompute = listReconciliation.unattributedComputeKwh > 0.0001;
+                  const costAlloc =
+                    activeMetric === 'cost' && listReconciliation.wallCostVnd >= 10
+                      ? allocateLargestRemainder(
+                          [
+                            listReconciliation.visibleAppsCostVnd,
+                            hasHidden ? listReconciliation.hiddenBackgroundCostVnd : 0,
+                            hasIdleCompute ? listReconciliation.unattributedComputeCostVnd : 0,
+                            listReconciliation.hardwareOverheadCostVnd,
+                          ],
+                          Math.round(listReconciliation.wallCostVnd)
+                        )
+                      : null;
+                  return (
+                    <div className="font-mono-num text-[11.5px] text-[var(--text-tertiary)]">
+                      {hasHidden ? (
+                        <>
+                          Ứng dụng hiển thị:{' '}
+                          <strong className="text-[var(--text-primary)]">
+                            {activeMetric === 'cost'
+                              ? formatVnd(costAlloc ? costAlloc[0] : listReconciliation.visibleAppsCostVnd)
+                              : formatKwh(listReconciliation.visibleAppsKwh, true)}
+                          </strong>{' '}
+                          · Nền đã ẩn:{' '}
+                          {activeMetric === 'cost'
+                            ? formatVnd(costAlloc ? costAlloc[1] : listReconciliation.hiddenBackgroundCostVnd)
+                            : formatKwh(listReconciliation.hiddenBackgroundKwh, true)}{' '}
+                        </>
+                      ) : (
+                        <>
+                          Tải động ứng dụng:{' '}
+                          <strong className="text-[var(--text-primary)]">
+                            {activeMetric === 'cost'
+                              ? formatVnd(costAlloc ? costAlloc[0] : listReconciliation.allAppsCostVnd)
+                              : formatKwh(listReconciliation.allAppsKwh, true)}
+                          </strong>{' '}
+                          ({Math.round(listReconciliation.appsSharePct)}%){' '}
+                        </>
+                      )}
+                      {hasIdleCompute && (
+                        <>
+                          · CPU/GPU nền tĩnh:{' '}
+                          {activeMetric === 'cost'
+                            ? formatVnd(costAlloc ? costAlloc[2] : listReconciliation.unattributedComputeCostVnd)
+                            : formatKwh(listReconciliation.unattributedComputeKwh, true)}{' '}
+                        </>
+                      )}
+                      · Màn hình, ngoại vi &amp; hệ thống:{' '}
+                      {activeMetric === 'cost'
+                        ? formatVnd(costAlloc ? costAlloc[3] : listReconciliation.hardwareOverheadCostVnd)
+                        : formatKwh(listReconciliation.hardwareOverheadKwh, true)}{' '}
+                      · Tổng cả máy:{' '}
+                      <strong className="text-[var(--text-primary)]">
+                        {activeMetric === 'cost'
+                          ? formatVnd(listReconciliation.wallCostVnd)
+                          : formatKwh(listReconciliation.wallKwh, true)}
+                      </strong>
+                    </div>
+                  );
+                })()}
+              </div>
               <ChoiceChip
                 active={hideBackgroundSystem}
                 onClick={handleToggleHideBackground}

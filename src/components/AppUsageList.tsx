@@ -92,10 +92,10 @@ export function aggregateAppUsage(
       name: getAppDisplayName(row),
       costVnd: kwhToVnd(row.kwh, effectiveRate),
       avgWatts:
-        row.samples > 0
-          ? row.sumWatts / row.samples
-          : duration > 0
-            ? (row.kwh * 3_600_000) / duration
+        duration > 0 && row.kwh > 0
+          ? (row.kwh * 3_600_000) / duration
+          : row.samples > 0
+            ? row.sumWatts / row.samples
             : 0,
       liveWatts: live?.watts ?? 0,
       isForeground: Boolean(live?.isForeground),

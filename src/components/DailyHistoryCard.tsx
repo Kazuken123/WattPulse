@@ -336,7 +336,9 @@ export const DailyHistoryCard = memo(function DailyHistoryCard({
                   </div>
                   <div className="text-[11px] text-[var(--text-tertiary)] truncate">
                     {day.hasData
-                      ? `${formatDurationVi(day.activeSec)} · TB ${formatWatts(day.avgWatts, 0)}`
+                      ? day.activeSec > 0
+                        ? `${formatDurationVi(day.activeSec)}${day.sleepSec >= 60 ? ` · Ngủ ${formatDurationVi(day.sleepSec)}` : ''} · TB ${formatWatts(day.avgWatts, 0)}`
+                        : `Ngủ ${formatDurationVi(day.sleepSec)}`
                       : getEmptyDayStatusLabel(day)}
                   </div>
                 </div>

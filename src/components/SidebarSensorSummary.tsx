@@ -63,8 +63,9 @@ export function SidebarSensorSummary({ snapshot }: SidebarSensorSummaryProps) {
   const computeBlocks = snapshot ? buildComputeMetricBlocks(snapshot) : null;
   const secondaryRows = snapshot
     ? ([
-        ['Màn hình', snapshot.displayWatts],
-        ['Ngoại vi', snapshot.peripheralWatts],
+        ['Màn hình', snapshot.displayWatts, 'Màn hình hiển thị'],
+        ['Ngoại vi', snapshot.peripheralWatts, 'Chuột, bàn phím, tai nghe và thiết bị USB'],
+        ['Hệ thống', snapshot.categoryWatts.system, 'RAM, bo mạch, SSD, quạt và hao hụt nguồn PSU'],
       ] as const)
     : null;
 
@@ -140,8 +141,8 @@ export function SidebarSensorSummary({ snapshot }: SidebarSensorSummaryProps) {
           </div>
 
           <dl className="mt-2.5 space-y-1.5 px-1.5 min-[1120px]:px-2">
-            {secondaryRows.map(([name, watts]) => (
-              <div key={name} className="flex items-center justify-between">
+            {secondaryRows.map(([name, watts, hint]) => (
+              <div key={name} className="flex items-center justify-between" title={hint}>
                 <dt className="text-[var(--text-secondary)]">{name}</dt>
                 <dd className="font-medium text-[var(--text-primary)]">{formatWatts(watts)}</dd>
               </div>

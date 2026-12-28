@@ -14,6 +14,7 @@ import {
   kwhToVnd,
 } from '../lib/tariff';
 import {
+  allocateLargestRemainder,
   formatDurationVi,
   formatKwh,
   formatLocalDateKey,
@@ -21,7 +22,23 @@ import {
   formatVnd,
   formatWatts,
 } from '../lib/format';
-import { computeBudgetProgress, DEFAULT_BUDGET_SETTINGS } from '../lib/powerModes';
+import {
+  computeBudgetProgress,
+  DEFAULT_BUDGET_SETTINGS,
+  DEFAULT_POWER_AUTOMATION,
+  resolveTodayBudgetCardState,
+} from '../lib/powerModes';
+import {
+  describeIdlePolicyHeadlineVi,
+  formatCountdownMmSs,
+  normalizeIdlePolicy,
+} from '../lib/idlePolicy';
+import {
+  computeWeeklyKeepAwakeMinutes,
+  formatTimetableDurationVi,
+} from '../lib/keepAwakeTimetable';
+import type { PowerNavigationFocus } from './PowerBudgetView';
+import { activeAvgWatts, activeKwhOf } from '../lib/sleepEnergy';
 import { AnimatedNumber } from '../components/AnimatedNumber';
 import {
   ScreenTimeChart,
@@ -65,7 +82,10 @@ interface OverviewViewProps {
   metricMode: MetricMode;
   onMetricModeChange: (m: MetricMode) => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onNavigate: (tab: 'overview' | 'power' | 'hardware' | 'apps' | 'settings') => void;
+  onNavigate: (
+    tab: 'overview' | 'power' | 'hardware' | 'apps' | 'settings',
+    options?: { powerFocus?: PowerNavigationFocus }
+  ) => void;
 }
 
 export function OverviewView({
@@ -216,16 +236,21 @@ export function OverviewView({
   }, [history.days, todayKey]);
 
   const forecast = useMemo(() => {
+    const todayKwhLive = snapshot?.todayKwh ?? todayRecord?.kwh ?? 0;
+    const todayActiveLive = snapshot?.todayActiveSec ?? todayRecord?.activeSec ?? 0;
+    const todaySleepKwhLive = snapshot?.todaySleepKwh ?? todayRecord?.sleepKwh ?? 0;
     const todayAvgW =
-      todayRecord && todayRecord.samples > 0
+      activeAvgWatts(todayKwhLive, todaySleepKwhLive, todayActiveLive) ??
+      (todayRecord && todayRecord.samples > 0
         ? todayRecord.sumWatts / todayRecord.samples
-        : snapshot?.wallWatts ?? 0;
+        : snapshot?.wallWatts ?? 0);
 
     return computeForecast({
       completedDays: forecastHistory.completed,
-      todayKwh: snapshot?.todayKwh ?? todayRecord?.kwh ?? 0,
-      todayActiveSec: snapshot?.todayActiveSec ?? todayRecord?.activeSec ?? 0,
+      todayKwh: todayKwhLive,
+      todayActiveSec: todayActiveLive,
       todayAvgWatts: todayAvgW,
+      todaySleepKwh: todaySleepKwhLive,
       liveWallWatts: snapshot?.wallWatts ?? 0,
       settings,
       daysInCycle: billingCycle.daysInCycle,
@@ -233,7 +258,7 @@ export function OverviewView({
       actualMonthKwh: monthKwhTotal,
       earliestTrackedDateKey: forecastHistory.earliestTrackedDateKey,
     });
-  }, [forecastHistory, todayRecord, snapshot?.todayActiveSec, snapshot?.todayKwh, snapshot?.wallWatts, settings, billingCycle, monthKwhTotal]);
+  }, [forecastHistory, todayRecord, snapshot?.todayActiveSec, snapshot?.todayKwh, snapshot?.todaySleepKwh, snapshot?.wallWatts, settings, billingCycle, monthKwhTotal]);
 
   const catToCost = (c: CategoryWatts): CategoryWatts => ({
     compute: kwhToVnd(c.compute, effectiveRate),
@@ -243,7 +268,18 @@ export function OverviewView({
   });
 
   // Build chart data based on timeframe (or drilled day)
-  const { chartData, chartTitle, heroKwh, heroVnd, heroAvgWatts, avgLineValue, unitKind, activeCatKwh } =
+  const {
+    chartData,
+    chartTitle,
+    heroKwh,
+    heroVnd,
+    heroAvgWatts,
+    heroSleepSec,
+    heroSleepKwh,
+    avgLineValue,
+    unitKind,
+    activeCatKwh,
+  } =
     useMemo(() => {
       const targetDay = isViewingPastDay ? drilledRecord : todayRecord;
 
@@ -257,27 +293,42 @@ export function OverviewView({
               ? snapshot?.todayKwh ?? 0
               : 0;
 
+        const snapCatSum = snapshot
+          ? Math.max(
+              0.1,
+              snapshot.categoryWatts.compute +
+                snapshot.categoryWatts.display +
+                snapshot.categoryWatts.peripheral +
+                snapshot.categoryWatts.system
+            )
+          : 1;
+
         const bars: ChartBarDatum[] = [];
         for (let h = 0; h < 24; h++) {
           const hb = targetDay?.hours[h];
           const isCur = !isViewingPastDay && h === curHour;
           const kwh = (hb?.kwh ?? 0) + (isCur ? liveExtraKwh : 0);
           const cost = kwhToVnd(kwh, effectiveRate);
+          const hbActive = hb?.activeSec ?? 0;
+          const hbSleepSec = hb?.sleepSec ?? 0;
+          const hbSleepKwh = hb?.sleepKwh ?? 0;
           const avgW =
-            hb && hb.samples > 0
-              ? hb.sumWatts / hb.samples
-              : isCur && isLiveToday
-                ? snapshot?.wallWatts ?? 0
-                : 0;
+            activeAvgWatts(kwh, hbSleepKwh, hbActive) ??
+            (hbActive <= 0 && hbSleepSec > 0 && hbSleepKwh > 0
+              ? (hbSleepKwh * 3_600_000) / hbSleepSec
+              : hb && hb.samples > 0
+                ? hb.sumWatts / hb.samples
+                : isCur && isLiveToday
+                  ? snapshot?.wallWatts ?? 0
+                  : 0);
           const baseCat = hb?.categoryKwh ?? { compute: 0, display: 0, peripheral: 0, system: 0 };
-          const wallSum = Math.max(1, snapshot?.wallWatts ?? 1);
           const cKwh: CategoryWatts =
             isCur && liveExtraKwh > 0 && snapshot
               ? {
-                  compute: baseCat.compute + liveExtraKwh * (snapshot.categoryWatts.compute / wallSum),
-                  display: baseCat.display + liveExtraKwh * (snapshot.categoryWatts.display / wallSum),
-                  peripheral: baseCat.peripheral + liveExtraKwh * (snapshot.categoryWatts.peripheral / wallSum),
-                  system: baseCat.system + liveExtraKwh * (snapshot.categoryWatts.system / wallSum),
+                  compute: baseCat.compute + liveExtraKwh * (snapshot.categoryWatts.compute / snapCatSum),
+                  display: baseCat.display + liveExtraKwh * (snapshot.categoryWatts.display / snapCatSum),
+                  peripheral: baseCat.peripheral + liveExtraKwh * (snapshot.categoryWatts.peripheral / snapCatSum),
+                  system: baseCat.system + liveExtraKwh * (snapshot.categoryWatts.system / snapCatSum),
                 }
               : baseCat;
 
@@ -289,7 +340,7 @@ export function OverviewView({
             costVnd: cost,
             avgWatts: avgW,
             peakWatts: Math.max(hb?.peakWatts ?? 0, isCur ? snapshot?.wallWatts ?? 0 : 0),
-            activeSec: hb?.activeSec ?? 0,
+            activeSec: hbActive,
             categoryKwh: cKwh,
             categoryCostVnd: catToCost(cKwh),
             isCurrent: isCur,
@@ -298,19 +349,37 @@ export function OverviewView({
         }
 
         const nonZero = bars.filter((b) => b.kwh > 0);
-        const avgKwh =
-          nonZero.length > 0 ? nonZero.reduce((a, b) => a + b.kwh, 0) / nonZero.length : 0;
         const totalKwh = isLiveToday
           ? Math.max(targetDay?.kwh ?? 0, snapshot?.todayKwh ?? 0)
           : targetDay?.kwh ?? 0;
+        const totalActiveSec = isLiveToday
+          ? Math.max(targetDay?.activeSec ?? 0, snapshot?.todayActiveSec ?? 0)
+          : targetDay?.activeSec ?? 0;
+        const totalSleepSec = isLiveToday
+          ? Math.max(targetDay?.sleepSec ?? 0, snapshot?.todaySleepSec ?? 0)
+          : targetDay?.sleepSec ?? 0;
+        const totalSleepKwh = isLiveToday
+          ? Math.max(targetDay?.sleepKwh ?? 0, snapshot?.todaySleepKwh ?? 0)
+          : targetDay?.sleepKwh ?? 0;
         const totalVnd = isLiveToday
           ? snapshot?.todayCostVnd ?? kwhToVnd(totalKwh, effectiveRate)
           : kwhToVnd(totalKwh, effectiveRate);
         const avgW =
-          targetDay && targetDay.samples > 0
-            ? targetDay.sumWatts / targetDay.samples
-            : isLiveToday
-              ? snapshot?.wallWatts ?? 0
+          activeAvgWatts(totalKwh, totalSleepKwh, totalActiveSec) ??
+          (totalActiveSec <= 0 && totalSleepSec > 0 && totalSleepKwh > 0
+            ? (totalSleepKwh * 3_600_000) / totalSleepSec
+            : targetDay && targetDay.samples > 0
+              ? targetDay.sumWatts / targetDay.samples
+              : isLiveToday
+                ? snapshot?.wallWatts ?? 0
+                : 0);
+        // Align the 24-hour chart TB reference line with the active hourly average rate (avgW / 1000 kWh/h)
+        // so sleep-only or partial hours never drag TB far below the displayed average watts.
+        const avgKwh =
+          totalActiveSec > 0 && avgW > 0
+            ? avgW / 1000
+            : nonZero.length > 0
+              ? nonZero.reduce((a, b) => a + b.kwh, 0) / nonZero.length
               : 0;
 
         const pastLabel =
@@ -325,6 +394,8 @@ export function OverviewView({
           heroKwh: totalKwh,
           heroVnd: totalVnd,
           heroAvgWatts: avgW,
+          heroSleepSec: totalSleepSec,
+          heroSleepKwh: totalSleepKwh,
           avgLineValue: metricMode === 'cost' ? kwhToVnd(avgKwh, effectiveRate) : avgKwh,
           unitKind: 'kwh' as const,
           activeCatKwh: bars.reduce((sum, bar) => ({
@@ -336,11 +407,45 @@ export function OverviewView({
         };
       }
 
-      // 2. HOURLY LIVE (Last 60 minutes rolling per-minute bars!)
+      // 2. HOURLY LIVE (Last 60 minutes rolling per-minute bars with sleep/off gaps preserved!)
       if (timeframe === 'hourly') {
         const currentMinute = Math.floor(Date.now() / 60000);
-        const mins = history.recentMinutes.filter(m => Math.floor(m.ts / 60000) > currentMinute - 60).slice(-60);
-        const bars: ChartBarDatum[] = mins.map((m, i) => {
+        const minMap = new Map<number, (typeof history.recentMinutes)[number]>();
+        for (const m of history.recentMinutes) {
+          const slot = Math.floor(m.ts / 60000);
+          if (slot > currentMinute - 60 && slot <= currentMinute) {
+            minMap.set(slot, m);
+          }
+        }
+        const slots = Array.from(minMap.keys()).sort((a, b) => a - b);
+        const startSlot =
+          slots.length > 0
+            ? Math.max(currentMinute - 59, Math.min(slots[0], currentMinute - 11))
+            : currentMinute - 11;
+        const bars: ChartBarDatum[] = [];
+        for (let slot = startSlot; slot <= currentMinute; slot++) {
+          const m = minMap.get(slot);
+          const slotDate = new Date(slot * 60000);
+          const slotLabel =
+            m?.label ||
+            `${String(slotDate.getHours()).padStart(2, '0')}:${String(slotDate.getMinutes()).padStart(2, '0')}`;
+          if (!m) {
+            bars.push({
+              key: `m-gap-${slot}`,
+              label: slotLabel,
+              fullTitle: `Phút ${slotLabel} (nghỉ / tắt máy)`,
+              kwh: 0,
+              costVnd: 0,
+              avgWatts: 0,
+              peakWatts: 0,
+              activeSec: 0,
+              categoryKwh: { compute: 0, display: 0, peripheral: 0, system: 0 },
+              categoryCostVnd: { compute: 0, display: 0, peripheral: 0, system: 0 },
+              isCurrent: slot === currentMinute,
+              clickable: false,
+            });
+            continue;
+          }
           const kwh = m.kwh;
           const cost = kwhToVnd(kwh, effectiveRate);
           const cw = m.categoryWatts;
@@ -351,10 +456,10 @@ export function OverviewView({
             peripheral: (cw.peripheral / sumW) * kwh,
             system: (cw.system / sumW) * kwh,
           };
-          return {
-            key: `m-${m.label}-${i}`,
-            label: m.label,
-            fullTitle: `Phút ${m.label}`,
+          bars.push({
+            key: `m-${slot}`,
+            label: slotLabel,
+            fullTitle: `Phút ${slotLabel}`,
             kwh,
             costVnd: cost,
             avgWatts: m.watts,
@@ -362,24 +467,7 @@ export function OverviewView({
             activeSec: 60,
             categoryKwh: cKwh,
             categoryCostVnd: catToCost(cKwh),
-            isCurrent: i === mins.length - 1,
-            clickable: false,
-          };
-        });
-
-        // If fewer than 12 minutes recorded, pad leading empty slots so bars look clean & structured
-        while (bars.length < 12) {
-          bars.unshift({
-            key: `pad-${bars.length}`,
-            label: '',
-            fullTitle: 'Chưa có dữ liệu',
-            kwh: 0,
-            costVnd: 0,
-            avgWatts: 0,
-            peakWatts: 0,
-            activeSec: 0,
-            categoryKwh: { compute: 0, display: 0, peripheral: 0, system: 0 },
-            categoryCostVnd: { compute: 0, display: 0, peripheral: 0, system: 0 },
+            isCurrent: slot === currentMinute,
             clickable: false,
           });
         }
@@ -408,6 +496,8 @@ export function OverviewView({
           heroKwh: totalKwh,
           heroVnd: totalVnd,
           heroAvgWatts: avgW,
+          heroSleepSec: 0,
+          heroSleepKwh: 0,
           avgLineValue: metricMode === 'cost' ? avgBarCost : avgW,
           unitKind: 'watts' as const,
           activeCatKwh: cSum,
@@ -420,31 +510,61 @@ export function OverviewView({
         Array.from({ length: 7 }, (_, i) => shiftDateKey(todayKey, i - 6));
       const dayMap = new Map(history.days.map(d => [d.date, d]));
       const categories: CategoryWatts = { compute: 0, display: 0, peripheral: 0, system: 0 };
+      const snapCatSum = snapshot
+        ? Math.max(
+            0.1,
+            snapshot.categoryWatts.compute +
+              snapshot.categoryWatts.display +
+              snapshot.categoryWatts.peripheral +
+              snapshot.categoryWatts.system
+          )
+        : 0;
       let samples = 0;
       let sumWatts = 0;
+      let totalRangeActiveSec = 0;
+      let totalRangeActiveKwh = 0;
+      let totalRangeSleepSec = 0;
+      let totalRangeSleepKwh = 0;
       const bars = dateKeys.map((key): ChartBarDatum => {
         const rec = dayMap.get(key);
         const today = key === todayKey;
         const { weekday, dayMonth } = formatShortDayLabel(key);
         const kwh = Math.max(rec?.kwh ?? 0, today ? snapshot?.todayKwh ?? 0 : 0);
+        const activeSec = Math.max(rec?.activeSec ?? 0, today ? snapshot?.todayActiveSec ?? 0 : 0);
+        const sleepSec = Math.max(rec?.sleepSec ?? 0, today ? snapshot?.todaySleepSec ?? 0 : 0);
+        const sleepKwh = Math.max(rec?.sleepKwh ?? 0, today ? snapshot?.todaySleepKwh ?? 0 : 0);
+        const activeKwh = activeKwhOf(kwh, sleepKwh);
         const extra = kwh - (rec?.kwh ?? 0);
         const split = { compute: 0, display: 0, peripheral: 0, system: 0 };
         for (const name of Object.keys(split) as (keyof CategoryWatts)[]) {
-          const liveShare = snapshot && snapshot.wallWatts > 0 ? snapshot.categoryWatts[name] / snapshot.wallWatts : 0;
+          const liveShare = snapshot && snapCatSum > 0 ? snapshot.categoryWatts[name] / snapCatSum : 0;
           split[name] = (rec?.categoryKwh[name] ?? 0) + extra * liveShare;
           categories[name] += split[name];
         }
         samples += rec?.samples ?? 0;
         sumWatts += rec?.sumWatts ?? 0;
+        totalRangeSleepSec += sleepSec;
+        totalRangeSleepKwh += sleepKwh;
+        if (activeSec > 0 && activeKwh > 0) {
+          totalRangeActiveSec += activeSec;
+          totalRangeActiveKwh += activeKwh;
+        }
+        const dayAvgW =
+          activeAvgWatts(kwh, sleepKwh, activeSec) ??
+          (rec?.samples
+            ? rec.sumWatts / rec.samples
+            : today
+              ? snapshot?.wallWatts ?? 0
+              : 0);
         return {
           key,
           label: isMonth ? key.slice(8) : `${weekday} ${dayMonth}`,
           fullTitle: `${weekday}, ${dayMonth}`,
           kwh,
           costVnd: kwhToVnd(kwh, effectiveRate),
-          avgWatts: rec?.samples ? rec.sumWatts / rec.samples : today ? snapshot?.wallWatts ?? 0 : 0,
+          avgWatts: dayAvgW,
           peakWatts: Math.max(rec?.peakWatts ?? 0, today ? snapshot?.wallWatts ?? 0 : 0),
-          activeSec: rec?.activeSec ?? 0,
+          activeSec,
           categoryKwh: split,
           categoryCostVnd: catToCost(split),
           isCurrent: today,
@@ -454,12 +574,20 @@ export function OverviewView({
       const count = bars.filter(d => d.kwh > 0).length;
       const totalKwh = isMonth ? monthKwhTotal : bars.reduce((sum, bar) => sum + bar.kwh, 0);
       const avgDayKwh = count ? totalKwh / count : 0;
+      const heroAvgWatts =
+        totalRangeActiveSec > 0 && totalRangeActiveKwh > 0
+          ? (totalRangeActiveKwh * 3_600_000) / totalRangeActiveSec
+          : samples
+            ? sumWatts / samples
+            : snapshot?.wallWatts ?? 0;
       return {
         chartData: bars,
         chartTitle: isMonth ? billingCycle.fullLabel : '7 ngày qua',
         heroKwh: totalKwh,
         heroVnd: isMonth ? monthCostTotal : kwhToVnd(totalKwh, effectiveRate),
-        heroAvgWatts: samples ? sumWatts / samples : snapshot?.wallWatts ?? 0,
+        heroAvgWatts,
+        heroSleepSec: totalRangeSleepSec,
+        heroSleepKwh: totalRangeSleepKwh,
         avgLineValue: metricMode === 'cost' ? kwhToVnd(avgDayKwh, effectiveRate) : avgDayKwh,
         unitKind: 'kwh' as const,
         activeCatKwh: categories,
@@ -534,18 +662,22 @@ export function OverviewView({
   );
 
   const todayActiveSecLive = snapshot?.todayActiveSec ?? todayRecord?.activeSec ?? 0;
-  const budgetStatusColor =
-    budgetSummary.status === 'exceeded'
+  const todayBudgetCard = useMemo(
+    () => resolveTodayBudgetCardState(budgetSummary, budgetCfg.dailyTimeCapEnabled),
+    [budgetSummary, budgetCfg.dailyTimeCapEnabled]
+  );
+  const budgetEnergyColor =
+    todayBudgetCard.energyStatus === 'exceeded'
       ? 'var(--accent-danger)'
-      : budgetSummary.status === 'warning'
+      : todayBudgetCard.energyStatus === 'warning'
         ? 'var(--accent-warn)'
         : 'var(--accent-energy)';
-  const budgetStatusLabel =
-    budgetSummary.status === 'exceeded'
-      ? 'Đã vượt'
-      : budgetSummary.status === 'warning'
-        ? 'Sắp hết'
-        : null;
+  const budgetBadgeColor =
+    todayBudgetCard.badgeTone === 'danger'
+      ? 'var(--accent-danger)'
+      : todayBudgetCard.badgeTone === 'warning'
+        ? 'var(--accent-warn)'
+        : 'var(--accent-energy)';
 
   const trackedStartShort = forecast.trackedStartDateKey
     ? `${forecast.trackedStartDateKey.slice(8, 10)}/${forecast.trackedStartDateKey.slice(5, 7)}`
@@ -562,6 +694,77 @@ export function OverviewView({
     topLiveApp && (snapshot?.wallWatts ?? 0) > 0
       ? Math.min(100, Math.round((topLiveApp.watts / (snapshot?.wallWatts ?? 1)) * 100))
       : null;
+
+  const pa = settings.powerAutomation ?? DEFAULT_POWER_AUTOMATION;
+  const idlePolicy = useMemo(() => normalizeIdlePolicy(pa.idlePolicy, pa), [pa]);
+  const liveIdle = snapshot?.automation?.idleStatus ?? null;
+  const weeklyKeepAwake = useMemo(
+    () => computeWeeklyKeepAwakeMinutes(idlePolicy.schedules),
+    [idlePolicy.schedules]
+  );
+  const idleShortcut = useMemo(() => {
+    const pending = liveIdle?.pendingCountdown;
+    if (pending) {
+      const actionLabel = pending.action === 'shutdown' ? 'tắt máy an toàn' : 'chuyển sang Ngủ';
+      return {
+        tone: 'warn' as const,
+        icon: 'enterprise.warning' as const,
+        badge: `Còn ${pending.remainingSec}s`,
+        detail: `Chuẩn bị ${actionLabel} · Nhấn để hủy hoặc điều chỉnh`,
+      };
+    }
+    const nowMs = Date.now();
+    if (idlePolicy.oneShotUntilMs && idlePolicy.oneShotUntilMs > nowMs) {
+      const remSec = Math.max(1, Math.ceil((idlePolicy.oneShotUntilMs - nowMs) / 1000));
+      const remText =
+        remSec >= 3600
+          ? `${String(Math.floor(remSec / 3600)).padStart(2, '0')}:${formatCountdownMmSs(remSec % 3600)}`
+          : formatCountdownMmSs(remSec);
+      return {
+        tone: 'energy' as const,
+        icon: 'theme.light' as const,
+        badge: `Giữ sáng · ${remText}`,
+        detail:
+          weeklyKeepAwake.enabledScheduleCount > 0
+            ? `Đang bật giữ sáng nhanh · ${weeklyKeepAwake.enabledScheduleCount} lịch TKB · ${formatTimetableDurationVi(weeklyKeepAwake.totalUniqueMinutes)}/tuần`
+            : 'Đang bật giữ sáng nhanh · Nhấn để đặt thêm lịch theo TKB tuần',
+      };
+    }
+    if (liveIdle?.stage === 'keeping_awake') {
+      const headline = describeIdlePolicyHeadlineVi(liveIdle);
+      const blocker = liveIdle.displayBlockers[0]?.labelVi;
+      return {
+        tone: 'energy' as const,
+        icon: 'theme.light' as const,
+        badge: 'Đang giữ sáng',
+        detail: blocker ? `${headline} · ${blocker}` : headline,
+      };
+    }
+    if (!idlePolicy.enabled) {
+      return {
+        tone: 'muted' as const,
+        icon: 'hw.monitor' as const,
+        badge: 'Đang tắt',
+        detail:
+          weeklyKeepAwake.totalScheduleCount > 0
+            ? `${weeklyKeepAwake.totalScheduleCount} lịch giữ sáng đã lưu · Mở để bật và chỉnh TKB`
+            : 'Mở nhanh để đặt lịch giữ sáng theo TKB tuần hoặc bật tự động nghỉ',
+      };
+    }
+    const profileSummary = liveIdle
+      ? `${liveIdle.activeProfileLabel} · ${liveIdle.derivedTimeline.relativeSummaryVi}`
+      : 'Tự động nghỉ đang bật';
+    const scheduleSummary =
+      weeklyKeepAwake.enabledScheduleCount > 0
+        ? `${weeklyKeepAwake.enabledScheduleCount} lịch TKB · ${formatTimetableDurationVi(weeklyKeepAwake.totalUniqueMinutes)}/tuần`
+        : 'Chưa đặt lịch giữ sáng';
+    return {
+      tone: 'cost' as const,
+      icon: 'hw.monitor' as const,
+      badge: 'Đang bật',
+      detail: `${profileSummary} · ${scheduleSummary}`,
+    };
+  }, [idlePolicy, liveIdle, weeklyKeepAwake]);
 
   const scrollToForecast = () => {
     document
@@ -704,30 +907,30 @@ export function OverviewView({
                   name={budgetCfg.enabled ? 'mode.balanced' : 'metric.time'}
                   size={14}
                   weight="duotone"
-                  color={budgetCfg.enabled ? budgetStatusColor : 'var(--accent-energy)'}
+                  color={budgetCfg.enabled ? budgetEnergyColor : 'var(--accent-energy)'}
                 />
                 <span className="truncate font-medium">
                   {budgetCfg.enabled ? 'Hạn mức hôm nay' : 'Thời gian hoạt động hôm nay'}
                 </span>
               </span>
-              {budgetCfg.enabled && budgetStatusLabel && (
+              {budgetCfg.enabled && todayBudgetCard.badgeLabel && (
                 <span
                   className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
                   style={{
-                    color: budgetStatusColor,
+                    color: budgetBadgeColor,
                     backgroundColor:
-                      budgetSummary.status === 'exceeded'
+                      todayBudgetCard.badgeTone === 'danger'
                         ? 'var(--danger-soft)'
                         : 'var(--accent-warn-soft)',
                   }}
                 >
-                  {budgetStatusLabel}
+                  {todayBudgetCard.badgeLabel}
                 </span>
               )}
             </div>
 
             {budgetCfg.enabled ? (
-              <div className="space-y-2.5">
+              <div className="space-y-2">
                 <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
                   <AnimatedNumber
                     value={Math.round(budgetSummary.todayPct)}
@@ -735,16 +938,24 @@ export function OverviewView({
                     className="font-mono-num text-[24px] min-[1180px]:text-[26px] font-bold tracking-tight leading-none"
                     style={{
                       color:
-                        budgetSummary.status === 'safe'
+                        todayBudgetCard.energyStatus === 'safe'
                           ? 'var(--text-primary)'
-                          : budgetStatusColor,
+                          : budgetEnergyColor,
                     }}
                   />
                   <span className="font-mono-num text-[11.5px] min-[1180px]:text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
                     {formatVnd(budgetSummary.todaySpentVnd)} / {formatVnd(budgetSummary.dailyCapVnd)}
                   </span>
                 </div>
-                <ProgressBar className="pixel-meter" value={budgetSummary.todayPct} color={budgetStatusColor} size="sm" />
+                <ProgressBar className="pixel-meter" value={budgetSummary.todayPct} color={budgetEnergyColor} size="sm" />
+                {todayBudgetCard.secondaryNote && (
+                  <div
+                    className="text-[11px] font-mono-num truncate"
+                    style={{ color: budgetBadgeColor }}
+                  >
+                    {todayBudgetCard.secondaryNote}
+                  </div>
+                )}
               </div>
             ) : (
               <div>
@@ -836,6 +1047,106 @@ export function OverviewView({
         </div>
       </SurfaceCard>
 
+      {/* Compact, high-visibility Keep-Awake & Auto-Idle shortcut into Tiết kiệm */}
+      <SurfaceCard
+        padding="none"
+        className={`px-4 py-2.5 min-[1180px]:px-5 transition-colors ${
+          idleShortcut.tone === 'warn'
+            ? 'border-[var(--accent-warn)]! bg-[var(--accent-warn-soft)]/50'
+            : ''
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <button
+            type="button"
+            onClick={() => onNavigate('power', { powerFocus: 'keep-awake-schedule' })}
+            className="flex min-w-0 flex-1 items-center gap-3 rounded-[8px] py-0.5 text-left transition-opacity hover:opacity-90 cursor-pointer"
+          >
+            <span
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px]"
+              style={{
+                backgroundColor:
+                  idleShortcut.tone === 'warn'
+                    ? 'var(--accent-warn-soft)'
+                    : idleShortcut.tone === 'energy'
+                      ? 'var(--accent-energy-soft)'
+                      : idleShortcut.tone === 'cost'
+                        ? 'var(--accent-cost-soft)'
+                        : 'var(--bg-elevated)',
+              }}
+            >
+              <UiIcon
+                name={idleShortcut.icon}
+                size={16}
+                weight="duotone"
+                color={
+                  idleShortcut.tone === 'warn'
+                    ? 'var(--accent-warn)'
+                    : idleShortcut.tone === 'energy'
+                      ? 'var(--accent-energy)'
+                      : idleShortcut.tone === 'cost'
+                        ? 'var(--accent-cost)'
+                        : 'var(--text-secondary)'
+                }
+              />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  Giữ sáng &amp; tự động nghỉ
+                </span>
+                <span
+                  className="inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold font-mono-num"
+                  style={{
+                    color:
+                      idleShortcut.tone === 'warn'
+                        ? 'var(--accent-warn)'
+                        : idleShortcut.tone === 'energy'
+                          ? 'var(--accent-energy)'
+                          : idleShortcut.tone === 'cost'
+                            ? 'var(--accent-cost)'
+                            : 'var(--text-secondary)',
+                    backgroundColor:
+                      idleShortcut.tone === 'warn'
+                        ? 'var(--accent-warn-soft)'
+                        : idleShortcut.tone === 'energy'
+                          ? 'var(--accent-energy-soft)'
+                          : idleShortcut.tone === 'cost'
+                            ? 'var(--accent-cost-soft)'
+                            : 'var(--bg-elevated)',
+                  }}
+                >
+                  {idleShortcut.badge}
+                </span>
+              </div>
+              <p className="truncate text-[12px] text-[var(--text-secondary)]">
+                {idleShortcut.detail}
+              </p>
+            </div>
+          </button>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="subtle"
+              size="sm"
+              leadingIcon="timeframe.daily"
+              trailingIcon="arrow.right"
+              onClick={() => onNavigate('power', { powerFocus: 'keep-awake-schedule' })}
+            >
+              Đặt lịch giữ sáng
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              leadingIcon="sliders"
+              onClick={() => onNavigate('power', { powerFocus: 'idle-profile' })}
+            >
+              Tự động nghỉ
+            </Button>
+          </div>
+        </div>
+      </SurfaceCard>
+
       <SurfaceCard padding="none" className="p-5 min-[1180px]:px-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           {isViewingPastDay ? (
@@ -924,7 +1235,11 @@ export function OverviewView({
           {hasReadings && (
             <dl className="flex gap-6 text-right">
               <div>
-                <dt className="text-xs text-[var(--text-secondary)]">Công suất trung bình</dt>
+                <dt className="text-xs text-[var(--text-secondary)]">
+                  {heroSleepSec >= 60 || heroSleepKwh > 0.0001
+                    ? 'TB khi bật'
+                    : 'Công suất trung bình'}
+                </dt>
                 <dd className="mt-1 text-lg font-semibold font-mono-num">{formatWatts(heroAvgWatts)}</dd>
               </div>
               {peak > 0 && <div className="pl-6 border-l border-[var(--border-hairline)]">
@@ -963,18 +1278,49 @@ export function OverviewView({
           </div>
         )}
         {hasReadings && (
-          <div className="mt-3 pt-3 border-t border-[var(--border-hairline)] grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {categories.map(([key, label]) => (
-              <button key={key} type="button" title="Xem phần cứng" onClick={() => onNavigate('hardware')}
-                className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-1.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer">
-                <span className="size-2.5 shrink-0 rounded-[3px]" style={{background: colors[key]}} />
-                {label}
-                <strong className="font-semibold text-[var(--text-primary)] font-mono-num">
-                  {metricMode === 'cost' ? formatVnd(kwhToVnd(activeCatKwh[key], effectiveRate)) : formatKwh(activeCatKwh[key], true)}
-                </strong>
-              </button>
-            ))}
-          </div>
+          <>
+            <div className="mt-3 pt-3 border-t border-[var(--border-hairline)] grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {(() => {
+                const rawCostParts = categories.map(([key]) =>
+                  kwhToVnd(activeCatKwh[key], effectiveRate)
+                );
+                const exactCostParts =
+                  metricMode === 'cost' && heroVnd >= 10
+                    ? allocateLargestRemainder(rawCostParts, Math.round(heroVnd))
+                    : null;
+                return categories.map(([key, label], idx) => (
+                  <button key={key} type="button" title="Xem phần cứng" onClick={() => onNavigate('hardware')}
+                    className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-1.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer">
+                    <span className="size-2.5 shrink-0 rounded-[3px]" style={{background: colors[key]}} />
+                    {label}
+                    <strong className="font-semibold text-[var(--text-primary)] font-mono-num">
+                      {metricMode === 'cost'
+                        ? formatVnd(exactCostParts ? exactCostParts[idx] : rawCostParts[idx])
+                        : formatKwh(activeCatKwh[key], true)}
+                    </strong>
+                  </button>
+                ));
+              })()}
+            </div>
+            {(heroSleepSec >= 60 || heroSleepKwh > 0.0001) && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)]/55 px-3 py-2 text-xs text-[var(--text-secondary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <UiIcon name="theme.dark" size={13} weight="duotone" color="var(--cat-system)" />
+                  <span>
+                    Trong đó chế độ ngủ (Standby):{' '}
+                    <strong className="font-mono-num text-[var(--text-primary)]">
+                      {formatDurationVi(heroSleepSec)}
+                    </strong>
+                  </span>
+                </span>
+                <span className="font-mono-num font-semibold text-[var(--text-primary)]">
+                  {metricMode === 'cost'
+                    ? `${formatVnd(kwhToVnd(heroSleepKwh, effectiveRate))} · ${formatKwh(heroSleepKwh, true)}`
+                    : `${formatKwh(heroSleepKwh, true)} · ${formatVnd(kwhToVnd(heroSleepKwh, effectiveRate))}`}
+                </span>
+              </div>
+            )}
+          </>
         )}
       </SurfaceCard>
 
