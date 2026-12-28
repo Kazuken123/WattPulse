@@ -26,6 +26,8 @@ use std::thread;
 use std::time::Instant;
 
 mod mascot;
+mod notice;
+pub use notice::Notifications;
 
 use super::scene::{
     banner_envelope, ease_out_cubic, lerp_argb, lerp_f32, thermal_color_argb, with_alpha,
@@ -96,7 +98,7 @@ pub struct NativeHudHandle {
 }
 
 impl NativeHudHandle {
-    pub fn spawn<F>(initial: HudRenderData, on_event: F) -> Self
+    pub fn spawn<F>(initial: HudRenderData, notices: Notifications, on_event: F) -> Self
     where
         F: Fn(HudEvent) + Send + Sync + 'static,
     {
@@ -108,7 +110,7 @@ impl NativeHudHandle {
         let cb: Arc<dyn Fn(HudEvent) + Send + Sync> = Arc::new(on_event);
 
         thread::spawn(move || {
-            run_hud_thread(shared_t, hwnd_t, cb);
+            run_hud_thread(shared_t, hwnd_t, notices, cb);
         });
 
         Self {
@@ -457,6 +459,7 @@ unsafe fn sync_anim_timer(hwnd: HWND, st: &mut HudWndState, data: &HudRenderData
 fn run_hud_thread(
     shared: Arc<Mutex<HudRenderData>>,
     hwnd_out: Arc<Mutex<isize>>,
+    notices: Notifications,
     on_event: Arc<dyn Fn(HudEvent) + Send + Sync>,
 ) {
     unsafe {
@@ -495,7 +498,7 @@ fn run_hud_thread(
             .unwrap_or_else(|| default_top_right_px(w_px, scale));
         let (x, y) = clamp_pos_px(x, y, w_px, h_px);
 
-        let state = Box::new(HudWndState::new(shared, on_event, &init, scale, x, y));
+        let state = Box::new(HudWndState::new(shared.clone(), on_event.clone(), &init, scale, x, y));
         let state_ptr = Box::into_raw(state);
         if let Ok(mut sp) = HUD_STATE_PTR.lock() {
             *sp = state_ptr as usize;
@@ -535,7 +538,9 @@ fn run_hud_thread(
             *out = hwnd.0 as isize;
         }
 
-        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_HUD, MOD_CONTROL | MOD_SHIFT, b'W' as u32);
+        if !cfg!(test) {
+            let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_HUD, MOD_CONTROL | MOD_SHIFT, b'W' as u32);
+        }
         sync_visibility_timers(hwnd, &mut *state_ptr, init.visible);
 
         if init.visible {
@@ -544,13 +549,21 @@ fn run_hud_thread(
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
+        // The same pump serves the independent sign, even when the HUD is hidden.
+        let mut presenter = notice::Presenter::new(hwnd, notices);
         let mut msg: MSG = zeroed();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            if presenter.handle(&msg, &shared, &*on_event) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop(presenter);
 
-        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_HUD);
+        if !cfg!(test) {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_HUD);
+        }
         if let Ok(mut out) = hwnd_out.lock() {
             *out = 0;
         }
@@ -933,8 +946,33 @@ fn fmt_kwh_vi(kwh: f64, prefer_wh: bool) -> String {
     }
 }
 
+fn fmt_kw_vi(w: f64) -> String {
+    let kw = w / 1000.0;
+    let raw = if kw.abs() >= 100.0 {
+        format!("{:.1}", kw)
+    } else {
+        format!("{:.2}", kw)
+    };
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    format!("{} kW", trimmed.replace('.', ","))
+}
+
 fn fmt_watts_vi(w: f64) -> String {
-    format!("{:.1} W", w.max(0.0)).replace('.', ",")
+    let safe = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    if (safe * 10.0).round() >= 10_000.0 {
+        fmt_kw_vi(safe)
+    } else {
+        format!("{:.1} W", safe).replace('.', ",")
+    }
+}
+
+fn fmt_watts_int_vi(w: f64) -> String {
+    let safe = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    if safe.round() >= 1000.0 {
+        fmt_kw_vi(safe)
+    } else {
+        format!("{:.0} W", safe)
+    }
 }
 
 fn short_cycle_label(cycle_label: &str) -> String {
@@ -1020,7 +1058,7 @@ impl HudFonts {
     }
 }
 
-fn rect(x: f32, y: f32, width: f32, height: f32) -> RectF {
+const fn rect(x: f32, y: f32, width: f32, height: f32) -> RectF {
     RectF { X: x, Y: y, Width: width, Height: height }
 }
 
@@ -1488,7 +1526,7 @@ unsafe fn render_compact_body(
 
     let saving = data.saved_watts_now >= 0.5;
     let (badge, color) = if saving {
-        (format!("-{:.0} W", data.saved_watts_now), pal.green)
+        (format!("-{}", fmt_watts_int_vi(data.saved_watts_now)), pal.green)
     } else if data.auto_boost_active {
         ("Auto-Boost".to_string(), pal.accent)
     } else {
@@ -1603,9 +1641,9 @@ unsafe fn render_workload_body(
             true,
         );
         let value = if width >= 108.0 {
-            format!("{:.0}% · {:.0} W", utilization, watts)
+            format!("{:.0}% · {}", utilization, fmt_watts_int_vi(watts))
         } else {
-            format!("{:.0}% {:.0}W", utilization, watts)
+            format!("{:.0}% {}", utilization, fmt_watts_int_vi(watts).replace(' ', ""))
         };
         draw_text(
             g,
@@ -1714,7 +1752,7 @@ unsafe fn render_workload_body(
             if edit { "Auto-Boost · Dựng video" } else { "Auto-Boost · Render" }.to_string()
         }
     } else if game && data.saved_watts_now >= 0.5 {
-        format!("Tiết kiệm -{:.0}W", data.saved_watts_now)
+        format!("Tiết kiệm -{}", fmt_watts_int_vi(data.saved_watts_now).replace(' ', ""))
     } else {
         format!("Chế độ {}", data.mode_label)
     };
@@ -1732,7 +1770,7 @@ unsafe fn render_expanded_drawer(
     y: f32,
 ) {
     let bar_w = w - 28.0;
-    let total = data.wall_watts.max(1.0);
+    let total = (data.cat_compute + data.cat_display + data.cat_peripheral + data.cat_system).max(1.0);
     let segments = [
         (data.cat_compute, pal.energy, "CPU/GPU"),
         (data.cat_display, if pal.light { 0xFF00717A } else { 0xFF55DBE2 }, "Màn hình"),
@@ -1761,7 +1799,7 @@ unsafe fn render_expanded_drawer(
         draw_text(g, label, fonts.sub, color, rect(x, y + 10.0, col_w, 18.0), false);
         draw_text(
             g,
-            &format!("{:.0} W", watts),
+            &fmt_watts_int_vi(watts),
             fonts.row_bold,
             pal.text_primary,
             rect(x, y + 27.0, col_w, 18.0),
@@ -1864,7 +1902,7 @@ impl Surface {
         self.sprite.draw(pixels, clock, now)
     }
 
-    unsafe fn present(&self, hwnd: HWND, x: i32, y: i32, opacity: f32, dirty: Option<RECT>) {
+    unsafe fn present(&self, hwnd: HWND, x: i32, y: i32, opacity: f32, dirty: Option<RECT>) -> bool {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -1889,10 +1927,10 @@ impl Surface {
                 ..Default::default()
             };
             if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
-                return;
+                return true;
             }
         }
-        let _ = UpdateLayeredWindow(
+        UpdateLayeredWindow(
             hwnd,
             HDC::default(),
             Some(&dest),
@@ -1902,7 +1940,7 @@ impl Surface {
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
-        );
+        ).is_ok()
     }
 }
 
@@ -2235,5 +2273,19 @@ mod tests {
         st.client_animations = false;
         st.awake = true;
         assert_eq!(st.mascot_interval_ms(&data), 0);
+    }
+
+    #[test]
+    fn formats_watts_in_kw_at_or_above_1000w() {
+        assert_eq!(fmt_watts_vi(125.4), "125,4 W");
+        assert_eq!(fmt_watts_vi(999.9), "999,9 W");
+        assert_eq!(fmt_watts_vi(1000.0), "1 kW");
+        assert_eq!(fmt_watts_vi(1250.0), "1,25 kW");
+        assert_eq!(fmt_watts_vi(1500.0), "1,5 kW");
+        assert_eq!(fmt_watts_vi(125400.0), "125,4 kW");
+        assert_eq!(fmt_watts_int_vi(999.0), "999 W");
+        assert_eq!(fmt_watts_int_vi(999.6), "1 kW");
+        assert_eq!(fmt_watts_int_vi(1000.0), "1 kW");
+        assert_eq!(fmt_watts_int_vi(1250.0), "1,25 kW");
     }
 }

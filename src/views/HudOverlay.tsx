@@ -374,7 +374,9 @@ export function HudOverlay() {
             <span className="hud-dot hud-savings" />
             <span>Tiết kiệm</span>
             {savedWattsNow >= 0.5 && (
-              <span className="hud-badge hud-savings font-mono-num">-{savedWattsNow.toFixed(0)}W</span>
+              <span className="hud-badge hud-savings font-mono-num">
+                -{formatWatts(savedWattsNow, 0).replace(' ', '')}
+              </span>
             )}
           </span>
           <div className="hud-totals hud-savings font-mono-num">
@@ -383,7 +385,13 @@ export function HudOverlay() {
             <span>{formatVnd(monthSavedKwh > todaySavedKwh + 0.005 ? monthSavedVnd : todaySavedVnd)}</span>
           </div>
         </div>
-        {expanded && (
+        {expanded && (() => {
+          const catTotalW =
+            (snapshot?.categoryWatts.compute ?? 0) +
+            (snapshot?.categoryWatts.display ?? 0) +
+            (snapshot?.categoryWatts.peripheral ?? 0) +
+            (snapshot?.categoryWatts.system ?? 0);
+          return (
           <div className="hud-details">
             <div className="hud-meter">
               {[
@@ -395,7 +403,7 @@ export function HudOverlay() {
                 <div
                   key={i}
                   style={{
-                    width: `${wallW > 0 ? (seg.w / wallW) * 100 : 25}%`,
+                    width: `${catTotalW > 0 ? (seg.w / catTotalW) * 100 : 25}%`,
                     background: seg.c,
                     transition: 'width 350ms ease-out',
                   }}
@@ -442,7 +450,8 @@ export function HudOverlay() {
               </span>
             </div>
           </div>
-        )}
+          );
+        })()}
       </div>
     </div>
   );

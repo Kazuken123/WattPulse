@@ -116,6 +116,8 @@ impl Default for HudRenderData {
 #[derive(Debug, Clone)]
 pub enum HudEvent {
     OpenDashboard,
+    #[cfg(windows)]
+    DismissAlert(String),
     PositionSaved(i32, i32),
     WidthChanged(i32),
     ToggleExpanded(bool),
@@ -125,7 +127,7 @@ pub enum HudEvent {
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::NativeHudHandle;
+pub use windows::{NativeHudHandle, Notifications};
 
 #[cfg(not(target_os = "windows"))]
 mod cross_platform;

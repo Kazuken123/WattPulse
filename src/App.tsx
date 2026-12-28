@@ -4,6 +4,7 @@ import type { AppSettings, HistoryPayload, LiveSnapshot, PowerModeId } from './t
 import {
   DEFAULT_ENTERPRISE_SETTINGS,
   type AdminSessionState,
+  type AppDeploymentMode,
   type EnterpriseEnrollRequest,
   type EnterpriseUnenrollRequest,
 } from './types/enterprise';
@@ -19,16 +20,18 @@ import { DEFAULT_POWER_AUTOMATION } from './lib/powerModes';
 import { formatKwh, formatVnd } from './lib/format';
 import { mergeHistoryUpdate } from './lib/historyMerge';
 import { getHudMascot } from './lib/hudMascot';
+import { claimFirstGuide, rememberGuide, type GuideStatus } from './lib/tutorialGuide';
 import { ActivityArt, ActivityIcon, activityNames } from './components/ActivityArt';
 import { PowerModeMenu } from './components/PowerModeMenu';
+import { UsageGuideModal } from './components/UsageGuideModal';
 import './components/PixelDashboard.css';
 import { SidebarSensorSummary } from './components/SidebarSensorSummary';
 import type { MetricMode } from './components/ScreenTimeChart';
 import { OverviewView } from './views/OverviewView';
-import { PowerBudgetView } from './views/PowerBudgetView';
+import { PowerBudgetView, type PowerFocusIntent, type PowerNavigationFocus } from './views/PowerBudgetView';
 import { HardwareView } from './views/HardwareView';
 import { AppsView } from './views/AppsView';
-import { SettingsView } from './views/SettingsView';
+import { SettingsView, type SettingsSectionId } from './views/SettingsView';
 import { OnboardingView } from './views/OnboardingView';
 import { AdminConsoleView } from './views/AdminConsoleView';
 import {
@@ -50,6 +53,11 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: BuiltinIconName }> = [
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('overview');
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('tariff');
+  const [guideStart, setGuideStart] = useState<number | null>(null);
+  const initialMode = useRef<AppDeploymentMode | undefined>(window.wattpulse ? undefined : 'unset');
+  const guideButton = useRef<HTMLButtonElement>(null);
+  const [powerFocusIntent, setPowerFocusIntent] = useState<PowerFocusIntent | null>(null);
   const [metricMode, setMetricMode] = useState<MetricMode>('energy');
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -87,6 +95,8 @@ export function App() {
         confirmedSettings.current = st.settings;
         setSettings(st.settings);
       }
+      const initialSettings = hasSettings ? confirmedSettings.current : st.settings;
+      initialMode.current ??= initialSettings?.enterprise?.appMode;
       if (st.snapshot && !hasTick) setSnapshot(st.snapshot);
       if (st.history) setHistory((prev) => mergeHistoryUpdate(prev, st.history));
     }).catch(() => {
@@ -134,9 +144,20 @@ export function App() {
     });
   }, []);
 
-  const navigate = (tab: TabId) => {
+  const navigate = (tab: TabId, options?: { powerFocus?: PowerNavigationFocus }) => {
     setActiveTab(tab);
-    mainRef.current?.scrollTo(0, 0);
+    if (tab !== 'settings') setSettingsSection('tariff');
+    if (tab === 'power' && options?.powerFocus) {
+      setPowerFocusIntent({ target: options.powerFocus, nonce: Date.now() });
+    } else {
+      setPowerFocusIntent(null);
+      mainRef.current?.scrollTo(0, 0);
+    }
+  };
+
+  const closeGuide = (status: GuideStatus) => {
+    rememberGuide(status);
+    setGuideStart(null);
   };
 
   const selectedMode = settings.powerAutomation?.activeMode ?? DEFAULT_POWER_AUTOMATION.activeMode;
@@ -332,6 +353,13 @@ export function App() {
   const enterprise = settings.enterprise ?? DEFAULT_ENTERPRISE_SETTINGS;
   const appMode = enterprise.appMode ?? 'unset';
 
+  useEffect(() => {
+    if (!loading && claimFirstGuide(initialMode.current, appMode)) {
+      guideButton.current?.focus({ preventScroll: true });
+      setGuideStart(0);
+    }
+  }, [appMode, loading]);
+
   if (!loading && appMode === 'unset') {
     return (
       <MotionConfig reducedMotion="user">
@@ -423,7 +451,7 @@ export function App() {
             onSelectMode={changeMode}
           />
           <button type="button" className="title-action px-2.5" aria-pressed={settings.hudVisible}
-            title="Hiển thị HUD (Ctrl+Shift+W)" disabled={loading}
+            title="Hiển thị HUD (Windows · Ctrl+Shift+W)" disabled={loading}
             onClick={() => handleUpdateSettings({ hudVisible: !settings.hudVisible })}>
             <UiIcon name={settings.hudVisible ? 'eye' : 'eye.off'} size={16} /> HUD
           </button>
@@ -453,6 +481,12 @@ export function App() {
                 </button>
               );
             })}
+            <button ref={guideButton} type="button" title="Hướng dẫn" aria-label="Hướng dẫn" aria-haspopup="dialog"
+              disabled={loading} onClick={() => setGuideStart(0)}
+              className="flex h-[42px] w-full items-center gap-3 rounded-[5px] px-3 text-[13.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
+              <UiIcon name="info" size={19} />
+              <span className="sidebar-label">Hướng dẫn</span>
+            </button>
           </nav>
           <div className="mt-auto pt-4">
             <div className="pixel-landscape">
@@ -507,11 +541,14 @@ export function App() {
                     history={history}
                     settings={settings}
                     onUpdateSettings={handleUpdateSettings}
+                    focusIntent={powerFocusIntent}
+                    onConsumeFocusIntent={() => setPowerFocusIntent(null)}
                   />
                 )}
                 {activeTab === 'hardware' && (
                   <HardwareView
                     snapshot={snapshot}
+                    history={history}
                     settings={settings}
                     onUpdateSettings={handleUpdateSettings}
                   />
@@ -524,10 +561,14 @@ export function App() {
                     metricMode={metricMode}
                     onMetricModeChange={setMetricMode}
                     onUpdateSettings={handleUpdateSettings}
+                    onOpenHardware={() => navigate('hardware')}
                   />
                 )}
                 {activeTab === 'settings' && (
                   <SettingsView
+                    section={settingsSection}
+                    onSectionChange={setSettingsSection}
+                    onReplayGuide={setGuideStart}
                     previewScene={snapshot?.automation?.hudPreviewId}
                     settings={settings}
                     history={history}
@@ -542,6 +583,10 @@ export function App() {
           </div>
         </motion.main>
       </div>
+      <UsageGuideModal startIndex={guideStart} onClose={closeGuide} onJump={(target) => {
+        if (target === 'hud') setSettingsSection('hud');
+        navigate(target === 'hud' ? 'settings' : target);
+      }} />
     </div>
     </MotionConfig>
   );

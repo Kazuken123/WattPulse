@@ -3,6 +3,7 @@ import type {
   AppSettings,
   HistoryPayload,
   HudPreviewId,
+  SleepTrackingSettings,
   SmartPlugProvider,
   SmartPlugSettings,
   TariffMode,
@@ -16,6 +17,9 @@ import {
 } from '../lib/enterpriseClient';
 import { EVN_5_TIER_2026, EVN_6_TIER_LEGACY, getCurrentBillingCycle } from '../lib/tariff';
 import { DEFAULT_SMART_PLUG_SETTINGS } from '../lib/powerModes';
+import { DEFAULT_SLEEP_TRACKING_SETTINGS } from '../lib/sleepEnergy';
+import { hudActivities } from '../lib/hudMascot';
+import { GUIDE_STEPS } from '../lib/tutorialGuide';
 import { ActivityArt, ActivityIcon } from '../components/ActivityArt';
 import { formatVnd } from '../lib/format';
 import { SelectDropdown } from '../components/SelectDropdown';
@@ -33,9 +37,12 @@ import {
   UiIcon,
 } from '../ui';
 
-type SettingsSectionId = 'tariff' | 'hud' | 'devices' | 'system' | 'data' | 'account';
+export type SettingsSectionId = 'tariff' | 'hud' | 'devices' | 'system' | 'data' | 'account' | 'guide';
 
 interface SettingsViewProps {
+  section: SettingsSectionId;
+  onSectionChange: (section: SettingsSectionId) => void;
+  onReplayGuide: (index: number) => void;
   previewScene?: HudPreviewId | null;
   settings: AppSettings;
   history: HistoryPayload;
@@ -138,6 +145,9 @@ function FixedPrice({
 }
 
 export function SettingsView({
+  section,
+  onSectionChange,
+  onReplayGuide,
   previewScene,
   settings,
   history,
@@ -146,7 +156,6 @@ export function SettingsView({
   onSyncEnterpriseNow,
   onUnenrollEnterprise,
 }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSectionId>('tariff');
   const [resetOpen, setResetOpen] = useState(false);
   const [unenrollOpen, setUnenrollOpen] = useState(false);
   const [plugConfigOpen, setPlugConfigOpen] = useState(
@@ -163,6 +172,17 @@ export function SettingsView({
   const [plugTesting, setPlugTesting] = useState(false);
   const [plugTestMsg, setPlugTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const smartPlug = { ...(settings.smartPlug ?? DEFAULT_SMART_PLUG_SETTINGS), ...plugDraft };
+  const sleepTracking: SleepTrackingSettings = {
+    ...DEFAULT_SLEEP_TRACKING_SETTINGS,
+    ...(settings.sleepTracking ?? {}),
+  };
+  const [sleepWattsDraft, setSleepWattsDraft] = useState<string | null>(null);
+  const [monStandbyDraft, setMonStandbyDraft] = useState<string | null>(null);
+  const [otherStripDraft, setOtherStripDraft] = useState<string | null>(null);
+
+  const updateSleepTracking = (patch: Partial<SleepTrackingSettings>) => {
+    onUpdateSettings({ sleepTracking: { ...sleepTracking, ...patch } });
+  };
 
   // Avoid writing a partial address or token to the running poller on every keypress.
   const updateSmartPlug = (patch: Partial<SmartPlugSettings>) => {
@@ -170,7 +190,7 @@ export function SettingsView({
     onUpdateSettings({ smartPlug: { ...smartPlug, ...patch } });
     setPlugDraft(null);
   };
-  const plugField = (key: 'host' | 'username' | 'password' | 'jsonPowerPath') => ({
+  const plugField = (key: 'host' | 'username' | 'password' | 'jsonPowerPath' | 'jsonEnergyPath') => ({
     value: smartPlug[key] ?? '',
     onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
       setPlugTestMsg(null);
@@ -313,7 +333,7 @@ export function SettingsView({
           id="settings-section-nav"
           size="sm"
           value={section}
-          onChange={setSection}
+          onChange={onSectionChange}
           options={[
             { value: 'tariff', label: 'Giá điện', icon: 'metric.cost' },
             { value: 'hud', label: 'HUD', icon: 'eye' },
@@ -321,11 +341,45 @@ export function SettingsView({
             { value: 'system', label: 'Hệ thống', icon: 'nav.settings' },
             { value: 'data', label: 'Dữ liệu', icon: 'history' },
             { value: 'account', label: 'Tài khoản', icon: 'enterprise.building' },
+            { value: 'guide', label: 'Hướng dẫn', icon: 'info' },
           ]}
         />
       </div>
 
       <PageTransition pageKey={`settings-${section}`}>
+      {section === 'guide' && (
+        <SurfaceCard padding="md" className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className={heading}>Hướng dẫn sử dụng &amp; HUD</h2>
+              <p className={hint}>Chọn bài bạn muốn xem hoặc bắt đầu từ bước đầu tiên.</p>
+            </div>
+            <Button variant="primary" leadingIcon="play" aria-haspopup="dialog" onClick={() => onReplayGuide(0)}>
+              Xem từ đầu
+            </Button>
+          </div>
+          <ol className="divide-y divide-[var(--border-hairline)] border-t border-[var(--border-hairline)]">
+            {GUIDE_STEPS.map(({ lesson, scene }, index) => {
+              const row = hudActivities[scene].row;
+              return (
+                <li key={scene} data-activity={row} className="py-1">
+                  <Button className="w-full" variant="ghost" aria-haspopup="dialog" aria-label={lesson}
+                    onClick={() => onReplayGuide(index)}>
+                    <span className="flex w-full items-center gap-3 text-left">
+                      <span className="hidden w-24 shrink-0 sm:block"><ActivityArt row={row} animate={false} /></span>
+                      <span className="flex-1 whitespace-normal text-[13px] font-semibold text-[var(--text-primary)]">
+                        <span className="block text-[11.5px] text-[var(--pixel-accent)]">Bài {index + 1}</span>
+                        {lesson}
+                      </span>
+                      <UiIcon name="caret.right" size={16} />
+                    </span>
+                  </Button>
+                </li>
+              );
+            })}
+          </ol>
+        </SurfaceCard>
+      )}
       {section === 'tariff' && (
       <SurfaceCard padding="md" className="space-y-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -440,9 +494,14 @@ export function SettingsView({
       <SurfaceCard padding="md" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className={heading}>Bảng nổi (HUD)</h2>
-          <Button variant="secondary" size="sm" leadingIcon="snap" onClick={snapHud}>
-            Đưa về góc trên bên phải
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="subtle" leadingIcon="play" aria-haspopup="dialog" onClick={() => onReplayGuide(0)}>
+              Xem lại hướng dẫn sử dụng &amp; HUD
+            </Button>
+            <Button variant="secondary" size="sm" leadingIcon="snap" onClick={snapHud}>
+              Đưa về góc trên bên phải
+            </Button>
+          </div>
         </div>
         <div className="grid grid-cols-1 gap-x-7 gap-y-3 md:grid-cols-3">
           <Switch label="Hiển thị HUD" checked={settings.hudVisible} onChange={(hudVisible) => onUpdateSettings({ hudVisible })} />
@@ -450,7 +509,7 @@ export function SettingsView({
           <Switch label="Cho phép nhấp xuyên" checked={settings.hudClickThrough} onChange={(hudClickThrough) => onUpdateSettings({ hudClickThrough })} />
         </div>
         <p className={hint}>
-          <strong>Ctrl + Shift + W</strong> để ẩn hoặc hiện HUD. {settings.hudClickThrough ? 'Giữ Alt và nhấp' : 'Nhấp'} để kéo hoặc cuộn chỉnh độ rộng. Nhấp lần nữa để mở WattPulse.
+          Trên Windows, nhấn <strong>Ctrl + Shift + W</strong> để ẩn hoặc hiện HUD. {settings.hudClickThrough ? 'Giữ Alt và nhấp' : 'Nhấp'} để đánh thức HUD, sau đó kéo để di chuyển hoặc cuộn để chỉnh độ rộng. Nhấp lần nữa để mở WattPulse.
           {settings.hudPosition && ` Vị trí đã lưu (${settings.hudPosition.x}, ${settings.hudPosition.y}).`}
         </p>
         {hudMsg && <p role="status" className={hint}>{hudMsg}</p>}
@@ -650,6 +709,143 @@ export function SettingsView({
               {plugTestMsg.text}
             </div>
           )}
+        </SurfaceCard>
+
+        <SurfaceCard padding="md" className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className={heading}>Điện tiêu thụ khi máy ngủ (Sleep / Standby)</h2>
+              <p className={hint}>
+                Tự động phân biệt S3 Sleep, Modern Standby (S0ix) và bỏ qua Hibernate (S4 = 0 W). Với laptop ngủ bằng pin, không tính trùng điện sạc lại.
+              </p>
+            </div>
+            <Switch
+              label="Tính điện khi ngủ"
+              checked={sleepTracking.enabled}
+              onChange={(enabled) => updateSleepTracking({ enabled })}
+            />
+          </div>
+
+          <Collapsible open={sleepTracking.enabled}>
+            <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                  <span>Công suất ngủ của máy (W)</span>
+                  <TextInput
+                    type="number"
+                    min={0.3}
+                    max={25}
+                    step={0.1}
+                    placeholder={
+                      sleepTracking.calibratedPcSleepWatts != null
+                        ? `Tự hiệu chuẩn (${sleepTracking.calibratedPcSleepWatts} W)`
+                        : 'Tự động (3.5 W S3 / 6.5 W S0ix)'
+                    }
+                    value={
+                      sleepWattsDraft !== null
+                        ? sleepWattsDraft
+                        : sleepTracking.customPcSleepWatts != null
+                          ? String(sleepTracking.customPcSleepWatts)
+                          : ''
+                    }
+                    onChange={(e) => setSleepWattsDraft(e.target.value)}
+                    onBlur={() => {
+                      if (sleepWattsDraft === null) return;
+                      const raw = sleepWattsDraft.trim();
+                      setSleepWattsDraft(null);
+                      if (!raw) {
+                        updateSleepTracking({ customPcSleepWatts: null });
+                        return;
+                      }
+                      const num = Number(raw);
+                      if (Number.isFinite(num) && num >= 0.3 && num <= 25) {
+                        updateSleepTracking({ customPcSleepWatts: Math.round(num * 10) / 10 });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                      if (e.key === 'Escape') setSleepWattsDraft(null);
+                    }}
+                  />
+                </label>
+
+                <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                  <span>Màn hình rời ở chế độ chờ (W/màn)</span>
+                  <TextInput
+                    type="number"
+                    min={0}
+                    max={3}
+                    step={0.1}
+                    value={
+                      monStandbyDraft !== null
+                        ? monStandbyDraft
+                        : String(sleepTracking.externalMonitorStandbyWatts ?? 0.5)
+                    }
+                    onChange={(e) => setMonStandbyDraft(e.target.value)}
+                    onBlur={() => {
+                      if (monStandbyDraft === null) return;
+                      const num = Number(monStandbyDraft.trim());
+                      setMonStandbyDraft(null);
+                      if (Number.isFinite(num) && num >= 0 && num <= 3) {
+                        updateSleepTracking({ externalMonitorStandbyWatts: Math.round(num * 10) / 10 });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                      if (e.key === 'Escape') setMonStandbyDraft(null);
+                    }}
+                  />
+                </label>
+
+                <label className="flex min-w-0 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                  <span>Thiết bị khác trên cùng ổ cắm (W)</span>
+                  <TextInput
+                    type="number"
+                    min={0}
+                    max={500}
+                    step={0.5}
+                    value={
+                      otherStripDraft !== null
+                        ? otherStripDraft
+                        : String(sleepTracking.otherStripWatts ?? 0)
+                    }
+                    onChange={(e) => setOtherStripDraft(e.target.value)}
+                    onBlur={() => {
+                      if (otherStripDraft === null) return;
+                      const num = Number(otherStripDraft.trim());
+                      setOtherStripDraft(null);
+                      if (Number.isFinite(num) && num >= 0 && num <= 500) {
+                        updateSleepTracking({ otherStripWatts: Math.round(num * 10) / 10 });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                      if (e.key === 'Escape') setOtherStripDraft(null);
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className={hint}>
+                  {sleepTracking.customPcSleepWatts != null
+                    ? `Đang dùng mức thủ công ${sleepTracking.customPcSleepWatts} W cho thân máy.`
+                    : sleepTracking.calibratedPcSleepWatts != null
+                      ? `Đã tự hiệu chuẩn từ ổ cắm thông minh: ${sleepTracking.calibratedPcSleepWatts} W.`
+                      : 'Để trống để WattPulse tự nhận diện mức chờ theo Desktop/Laptop và tự hiệu chuẩn nếu có ổ cắm thông minh.'}
+                </p>
+                {sleepTracking.customPcSleepWatts != null && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => updateSleepTracking({ customPcSleepWatts: null })}
+                  >
+                    Dùng mức tự động
+                  </Button>
+                )}
+              </div>
+            </div>
+          </Collapsible>
         </SurfaceCard>
       </div>
       )}
