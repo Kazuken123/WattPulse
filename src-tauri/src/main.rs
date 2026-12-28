@@ -5,8 +5,12 @@ mod automation;
 mod db;
 mod enterprise;
 mod hud;
+#[allow(dead_code)]
+mod idle_policy;
+mod media_activity;
 mod savings;
 mod sensors;
+mod sleep;
 mod smart_plug;
 mod srum;
 mod tariff;
@@ -49,8 +53,8 @@ use hud::{HudEvent, HudRenderData, HudSceneTracker, NativeHudHandle};
 use sensors::TelemetryCollector;
 use smart_plug::{poll_smart_plug, to_live_status, SmartPlugTestResult};
 use types::{
-    AppSettings, CalibrationRecord, HudPosition, InitialStatePayload, LiveSnapshot,
-    SmartPlugLiveStatus, SmartPlugSettings, TaskManagerSyncStatus,
+    AppSettings, CalibrationRecord, HudPosition, IdleAutomationLiveStatus, InitialStatePayload,
+    LiveSnapshot, RawSensorTick, SmartPlugLiveStatus, SmartPlugSettings, TaskManagerSyncStatus,
 };
 
 struct AppCore {
@@ -58,6 +62,7 @@ struct AppCore {
     automation: PowerAutomationEngine,
     hud_scene: HudSceneTracker,
     last_gpu_encode_pct: f64,
+    latest_raw_tick: Option<RawSensorTick>,
     latest_snapshot: Option<LiveSnapshot>,
     latest_smart_plug: Option<SmartPlugLiveStatus>,
 }
@@ -70,6 +75,47 @@ impl AppCore {
             &self.hud_scene,
             self.last_gpu_encode_pct,
         )
+    }
+
+    fn publish_idle_status(&mut self, app: &AppHandle, now_ms: i64) {
+        let (Some(raw), Some(snapshot)) = (&self.latest_raw_tick, &mut self.latest_snapshot) else {
+            return;
+        };
+        let Some(auto) = &mut snapshot.automation else { return };
+        auto.idle_status = Some(self.automation.run_idle_rule_diagnostic(raw, self.store.settings(), now_ms));
+        let mut snapshot = snapshot.clone();
+        self.store.strip_sent_icons_from_snapshot(&mut snapshot);
+        let _ = app.emit("wattpulse:tick", &snapshot);
+    }
+
+    fn update_keep_awake_oneshot(
+        &mut self,
+        app: &AppHandle,
+        now_ms: i64,
+        duration_min: Option<u32>,
+        until_ms: Option<i64>,
+        label: Option<String>,
+    ) -> AppSettings {
+        apply_keep_awake_oneshot_mutation(
+            &mut self.store.settings_mut().power_automation.idle_policy,
+            now_ms, duration_min, until_ms, label,
+        );
+        self.store.save_settings();
+        let saved = self.store.settings().clone();
+        let _ = app.emit("wattpulse:settings", &saved);
+        self.publish_idle_status(app, now_ms);
+        saved
+    }
+
+    fn respond_to_countdown(&mut self, app: &AppHandle, snooze_min: Option<u32>) -> bool {
+        let ok = match snooze_min {
+            Some(minutes) => self.automation.snooze_power_countdown(minutes),
+            None => self.automation.cancel_power_countdown(),
+        };
+        if ok {
+            self.publish_idle_status(app, Local::now().timestamp_millis());
+        }
+        ok
     }
 
     fn apply_user_power_mode(&mut self, mode: &str) -> (AppSettings, HudRenderData, Option<LiveSnapshot>) {
@@ -490,6 +536,18 @@ fn handle_protocol_args(app: &AppHandle, args: &[String]) {
                         let _ = app.emit("wattpulse:settings", &s);
                     }
                 }
+            } else if trimmed.eq_ignore_ascii_case("cancel-power") {
+                if let Some(st) = app.try_state::<SharedState>() {
+                    if let Ok(mut core) = st.core.lock() {
+                        core.respond_to_countdown(app, None);
+                    }
+                }
+            } else if trimmed.eq_ignore_ascii_case("snooze-power") {
+                if let Some(st) = app.try_state::<SharedState>() {
+                    if let Ok(mut core) = st.core.lock() {
+                        core.respond_to_countdown(app, Some(idle_policy::DEFAULT_SNOOZE_MIN));
+                    }
+                }
             } else if trimmed.starts_with("open") {
                 open_or_focus_dashboard(app);
             }
@@ -545,16 +603,25 @@ fn update_settings(
     let startup_changed = patch.get("launchAtStartup").is_some();
     let (saved, hud_data) = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-        let saved = core.store.update_settings_from_value(patch);
+        let saved = merge_dashboard_settings(&mut core.store, patch);
         let hud_data = core.build_hud();
+        let _ = app.emit("wattpulse:settings", &saved);
         (saved, hud_data)
     };
     if startup_changed {
         sync_startup(saved.launch_at_startup);
     }
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
     Ok(saved)
+}
+
+fn merge_dashboard_settings(store: &mut EnergyStore, mut patch: serde_json::Value) -> AppSettings {
+    // Only the dedicated timer command and tray own the current one-shot deadline.
+    if let Some(idle) = patch.pointer_mut("/powerAutomation/idlePolicy").and_then(|value| value.as_object_mut()) {
+        idle.remove("oneShotUntilMs");
+        idle.remove("oneShotLabel");
+    }
+    store.update_settings_from_value(patch)
 }
 
 #[derive(Serialize)]
@@ -698,11 +765,90 @@ struct OkResult {
     ok: bool,
 }
 
+fn apply_keep_awake_oneshot_mutation(
+    policy: &mut types::IdleAutomationPolicy,
+    now_ms: i64,
+    duration_min: Option<u32>,
+    until_ms: Option<i64>,
+    label: Option<String>,
+) {
+    if duration_min.unwrap_or(0) == 0 && until_ms.is_none() {
+        policy.one_shot_until_ms = None;
+        policy.one_shot_label = None;
+        return;
+    }
+    let resolved_until = if let Some(u) = until_ms {
+        if u <= now_ms {
+            policy.one_shot_until_ms = None;
+            policy.one_shot_label = None;
+            return;
+        }
+        u
+    } else {
+        let mins = duration_min.unwrap_or(30).clamp(1, 1440) as i64;
+        now_ms + mins * 60_000
+    };
+    policy.one_shot_until_ms = Some(resolved_until);
+    policy.one_shot_label = label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+}
+
 #[tauri::command]
 fn trigger_monitor_off(state: tauri::State<'_, SharedState>) -> Result<OkResult, String> {
     let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-    let ok = core.automation.trigger_monitor_off();
+    let dry_run = core.store.settings().power_automation.idle_policy.dry_run;
+    let ok = core
+        .automation
+        .trigger_manual_monitor_off(Local::now().timestamp_millis(), dry_run);
     Ok(OkResult { ok })
+}
+
+#[tauri::command]
+fn set_keep_awake_oneshot(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+    duration_min: Option<u32>,
+    until_ms: Option<i64>,
+    label: Option<String>,
+) -> Result<AppSettings, String> {
+    let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+    Ok(core.update_keep_awake_oneshot(&app, Local::now().timestamp_millis(), duration_min, until_ms, label))
+}
+
+#[tauri::command]
+fn cancel_power_countdown(app: AppHandle, state: tauri::State<'_, SharedState>) -> Result<OkResult, String> {
+    let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+    let ok = core.respond_to_countdown(&app, None);
+    Ok(OkResult { ok })
+}
+
+#[tauri::command]
+fn snooze_power_countdown(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+    minutes: Option<u32>,
+) -> Result<OkResult, String> {
+    let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+    let mins = minutes.unwrap_or(idle_policy::DEFAULT_SNOOZE_MIN);
+    let ok = core.respond_to_countdown(&app, Some(mins));
+    Ok(OkResult { ok })
+}
+
+#[tauri::command]
+fn run_idle_rule_diagnostic(
+    state: tauri::State<'_, SharedState>,
+) -> Result<IdleAutomationLiveStatus, String> {
+    let core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+    let now_ms = Local::now().timestamp_millis();
+    let mut raw = core.latest_raw_tick.clone().unwrap_or_default();
+    if raw.sleep_to_shutdown_capability.is_none() {
+        raw.sleep_to_shutdown_capability =
+            Some(media_activity::probe_sleep_to_shutdown_capability());
+    }
+    Ok(core
+        .automation
+        .run_idle_rule_diagnostic(&raw, core.store.settings(), now_ms))
 }
 
 #[derive(Serialize)]
@@ -893,7 +1039,12 @@ async fn sync_task_manager_quick(
     let app_clone = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut payload = srum::collect_windows_eventlog_backfill(30);
+        let default_ac = core_arc
+            .lock()
+            .ok()
+            .map(|c| c.store.last_power_context().1)
+            .unwrap_or(true);
+        let mut payload = srum::collect_windows_eventlog_backfill(30, default_ac);
         payload.app_icons = sensors::harvest_muicache_icons();
 
         let (status, hist) = {
@@ -1532,16 +1683,34 @@ fn main() {
     let is_autostart = args.iter().any(|a| a.eq_ignore_ascii_case("--autostart"));
 
     let data_dir = wattpulse_data_dir();
-    let store = EnergyStore::open(&data_dir).expect("Failed to open WattPulse SQLite database");
+    let mut store =
+        EnergyStore::open(&data_dir).expect("Failed to open WattPulse SQLite database");
+    let startup_now_ms = Local::now().timestamp_millis();
+    if store
+        .settings()
+        .power_automation
+        .idle_policy
+        .one_shot_until_ms
+        .is_some_and(|u| u <= startup_now_ms)
+    {
+        let pol = &mut store.settings_mut().power_automation.idle_policy;
+        pol.one_shot_until_ms = None;
+        pol.one_shot_label = None;
+        store.save_settings();
+    }
     let init_settings = store.settings().clone();
     sync_startup(init_settings.launch_at_startup);
 
-    let automation = PowerAutomationEngine::new(Box::new(WindowsSystemController));
+    let controller = WindowsSystemController::default();
+    #[cfg(windows)]
+    let notices = controller.notices.clone();
+    let automation = PowerAutomationEngine::new(Box::new(controller));
     let core = Arc::new(Mutex::new(AppCore {
         store,
         automation,
         hud_scene: HudSceneTracker::new(),
         last_gpu_encode_pct: 0.0,
+        latest_raw_tick: None,
         latest_snapshot: None,
         latest_smart_plug: None,
     }));
@@ -1574,9 +1743,18 @@ fn main() {
             };
             let core_hud_cb = core_for_setup.clone();
             let app_hud_cb = app_handle.clone();
-            let hud_handle = Arc::new(NativeHudHandle::spawn(init_hud_data, move |ev| {
+            let hud_handle = Arc::new(NativeHudHandle::spawn(init_hud_data,
+                #[cfg(windows)]
+                notices,
+                move |ev| {
                 match ev {
                     HudEvent::OpenDashboard => open_or_focus_dashboard(&app_hud_cb),
+                    #[cfg(windows)]
+                    HudEvent::DismissAlert(id) => {
+                        if let Some(state) = app_hud_cb.try_state::<SharedState>() {
+                            let _ = dismiss_alert(app_hud_cb.clone(), state, id);
+                        }
+                    }
                     HudEvent::PositionSaved(x, y) => {
                         if let Ok(mut c) = core_hud_cb.lock() {
                             c.store.settings_mut().hud_position = Some(HudPosition { x, y });
@@ -1641,6 +1819,10 @@ fn main() {
             let mi_sep2 = PredefinedMenuItem::separator(app)?;
             let mi_hud = MenuItem::with_id(app, "toggle_hud", "Hiện / Ẩn HUD góc màn hình", true, None::<&str>)?;
             let mi_snap = MenuItem::with_id(app, "snap_hud", "Đưa HUD về góc phải trên", true, None::<&str>)?;
+            let mi_sep_ka = PredefinedMenuItem::separator(app)?;
+            let mi_ka_30 = MenuItem::with_id(app, "keep_awake_30m", "Giữ sáng nhanh: 30 phút", true, None::<&str>)?;
+            let mi_ka_60 = MenuItem::with_id(app, "keep_awake_60m", "Giữ sáng nhanh: 1 giờ", true, None::<&str>)?;
+            let mi_ka_off = MenuItem::with_id(app, "keep_awake_off", "Tắt giữ sáng nhanh", true, None::<&str>)?;
             let mi_sep3 = PredefinedMenuItem::separator(app)?;
             let mi_quit = MenuItem::with_id(app, "quit", "Thoát WattPulse", true, None::<&str>)?;
 
@@ -1648,7 +1830,8 @@ fn main() {
                 app,
                 &[
                     &mi_open, &mi_sep1, &mi_m_free, &mi_m_bal, &mi_m_eco, &mi_m_ult, &mi_sep2,
-                    &mi_hud, &mi_snap, &mi_sep3, &mi_quit,
+                    &mi_hud, &mi_snap, &mi_sep_ka, &mi_ka_30, &mi_ka_60, &mi_ka_off, &mi_sep3,
+                    &mi_quit,
                 ],
             )?;
 
@@ -1701,10 +1884,24 @@ fn main() {
                             let _ = app.emit("wattpulse:settings", &saved);
                         }
                     }
+                    "keep_awake_30m" | "keep_awake_60m" | "keep_awake_off" => {
+                        if let Some(st) = app.try_state::<SharedState>() {
+                            let now_ms = Local::now().timestamp_millis();
+                            let (dur, lbl) = match ev.id().as_ref() {
+                                "keep_awake_30m" => (Some(30), Some("Giữ sáng 30 phút".to_string())),
+                                "keep_awake_60m" => (Some(60), Some("Giữ sáng 1 giờ".to_string())),
+                                _ => (Some(0), None),
+                            };
+                            if let Ok(mut core) = st.core.lock() {
+                                core.update_keep_awake_oneshot(app, now_ms, dur, None, lbl);
+                            }
+                        }
+                    }
                     "quit" => {
                         if let Some(st) = app.try_state::<SharedState>() {
                             st.quitting.store(true, Ordering::SeqCst);
                             if let Ok(mut c) = st.core.lock() {
+                                c.automation.release_keep_awake_on_exit();
                                 c.automation.restore_all_mitigated_apps();
                                 c.store.flush();
                             }
@@ -1827,29 +2024,67 @@ fn main() {
                     let mut collector = TelemetryCollector::new();
                     let mut last_history_emit = Instant::now();
                     let mut initial_backfill_done = false;
+                    let mut prev_loop_wall_ms: i64 = Local::now().timestamp_millis();
 
                     // Brief prime delay for PDH deltas
                     thread::sleep(Duration::from_millis(350));
 
                     while !quit_t.load(Ordering::Relaxed) {
+                        #[cfg(windows)]
+                        let unsaved_keys = match core_t.lock() {
+                            Ok(core) => core.store.settings().power_automation.idle_policy.unsaved_work_app_keys.clone(),
+                            Err(_) => break,
+                        };
+                        #[cfg(windows)]
+                        let raw = collector.collect_tick(&unsaved_keys);
+                        #[cfg(not(windows))]
                         let raw = collector.collect_tick();
+                        let loop_wall_ms = if raw.ts > 0 {
+                            raw.ts
+                        } else {
+                            Local::now().timestamp_millis()
+                        };
+                        let wake_gap_ms = loop_wall_ms - prev_loop_wall_ms;
+                        prev_loop_wall_ms = loop_wall_ms;
+                        // Normal loop period is ~1.5s; a wall-clock jump > 25s indicates OS suspend/resume
+                        let detected_wake_resume = initial_backfill_done && wake_gap_ms > 25_000;
 
-                        let (emit_snap, hud_data, maybe_hist, maybe_settings, backfill_wall_cat) = {
+                        let (
+                            hud_data,
+                            backfill_wall_cat,
+                            wake_sync_ctx,
+                        ) = {
                             let mut core = match core_t.lock() {
                                 Ok(g) => g,
                                 Err(_) => break,
                             };
+                            #[cfg(windows)]
+                            if core.store.settings().power_automation.idle_policy.unsaved_work_app_keys != unsaved_keys {
+                                // Sample again before evaluating power rules against newly protected apps.
+                                continue;
+                            }
 
                             let AppCore {
                                 ref mut store,
                                 ref mut automation,
                                 ref mut hud_scene,
                                 ref mut last_gpu_encode_pct,
+                                ref mut latest_raw_tick,
                                 ref mut latest_snapshot,
                                 ref latest_smart_plug,
                             } = *core;
 
+                            // Capture pre-tick anchors before `record_tick_with_options` updates them!
+                            let pre_wake_plug_anchor = if detected_wake_resume {
+                                store.last_plug_anchor()
+                            } else {
+                                None
+                            };
+                            let (_pre_is_laptop, pre_wake_ac, pre_wake_batt_wh) =
+                                store.last_power_context();
+
                             *last_gpu_encode_pct = raw.gpu_video_encode_pct;
+                            *latest_raw_tick = Some(raw.clone());
 
                             let sp_fresh = latest_smart_plug.clone().filter(|sp| {
                                 sp.enabled
@@ -1860,7 +2095,10 @@ fn main() {
                                         .unwrap_or(false)
                             });
 
-                            let mut snap = store.record_tick(&raw, sp_fresh);
+                            let mon_off_for_idle = raw.display_off_confirmed
+                                && automation.is_monitor_off_for_idle(raw.idle_sec);
+                            let mut snap =
+                                store.record_tick_with_options(&raw, sp_fresh, mon_off_for_idle);
                             let auto_out = {
                                 let (settings_ref, icons_ref, bp_mut) = store.automation_inputs_mut();
                                 automation.process_tick(&raw, &snap, settings_ref, icons_ref, bp_mut)
@@ -1881,7 +2119,12 @@ fn main() {
                                 settings_emit = Some(store.settings().clone());
                             }
 
-                            snap.automation = Some(auto_out.automation);
+                            let mut auto_state = auto_out.automation;
+                            auto_state.estimated_saved_wh_today =
+                                (savings_summary.today_saved_kwh * 1000.0 * 10.0).round() / 10.0;
+                            auto_state.estimated_saved_vnd_today =
+                                savings_summary.today_saved_vnd.round();
+                            snap.automation = Some(auto_state);
                             snap.budget = Some(auto_out.budget);
                             snap.savings = Some(savings_summary);
 
@@ -1905,7 +2148,29 @@ fn main() {
                                 *last_gpu_encode_pct,
                             );
                             let backfill_meta = if !initial_backfill_done {
-                                Some((snap.wall_watts, snap.category_watts.clone()))
+                                let seed_wall_w = store
+                                    .historical_live_avg_watts()
+                                    .unwrap_or_else(|| snap.wall_watts.clamp(45.0, 220.0));
+                                let (_, cur_ac, _) = store.last_power_context();
+                                Some((seed_wall_w, snap.category_watts.clone(), cur_ac))
+                            } else {
+                                None
+                            };
+
+                            let wake_ctx = if detected_wake_resume {
+                                let seed_wall_w = store
+                                    .historical_live_avg_watts()
+                                    .unwrap_or_else(|| snap.wall_watts.clamp(45.0, 220.0));
+                                let (_, post_ac, post_batt_wh) = store.last_power_context();
+                                Some((
+                                    seed_wall_w,
+                                    snap.category_watts.clone(),
+                                    pre_wake_plug_anchor,
+                                    pre_wake_ac,
+                                    post_ac,
+                                    pre_wake_batt_wh,
+                                    post_batt_wh,
+                                ))
                             } else {
                                 None
                             };
@@ -1935,37 +2200,81 @@ fn main() {
 
                             *latest_snapshot = Some(snap);
 
-                            (emit_snap, hd, hist_emit, settings_emit, backfill_meta)
+                            // Keep tick delivery ordered against IPC and tray updates using the same lock.
+                            if let Some(snapshot) = emit_snap {
+                                let _ = app_t.emit("wattpulse:tick", &snapshot);
+                                if let Some(history) = hist_emit {
+                                    let _ = app_t.emit("wattpulse:history", &history);
+                                }
+                                if let Some(settings) = settings_emit {
+                                    let _ = app_t.emit("wattpulse:settings", &settings);
+                                }
+                            }
+                            (hd, backfill_meta, wake_ctx)
                         };
 
                         // Always update Native Win32 HUD (takes ~0.2ms, zero WebView2!)
                         hud_t.update(hud_data);
 
-                        // Only emit IPC events if React Dashboard WebView2 is actually open
-                        if let Some(snap_ipc) = emit_snap {
-                            let _ = app_t.emit("wattpulse:tick", &snap_ipc);
-                            if let Some(h) = maybe_hist {
-                                let _ = app_t.emit("wattpulse:history", &h);
-                            }
-                            if let Some(s) = maybe_settings {
-                                let _ = app_t.emit("wattpulse:settings", &s);
-                            }
-                        }
 
                         // Background 30-day Windows Event Log + MuiCache icon sync once after startup
-                        if let Some((wall_w, cat_w)) = backfill_wall_cat {
+                        if let Some((wall_w, cat_w, default_ac)) = backfill_wall_cat {
                             initial_backfill_done = true;
                             let core_bf = core_t.clone();
                             let app_bf = app_t.clone();
                             let dash_bf = dash_t.clone();
                             thread::spawn(move || {
-                                let mut payload = srum::collect_windows_eventlog_backfill(30);
+                                let mut payload =
+                                    srum::collect_windows_eventlog_backfill(30, default_ac);
                                 payload.app_icons = sensors::harvest_muicache_icons();
                                 if let Ok(mut c) = core_bf.lock() {
                                     c.store.apply_windows_backfill(&payload, wall_w, &cat_w);
                                     if dash_bf.load(Ordering::Relaxed) {
                                         let h = c.store.build_incremental_history_payload();
                                         let _ = app_bf.emit("wattpulse:history", &h);
+                                    }
+                                }
+                            });
+                        }
+
+                        // Fast incremental 48h Event Log + Smart Plug + Laptop Recharge sync on OS wake resume
+                        if let Some((
+                            wall_w,
+                            cat_w,
+                            pre_plug_anchor,
+                            pre_ac,
+                            post_ac,
+                            pre_batt_wh,
+                            post_batt_wh,
+                        )) = wake_sync_ctx
+                        {
+                            let core_wk = core_t.clone();
+                            let app_wk = app_t.clone();
+                            let dash_wk = dash_t.clone();
+                            thread::spawn(move || {
+                                // Brief settle so Windows flushes EventID 1/507 and Smart Plug thread polls post-wake counter
+                                thread::sleep(Duration::from_millis(3000));
+                                let payload = srum::collect_windows_eventlog_backfill(2, post_ac);
+                                if let Ok(mut c) = core_wk.lock() {
+                                    let post_plug = c.latest_smart_plug.clone();
+                                    let settings_changed = c.store.reconcile_wake_gap(
+                                        &payload,
+                                        wall_w,
+                                        &cat_w,
+                                        pre_plug_anchor,
+                                        post_plug.as_ref(),
+                                        pre_ac,
+                                        post_ac,
+                                        pre_batt_wh,
+                                        post_batt_wh,
+                                    );
+                                    if dash_wk.load(Ordering::Relaxed) {
+                                        let h = c.store.build_incremental_history_payload();
+                                        let _ = app_wk.emit("wattpulse:history", &h);
+                                        if settings_changed {
+                                            let sc = c.store.settings().clone();
+                                            let _ = app_wk.emit("wattpulse:settings", &sc);
+                                        }
                                     }
                                 }
                             });
@@ -1996,6 +2305,10 @@ fn main() {
             toggle_boost_app,
             test_smart_plug,
             trigger_monitor_off,
+            set_keep_awake_oneshot,
+            cancel_power_countdown,
+            snooze_power_countdown,
+            run_idle_rule_diagnostic,
             run_baseline_calibration,
             send_test_notification,
             dismiss_alert,
@@ -2058,5 +2371,151 @@ mod tests {
     fn startup_sync_cleans_legacy_electron_autostart_values() {
         assert!(LEGACY_ELECTRON_STARTUP_VALUES.contains(&"electron.app.WattPulse"));
         assert!(LEGACY_ELECTRON_STARTUP_VALUES.contains(&"com.wattpulse.pcenergy"));
+    }
+
+    #[test]
+    fn keep_awake_oneshot_mutation_sets_clamped_deadline_and_clears_on_zero_or_null() {
+        let mut pol = crate::types::IdleAutomationPolicy::default();
+        let now_ms = 1_700_000_000_000_i64;
+
+        // Set 30 min with label
+        super::apply_keep_awake_oneshot_mutation(
+            &mut pol,
+            now_ms,
+            Some(30),
+            None,
+            Some("  Chép bài  ".into()),
+        );
+        assert_eq!(pol.one_shot_until_ms, Some(now_ms + 30 * 60_000));
+        assert_eq!(pol.one_shot_label.as_deref(), Some("Chép bài"));
+
+        // Clear via `{ durationMin: 0, untilMs: null, label: null }`
+        super::apply_keep_awake_oneshot_mutation(&mut pol, now_ms, Some(0), None, None);
+        assert_eq!(pol.one_shot_until_ms, None);
+        assert_eq!(pol.one_shot_label, None);
+
+        // Set explicit untilMs, then clear via `{ durationMin: null, untilMs: null, label: null }`
+        super::apply_keep_awake_oneshot_mutation(
+            &mut pol,
+            now_ms,
+            None,
+            Some(now_ms + 45 * 60_000),
+            Some("Học nhóm".into()),
+        );
+        assert_eq!(pol.one_shot_until_ms, Some(now_ms + 45 * 60_000));
+        super::apply_keep_awake_oneshot_mutation(&mut pol, now_ms, None, None, None);
+        assert_eq!(pol.one_shot_until_ms, None);
+        assert_eq!(pol.one_shot_label, None);
+    }
+
+    #[test]
+    fn dashboard_patch_preserves_the_server_owned_tray_oneshot() {
+        let temp = std::env::temp_dir();
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = temp.join(format!("wattpulse-oneshot-{}-{unique}", std::process::id()));
+        {
+            let mut store = super::EnergyStore::open(&path).unwrap();
+            let mut stale = serde_json::to_value(store.settings().power_automation.idle_policy.clone()).unwrap();
+            let now = 1_700_000_000_000;
+            super::apply_keep_awake_oneshot_mutation(
+                &mut store.settings_mut().power_automation.idle_policy,
+                now, Some(30), None, Some("Khay hệ thống".into()),
+            );
+            store.save_settings();
+
+            stale["dryRun"] = serde_json::json!(true);
+            let saved = super::merge_dashboard_settings(&mut store, serde_json::json!({
+                "powerAutomation": { "idlePolicy": stale }
+            }));
+            let idle = saved.power_automation.idle_policy;
+            assert_eq!(idle.one_shot_until_ms, Some(now + 30 * 60_000));
+            assert_eq!(idle.one_shot_label.as_deref(), Some("Khay hệ thống"));
+            assert!(idle.dry_run);
+
+            let saved = super::merge_dashboard_settings(&mut store, serde_json::json!({
+                "powerAutomation": { "idlePolicy": { "protectUnsavedWork": false } }
+            }));
+            assert!(saved.power_automation.idle_policy.dry_run);
+            assert!(!saved.power_automation.idle_policy.protect_unsaved_work);
+            assert_eq!(saved.power_automation.idle_policy.one_shot_until_ms, idle.one_shot_until_ms);
+        }
+        let resolved = path.canonicalize().unwrap();
+        assert_eq!(resolved.parent(), Some(temp.canonicalize().unwrap().as_path()));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn display_dimming_and_late_safety_commands_never_dispatch_system_power() {
+        use super::idle_policy::{IdleAction, IdlePolicyEngine};
+        use super::types::{AppLiveMetric, PowerAutomationSettings, RawSensorTick};
+
+        let mut settings = PowerAutomationSettings::default();
+        settings.idle_policy.use_custom_policy = true;
+        let profile = &mut settings.idle_policy.profiles.default;
+        profile.monitor_off_min = 1;
+        profile.sleep_enabled = true;
+        profile.sleep_after_min = 2;
+        let t0 = 1_700_000_000_000_i64;
+
+        for response in ["none", "workload", "cancel", "snooze", "one-shot", "unavailable"] {
+            let mut engine = IdlePolicyEngine::new();
+            let mut executed = Vec::new();
+            let mut tick = |engine: &mut IdlePolicyEngine, offset: i64, console_state, workload| {
+                let now = t0 + offset;
+                let raw = RawSensorTick {
+                    ts: now,
+                    idle_sec: 75.0 + offset as f64 / 1000.0,
+                    display_off_confirmed: super::media_activity::is_console_display_off(console_state),
+                    sleep_to_shutdown_capability: (response == "unavailable")
+                        .then(super::media_activity::unavailable_display_confirmation),
+                    apps: if workload { vec![AppLiveMetric { app_key: "ffmpeg".into(), name: "FFmpeg".into(), ..Default::default() }] } else { Vec::new() },
+                    ..Default::default()
+                };
+                let out = engine.tick(&raw, &settings, now);
+                executed.extend(out.actions.into_iter().filter(|action| matches!(action,
+                    IdleAction::TriggerMonitorOff | IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced
+                )));
+                (raw, out.status)
+            };
+            tick(&mut engine, 0, 1, false);
+            let (_, dim) = tick(&mut engine, 10_000, 2, false);
+            assert_eq!(dim.stage, "monitor_off_pending_confirm");
+            assert!(dim.seconds_until_next_action.is_none());
+            let (_, off) = tick(&mut engine, 20_000, 0, false);
+            if response == "unavailable" {
+                assert_eq!(off.stage, "monitor_off_pending_confirm");
+                assert!(off.system_blockers.iter().any(|blocker| blocker.kind == "capability"));
+            } else {
+                assert_eq!(off.seconds_until_next_action, Some(120));
+            }
+            for offset in [40_000, 60_000, 80_000, 100_000, 120_000] {
+                tick(&mut engine, offset, 0, false);
+            }
+            let (raw, last) = tick(&mut engine, 139_000, 0, false);
+            if response != "unavailable" {
+                assert_eq!(last.pending_countdown.unwrap().remaining_sec, 1);
+            }
+            if response == "cancel" || response == "snooze" {
+                let success = if response == "cancel" { engine.cancel_countdown() } else { engine.snooze_countdown(15) };
+                assert!(success);
+                let immediate = engine.diagnostic_snapshot(&raw, &settings, raw.ts);
+                assert!(immediate.pending_countdown.is_none());
+                assert_eq!(immediate.seconds_until_next_action, (response == "snooze").then_some(901));
+            }
+            if response == "one-shot" {
+                let mut held = settings.clone();
+                super::apply_keep_awake_oneshot_mutation(&mut held.idle_policy, raw.ts, Some(30), None, None);
+                let immediate = engine.diagnostic_snapshot(&raw, &held, raw.ts);
+                assert_eq!(immediate.stage, "keeping_awake");
+                assert!(immediate.pending_countdown.is_none());
+                let out = engine.tick(&raw, &held, t0 + 140_000);
+                assert!(out.actions.is_empty());
+            } else {
+                tick(&mut engine, 140_000, 0, response == "workload");
+            }
+            let expected = if response == "none" { vec![IdleAction::TriggerMonitorOff, IdleAction::TriggerSleep] }
+                else { vec![IdleAction::TriggerMonitorOff] };
+            assert_eq!(executed, expected, "{response}");
+        }
     }
 }

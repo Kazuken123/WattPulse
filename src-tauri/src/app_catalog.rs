@@ -275,7 +275,10 @@ pub fn is_dev_ai_key(low: &str) -> bool {
             | "claude"
             | "gemini"
             | "ollama"
+            | "ollama_llama_server"
             | "lm studio"
+            | "lm-studio"
+            | "comfyui"
             | "python"
             | "pythonw"
             | "node"
@@ -413,6 +416,7 @@ fn known_app_lookup(low: &str) -> Option<CanonicalAppIdentity> {
         "mpc-hc64" | "mpc-hc" => mk("mpc-hc", "MPC-HC", "mpc-hc64.exe", "media", false, false, true, false),
         "discord" => mk("discord", "Discord", "Discord.exe", "media", false, false, false, false),
         "zalo" => mk("zalo", "Zalo", "Zalo.exe", "media", false, false, false, false),
+        "spotify" => mk("spotify", "Spotify", "Spotify.exe", "media", false, false, false, false),
 
         // Browsers
         "chrome" => mk("chrome", "Google Chrome", "chrome.exe", "browser", false, false, false, true),
@@ -424,6 +428,10 @@ fn known_app_lookup(low: &str) -> Option<CanonicalAppIdentity> {
         // Dev & AI
         "code" | "vscode" => mk("vscode", "Visual Studio Code", "Code.exe", "dev", false, false, false, false),
         "antigravity" => mk("antigravity", "Antigravity", "Antigravity.exe", "dev", false, false, false, false),
+        "powerpnt" => mk("powerpnt", "Microsoft PowerPoint", "POWERPNT.EXE", "dev", false, false, false, false),
+        "ollama" | "ollama_llama_server" => mk("ollama", "Ollama", "ollama.exe", "dev", false, false, false, false),
+        "lm studio" | "lm-studio" => mk("lm-studio", "LM Studio", "LM Studio.exe", "dev", false, false, false, false),
+        "comfyui" => mk("comfyui", "ComfyUI", "ComfyUI.exe", "dev", false, false, false, false),
 
         // System & Launchers / Utilities
         "wattpulse" | "wattpulsesensor" => mk("wattpulse", "WattPulse", "WattPulse.exe", "system", false, false, false, false),
@@ -1209,6 +1217,38 @@ pub fn canonicalize_app_identity(
     canonicalize_app_identity_with_inspection(raw_identifier, fallback_name, fallback_exe, None)
 }
 
+/// Maps a WinRT Global System Media Transport Controls (GSMTC) `SourceAppUserModelId`
+/// to WattPulse's canonical `app_key` without reading any media title, artist, or URL.
+pub fn canonicalize_aumid(aumid: &str) -> Option<String> {
+    let trimmed = aumid.trim().trim_matches('"');
+    if trimmed.is_empty() || is_ignored_non_app(trimmed) {
+        return None;
+    }
+    let low = trimmed.to_lowercase();
+    if low.contains("spotify") {
+        return Some("spotify".into());
+    }
+    if low.contains("operagx") || low.contains("operasoftware") || low.contains("opera.exe") {
+        return Some("opera".into());
+    }
+    if low.contains("chrome") {
+        return Some("chrome".into());
+    }
+    if low.contains("msedge") {
+        return Some("msedge".into());
+    }
+    if low.contains("308046b0af4a39cb") || low.contains("firefox") {
+        return Some("firefox".into());
+    }
+    if low.contains("vlc") {
+        return Some("vlc".into());
+    }
+    if low.contains("microsoft.zunevideo") || low.contains("microsoft.media.player") {
+        return Some("microsoft.media.player".into());
+    }
+    canonicalize_app_identity(trimmed, None, None).map(|c| c.app_key)
+}
+
 /// Behavioral runtime detector for custom-engine games (C++, Rust, Vulkan/DX12/OpenGL)
 /// or unknown heavy 3D applications that run fullscreen with sustained high GPU load.
 #[derive(Debug, Default)]
@@ -1608,5 +1648,56 @@ mod tests {
             });
             assert!(!res);
         }
+    }
+
+    #[test]
+    fn maps_plan_v2_media_presentation_and_ai_catalog_entries() {
+        let spotify = canonicalize_app_identity(r"C:\Users\Admin\AppData\Roaming\Spotify\Spotify.exe", None, None).unwrap();
+        assert_eq!(spotify.app_key, "spotify");
+        assert_eq!(spotify.name, "Spotify");
+        assert_eq!(spotify.category, "media");
+        assert!(!spotify.is_game);
+
+        let ppt = canonicalize_app_identity(r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE", None, None).unwrap();
+        assert_eq!(ppt.app_key, "powerpnt");
+        assert_eq!(ppt.name, "Microsoft PowerPoint");
+        assert_eq!(ppt.category, "dev");
+        assert!(!ppt.is_game);
+
+        let ollama1 = canonicalize_app_identity("ollama.exe", None, None).unwrap();
+        let ollama2 = canonicalize_app_identity("ollama_llama_server.exe", None, None).unwrap();
+        assert_eq!(ollama1.app_key, "ollama");
+        assert_eq!(ollama2.app_key, "ollama");
+        assert_eq!(ollama1.category, "dev");
+
+        let lms1 = canonicalize_app_identity("LM Studio.exe", None, None).unwrap();
+        let lms2 = canonicalize_app_identity("lm-studio", None, None).unwrap();
+        assert_eq!(lms1.app_key, "lm-studio");
+        assert_eq!(lms2.app_key, "lm-studio");
+        assert_eq!(lms1.name, "LM Studio");
+
+        let comfy = canonicalize_app_identity("ComfyUI.exe", None, None).unwrap();
+        assert_eq!(comfy.app_key, "comfyui");
+        assert_eq!(comfy.name, "ComfyUI");
+        assert_eq!(comfy.category, "dev");
+    }
+
+    #[test]
+    fn canonicalizes_winrt_gsmtc_aumids_across_desktop_and_packaged_apps() {
+        assert_eq!(canonicalize_aumid("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify").as_deref(), Some("spotify"));
+        assert_eq!(canonicalize_aumid("Spotify.exe").as_deref(), Some("spotify"));
+        assert_eq!(canonicalize_aumid("OperaSoftware.OperaGXStable.12345").as_deref(), Some("opera"));
+        assert_eq!(canonicalize_aumid(r"C:\Users\Admin\AppData\Local\Programs\Opera GX\opera.exe").as_deref(), Some("opera"));
+        assert_eq!(canonicalize_aumid("Chrome").as_deref(), Some("chrome"));
+        assert_eq!(canonicalize_aumid("MSEdge").as_deref(), Some("msedge"));
+        assert_eq!(canonicalize_aumid("308046B0AF4A39CB").as_deref(), Some("firefox"));
+        assert_eq!(canonicalize_aumid("Mozilla.Firefox").as_deref(), Some("firefox"));
+        assert_eq!(canonicalize_aumid("VideoLAN.VLC").as_deref(), Some("vlc"));
+        assert_eq!(
+            canonicalize_aumid("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo").as_deref(),
+            Some("microsoft.media.player")
+        );
+        assert_eq!(canonicalize_aumid("mpv.exe").as_deref(), Some("mpv"));
+        assert!(canonicalize_aumid("").is_none());
     }
 }

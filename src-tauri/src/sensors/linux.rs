@@ -160,6 +160,14 @@ pub fn ctl_sleep() -> bool {
         .unwrap_or(false)
 }
 
+pub fn ctl_shutdown_nonforced() -> bool {
+    Command::new("systemctl")
+        .arg("poweroff")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 // ============================================================================
 // Linux Hardware Sensors (RAPL, Battery, NVML, DRM hwmon, /proc)
 // ============================================================================
@@ -355,10 +363,13 @@ impl LinuxNvml {
         unsafe {
             let mut mw = 0u32;
             let p_fn = self.fn_power?;
-            if p_fn(self.device, &mut mw) != 0 {
+            if p_fn(self.device, &mut mw) != 0 || mw < 50 {
                 return None;
             }
             let watts = mw as f64 / 1000.0;
+            if !watts.is_finite() || !(0.05..=1200.0).contains(&watts) {
+                return None;
+            }
             let mut util_pct = 0.0;
             if let Some(u_fn) = self.fn_util {
                 let mut u = NvmlUtilization { gpu: 0, memory: 0 };
@@ -670,6 +681,7 @@ fn read_linux_battery_telemetry() -> Option<BatteryTelemetry> {
             None
         },
         system_input_watts: None,
+        remaining_wh: None,
     })
 }
 
@@ -1031,6 +1043,12 @@ impl TelemetryCollector {
             current_refresh_hz: 60,
             supported_refresh_rates: vec![60],
             battery,
+            display_off_confirmed: false,
+            presentation_mode_active: false,
+            media_activity: Vec::new(),
+            sleep_to_shutdown_capability: Some(
+                crate::media_activity::probe_sleep_to_shutdown_capability(),
+            ),
             components,
             apps,
         }
@@ -1146,15 +1164,37 @@ impl TelemetryCollector {
         self.prev_proc_ticks = next_ticks;
 
         let mut list: Vec<AppLiveMetric> = agg.into_values().collect();
-        let sum_cpu: f64 = list.iter().map(|a| a.cpu_pct).sum::<f64>().max(1.0);
-        for app in &mut list {
-            let cpu_share = (app.cpu_pct / sum_cpu).clamp(0.0, 1.0);
-            let app_cpu_w = cpu_w * cpu_share;
-            let app_gpu_w = if app.is_foreground { gpu_w * 0.6 } else { gpu_w * 0.4 * cpu_share };
+        const CPU_IDLE_EQUIV_PCT: f64 = 10.0;
+        let sum_cpu: f64 = list.iter().map(|a| a.cpu_pct).sum::<f64>();
+        let cpu_denom = (sum_cpu + CPU_IDLE_EQUIV_PCT).max(1.0);
+        let active_gpu_weights: Vec<f64> = list
+            .iter()
+            .map(|a| {
+                let cpu_share = (a.cpu_pct / cpu_denom).clamp(0.0, 1.0);
+                if gpu_w > 1.0 && (a.cpu_pct >= 0.5 || a.is_foreground) {
+                    if a.is_foreground {
+                        0.55 + 0.45 * cpu_share
+                    } else {
+                        0.45 * cpu_share
+                    }
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let gpu_weight_sum: f64 = active_gpu_weights.iter().sum::<f64>().max(1.0);
+        for (app, gpu_weight) in list.iter_mut().zip(active_gpu_weights.into_iter()) {
+            let cpu_share = (app.cpu_pct / cpu_denom).clamp(0.0, 1.0);
             let app_ram_w = ram_w * (app.ram_mb / ram_total_mb.max(1024.0)).clamp(0.0, 1.0);
+            let app_cpu_w = cpu_w * cpu_share + app_ram_w;
+            let app_gpu_w = if sum_cpu >= 0.5 && gpu_weight > 0.0 {
+                gpu_w * (gpu_weight / gpu_weight_sum).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             app.cpu_watts = round1(app_cpu_w);
             app.gpu_watts = round1(app_gpu_w);
-            app.watts = round1(app_cpu_w + app_gpu_w + app_ram_w);
+            app.watts = round1(app.cpu_watts + app.gpu_watts);
             app.cpu_pct = round1(app.cpu_pct);
             app.ram_mb = app.ram_mb.round();
         }

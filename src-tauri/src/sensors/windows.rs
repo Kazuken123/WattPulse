@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsString};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::time::Instant;
@@ -84,6 +85,46 @@ use crate::thermal::CpuTempReader;
 use crate::types::{AppLiveMetric, BatteryTelemetry, HardwareComponent, RawSensorTick};
 
 const PDH_MORE_DATA: u32 = 0x800007D2;
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// Strict non-forced shutdown arguments (`shutdown.exe /s /t 0`):
+/// NO `/f` (never force-kill apps with unsaved work) and NO `/t N>0` (WattPulse owns the 120s cancellable UI countdown).
+pub const NONFORCED_SHUTDOWN_ARGS: &[&str] = &["/s", "/t", "0"];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XInputSnapshot {
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+/// Evaluates whether a controller state change represents real human input vs resting stick/trigger jitter.
+/// Returns `false` on first sighting (`prev == None`) so connecting/polling a resting gamepad never fakes activity.
+pub fn is_meaningful_xinput_change(prev: Option<&XInputSnapshot>, cur: &XInputSnapshot) -> bool {
+    let Some(p) = prev else {
+        return false;
+    };
+    if cur.buttons != p.buttons {
+        return true;
+    }
+    if cur.left_trigger.abs_diff(p.left_trigger) > 12
+        || cur.right_trigger.abs_diff(p.right_trigger) > 12
+    {
+        return true;
+    }
+    let stick_changed = |c: i16, pv: i16| -> bool {
+        let d = (c as i32 - pv as i32).abs();
+        d >= 4500 || ((c as i32).abs() > 8000 && d >= 2500)
+    };
+    stick_changed(cur.thumb_lx, p.thumb_lx)
+        || stick_changed(cur.thumb_ly, p.thumb_ly)
+        || stick_changed(cur.thumb_rx, p.thumb_rx)
+        || stick_changed(cur.thumb_ry, p.thumb_ry)
+}
 
 // Windows Battery Class Device Interface & IOCTLs (batclass.h)
 const GUID_DEVICE_BATTERY: GUID = GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
@@ -134,6 +175,7 @@ fn read_windows_battery_telemetry() -> Option<BatteryTelemetry> {
 
         let mut total_discharge_w = 0.0_f64;
         let mut total_charge_w = 0.0_f64;
+        let mut total_remaining_wh = 0.0_f64;
 
         if let Ok(hdev) = SetupDiGetClassDevsW(
             Some(&GUID_DEVICE_BATTERY),
@@ -244,6 +286,13 @@ fn read_windows_battery_telemetry() -> Option<BatteryTelemetry> {
                         if (bs.power_state & BATTERY_CHARGING) != 0 {
                             charging = true;
                         }
+                        // IOCTL_BATTERY_QUERY_STATUS reports remaining capacity in mWh (unless 0xFFFF_FFFF = unknown)
+                        if bs.capacity != u32::MAX && bs.capacity > 0 {
+                            let wh = (bs.capacity as f64) / 1000.0;
+                            if (0.1..=250.0).contains(&wh) {
+                                total_remaining_wh += wh;
+                            }
+                        }
                         if bs.rate != BATTERY_UNKNOWN_RATE && bs.rate != 0 {
                             let watts = (bs.rate.unsigned_abs() as f64) / 1000.0;
                             if watts > 0.2 && watts < 350.0 {
@@ -277,6 +326,11 @@ fn read_windows_battery_telemetry() -> Option<BatteryTelemetry> {
                 None
             },
             system_input_watts: None,
+            remaining_wh: if total_remaining_wh > 0.1 {
+                Some((total_remaining_wh * 100.0).round() / 100.0)
+            } else {
+                None
+            },
         })
     }
 }
@@ -745,6 +799,9 @@ impl NvmlReader {
                 return None;
             }
             let watts = power_mw as f64 / 1000.0;
+            if !is_sane_nvml_gpu_watts(watts, self.power_limit_w) {
+                return None;
+            }
 
             let mut util = NvmlUtilization { gpu: 0, memory: 0 };
             if let Ok(f) = lib.get::<NvmlGetUtilFn>(b"nvmlDeviceGetUtilizationRates\0") {
@@ -909,6 +966,7 @@ struct PdhSample {
     gpu_video_encode_pct: f64,
     gpu_video_decode_pct: f64,
     gpu_by_pid: HashMap<u32, f64>,
+    gpu_video_decode_by_pid: HashMap<u32, f64>,
 }
 
 struct PdhMonitor {
@@ -1054,6 +1112,7 @@ impl PdhMonitor {
             gpu_video_encode_pct: 0.0,
             gpu_video_decode_pct: 0.0,
             gpu_by_pid: HashMap::new(),
+            gpu_video_decode_by_pid: HashMap::new(),
         };
         if self.query == 0 {
             return s;
@@ -1122,6 +1181,10 @@ impl PdhMonitor {
                 sum_enc += pct;
             } else if low.contains("engtype_videodecode") {
                 sum_dec += pct;
+                if let Some(pid) = parse_pid_from_gpu_counter(&low) {
+                    let dec_entry = s.gpu_video_decode_by_pid.entry(pid).or_insert(0.0);
+                    *dec_entry = (*dec_entry + pct).min(100.0);
+                }
             } else if low.contains("engtype_3d") || low.contains("engtype_compute") {
                 sum_3d += pct;
                 if pct > max_3d {
@@ -1185,8 +1248,11 @@ fn is_monitored_gpu_counter(
 
 const CPU_IDLE_EQUIV_PCT: f64 = 10.0;
 const GPU_IDLE_EQUIV_PCT: f64 = 12.0;
+const CPU_MAX_IDLE_WATTS: f64 = 8.0;
+const GPU_MAX_IDLE_WATTS: f64 = 14.0;
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct PowerAttributionContext {
     cpu_w: f64,
     gpu_w: f64,
@@ -1198,6 +1264,7 @@ struct PowerAttributionContext {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct ProcAttributionInput {
     app_key: String,
     category: String,
@@ -1252,33 +1319,47 @@ fn compute_attributed_watts(
 ) -> Vec<AttributedAppWatts> {
     let sum_cpu: f64 = procs.iter().map(|p| p.cpu_pct.max(0.0)).sum();
     let sum_gpu: f64 = procs.iter().map(|p| p.gpu_pct.max(0.0)).sum();
-    let sum_ram: f64 = procs.iter().map(|p| p.ram_mb.max(0.0)).sum();
 
-    // Include both unattributed OS/short-lived load (via system totals) and static silicon/board
-    // idle baseline so light idle apps never absorb the entire CPU package or GPU idle board draw.
-    let cpu_denom = sum_cpu.max(ctx.total_cpu_time_pct.max(0.0)) + CPU_IDLE_EQUIV_PCT;
-    let gpu_denom = sum_gpu.max(ctx.total_gpu_pct.max(0.0)) + GPU_IDLE_EQUIV_PCT;
-    let ram_denom = ctx.ram_total_mb.max(sum_ram).max(1024.0);
+    // Physically separate static silicon idle baseline (capped at real idle board/package floor)
+    // from dynamic active compute power so:
+    //  1) Idle desktop apps never absorb static 14W GPU / 8W CPU idle floor.
+    //  2) High-load games/compiles do not lose 20-25W to an unbounded % penalty.
+    //  3) Strict conservation holds: sum(app.cpu_w) <= cpu_w, sum(app.gpu_w) <= gpu_w,
+    //     and sum(app.total_w) <= cpu_w + gpu_w (RAM stays strictly inside category_watts.system).
+    let active_cpu_pct = sum_cpu.max(ctx.total_cpu_time_pct.max(0.0));
+    let active_gpu_pct = sum_gpu.max(ctx.total_gpu_pct.max(0.0));
     let cpu_w = ctx.cpu_w.max(0.0);
     let gpu_w = ctx.gpu_w.max(0.0);
-    let ram_w = ctx.ram_w.max(0.0);
+
+    let cpu_idle_w = if active_cpu_pct > 0.01 {
+        (cpu_w * (CPU_IDLE_EQUIV_PCT / (active_cpu_pct + CPU_IDLE_EQUIV_PCT))).min(CPU_MAX_IDLE_WATTS)
+    } else {
+        cpu_w
+    };
+    let gpu_idle_w = if active_gpu_pct > 0.05 {
+        (gpu_w * (GPU_IDLE_EQUIV_PCT / (active_gpu_pct + GPU_IDLE_EQUIV_PCT))).min(GPU_MAX_IDLE_WATTS)
+    } else {
+        gpu_w
+    };
+
+    let cpu_dyn_w = (cpu_w - cpu_idle_w).max(0.0);
+    let gpu_dyn_w = (gpu_w - gpu_idle_w).max(0.0);
 
     procs
         .iter()
         .map(|p| {
-            let c_share = if p.cpu_pct > 0.01 {
-                p.cpu_pct / cpu_denom
+            let c_share = if active_cpu_pct > 0.01 && p.cpu_pct > 0.01 {
+                (p.cpu_pct / active_cpu_pct).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let g_share = if p.gpu_pct > 0.05 {
-                p.gpu_pct / gpu_denom
+            let g_share = if active_gpu_pct > 0.05 && p.gpu_pct > 0.05 {
+                (p.gpu_pct / active_gpu_pct).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let app_ram_w = ram_w * 0.5 * (p.ram_mb.max(0.0) / ram_denom);
-            let app_cpu_w = cpu_w * c_share + app_ram_w;
-            let app_gpu_w = gpu_w * g_share;
+            let app_cpu_w = cpu_dyn_w * c_share;
+            let app_gpu_w = gpu_dyn_w * g_share;
             AttributedAppWatts {
                 total_w: app_cpu_w + app_gpu_w,
                 cpu_w: app_cpu_w,
@@ -2099,6 +2180,15 @@ pub fn ctl_sleep() -> bool {
     unsafe { SetSuspendState(false, false, false).as_bool() }
 }
 
+pub fn ctl_shutdown_nonforced() -> bool {
+    std::process::Command::new("shutdown.exe")
+        .args(NONFORCED_SHUTDOWN_ARGS)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 // ============================================================================
 // Main Telemetry Collector State (Pure Rust, zero external child process!)
 // ============================================================================
@@ -2123,8 +2213,11 @@ pub struct TelemetryCollector {
     prev_proc_time: Instant,
     extracted_icon_paths: HashSet<String>,
     game_behavior: RuntimeGameBehaviorDetector,
-    prev_xinput_packets: [u32; 4],
+    prev_xinput_states: [Option<XInputSnapshot>; 4],
     last_xinput_active: Instant,
+    media_monitor: crate::media_activity::MediaActivityMonitor,
+    display_watcher: crate::media_activity::DisplayStateWatcher,
+    sleep_to_shutdown_cap: crate::types::SleepToShutdownCapability,
 }
 
 impl TelemetryCollector {
@@ -2158,6 +2251,12 @@ impl TelemetryCollector {
         let ram_total_gb = read_memory_gb().1;
         let monitors = detect_monitors();
         let cached_peripherals = scan_peripherals(true, false);
+        let display_watcher = crate::media_activity::DisplayStateWatcher::new();
+        let sleep_to_shutdown_cap = if display_watcher.can_confirm_display_off() {
+            crate::media_activity::probe_sleep_to_shutdown_capability()
+        } else {
+            crate::media_activity::unavailable_display_confirmation()
+        };
 
         Self {
             nvml: NvmlReader::new(),
@@ -2177,8 +2276,11 @@ impl TelemetryCollector {
             prev_proc_time: Instant::now(),
             extracted_icon_paths: HashSet::new(),
             game_behavior: RuntimeGameBehaviorDetector::new(),
-            prev_xinput_packets: [0; 4],
-            last_xinput_active: Instant::now() - std::time::Duration::from_secs(300),
+            prev_xinput_states: [None; 4],
+            last_xinput_active: Instant::now() - std::time::Duration::from_secs(86_400),
+            media_monitor: crate::media_activity::MediaActivityMonitor::new(),
+            display_watcher,
+            sleep_to_shutdown_cap,
         }
     }
 
@@ -2190,7 +2292,7 @@ impl TelemetryCollector {
         }
     }
 
-    pub fn collect_tick(&mut self) -> RawSensorTick {
+    pub fn collect_tick(&mut self, unsaved_work_app_keys: &[String]) -> RawSensorTick {
         let now_ms = Local::now().timestamp_millis();
         let pdh = self
             .pdh
@@ -2198,25 +2300,40 @@ impl TelemetryCollector {
         let (ram_used_gb, ram_total_gb) = read_memory_gb();
         self.ram_total_gb = ram_total_gb;
 
-        let idle_sec = read_idle_sec();
-        let user_active = idle_sec < 60.0;
-
-        // Check XInput controllers
+        // Check XInput controllers with analog deadzone filtering so resting stick drift never resets idle
         let mut xinput_now = false;
         unsafe {
             for i in 0..4u32 {
                 let mut st: XINPUT_STATE = zeroed();
                 if XInputGetState(i, &mut st) == 0 {
-                    if st.dwPacketNumber != self.prev_xinput_packets[i as usize] {
-                        self.prev_xinput_packets[i as usize] = st.dwPacketNumber;
+                    let gp = &st.Gamepad;
+                    let cur_snap = XInputSnapshot {
+                        buttons: gp.wButtons.0,
+                        left_trigger: gp.bLeftTrigger,
+                        right_trigger: gp.bRightTrigger,
+                        thumb_lx: gp.sThumbLX,
+                        thumb_ly: gp.sThumbLY,
+                        thumb_rx: gp.sThumbRX,
+                        thumb_ry: gp.sThumbRY,
+                    };
+                    if is_meaningful_xinput_change(
+                        self.prev_xinput_states[i as usize].as_ref(),
+                        &cur_snap,
+                    ) {
                         self.last_xinput_active = Instant::now();
                     }
+                    self.prev_xinput_states[i as usize] = Some(cur_snap);
                     if self.last_xinput_active.elapsed().as_secs() < 60 {
                         xinput_now = true;
                     }
+                } else {
+                    self.prev_xinput_states[i as usize] = None;
                 }
             }
         }
+        let raw_idle_sec = read_idle_sec();
+        let idle_sec = raw_idle_sec.min(self.last_xinput_active.elapsed().as_secs_f64());
+        let user_active = idle_sec < 60.0;
 
         // Refresh monitors, GPU LUIDs & peripherals every 12 seconds
         if self.last_hw_refresh.elapsed().as_secs() >= 12 {
@@ -2469,7 +2586,7 @@ impl TelemetryCollector {
 
         // 5. Foreground window & Fullscreen detection + Per-process CPU & GPU attribution
         let (fg_pid, fg_title, is_fullscreen) = read_foreground_window_info();
-        let (apps, fg_app_key) = self.collect_live_apps(
+        let (apps, fg_app_key, parent_map, exe_by_pid) = self.collect_live_apps(
             fg_pid,
             &fg_title,
             is_fullscreen,
@@ -2481,7 +2598,17 @@ impl TelemetryCollector {
             gpu_util,
             pdh.gpu_video_decode_pct,
             &pdh.gpu_by_pid,
+            unsaved_work_app_keys,
         );
+        let (media_activity, presentation_mode_active) = self.media_monitor.sample(
+            now_ms,
+            &fg_app_key,
+            &apps,
+            &parent_map,
+            &exe_by_pid,
+            &pdh.gpu_video_decode_by_pid,
+        );
+        let display_off_confirmed = self.display_watcher.is_display_off_confirmed();
 
         let dc_internal = cpu_w + gpu_w + ram_w + mb_w + storage_w + cooling_w;
         RawSensorTick {
@@ -2511,6 +2638,10 @@ impl TelemetryCollector {
             current_refresh_hz: primary_hz,
             supported_refresh_rates: primary_rates,
             battery,
+            display_off_confirmed,
+            presentation_mode_active,
+            media_activity,
+            sleep_to_shutdown_capability: Some(self.sleep_to_shutdown_cap.clone()),
             components,
             apps,
         }
@@ -2529,7 +2660,13 @@ impl TelemetryCollector {
         total_gpu_pct: f64,
         gpu_video_decode_pct: f64,
         gpu_by_pid: &HashMap<u32, f64>,
-    ) -> (Vec<AppLiveMetric>, String) {
+        unsaved_work_app_keys: &[String],
+    ) -> (
+        Vec<AppLiveMetric>,
+        String,
+        HashMap<u32, u32>,
+        HashMap<u32, String>,
+    ) {
         let elapsed_sec = self.prev_proc_time.elapsed().as_secs_f64().max(0.2);
         self.prev_proc_time = Instant::now();
 
@@ -2547,7 +2684,7 @@ impl TelemetryCollector {
                 )
                 .is_err()
                 {
-                    return (Vec::new(), String::new());
+                    return (Vec::new(), String::new(), HashMap::new(), HashMap::new());
                 }
             }
             let count = (returned as usize) / size_of::<u32>();
@@ -2728,8 +2865,10 @@ impl TelemetryCollector {
                 fg_app_key = id.app_key.clone();
             }
 
-            // Only include meaningful processes (active CPU/GPU, foreground, or >85 MB RAM)
-            if !rp.is_fg && rp.cpu_pct < 0.08 && rp.gpu_pct < 0.1 && rp.ram_mb < 85.0 {
+            // Keep known or potentially busy workloads even between activity spikes.
+            if !rp.is_fg && rp.cpu_pct < 0.08 && rp.gpu_pct < 0.1 && rp.ram_mb < 85.0
+                && !needs_power_protection(&id.app_key, Some(&id.category), unsaved_work_app_keys)
+            {
                 continue;
             }
 
@@ -2848,9 +2987,31 @@ impl TelemetryCollector {
         }
 
         list.sort_by(|a, b| b.watts.partial_cmp(&a.watts).unwrap_or(std::cmp::Ordering::Equal));
-        list.truncate(40);
-        (list, fg_app_key)
+        let mut position = 0;
+        list.retain(|app| {
+            position += 1;
+            position <= 40
+                || needs_power_protection(&app.app_key, app.category.as_deref(), unsaved_work_app_keys)
+        });
+        (list, fg_app_key, parent_map, exe_by_pid)
     }
+}
+
+fn needs_power_protection(key: &str, category: Option<&str>, unsaved_keys: &[String]) -> bool {
+    crate::idle_policy::is_workload_candidate(key, category)
+        || crate::idle_policy::is_unsaved_work_app_key(key, unsaved_keys)
+}
+
+#[test]
+fn custom_unsaved_key_survives_both_windows_app_filters() {
+    let configured = vec!["  Tiny-Editor  ".to_string()];
+    let (cpu, gpu, ram_mb) = (0.0, 0.0, 30.0);
+    let is_below_sampling_threshold = cpu < 0.08 && gpu < 0.1 && ram_mb < 85.0;
+    assert!(is_below_sampling_threshold);
+    // Collection and top-40 truncation both retain protected keys independently of load.
+    assert!(needs_power_protection("tiny-editor", None, &configured));
+    assert!(!needs_power_protection("tiny-editor", None, &[]));
+    assert!(!needs_power_protection("other-editor", None, &configured));
 }
 
 fn read_memory_gb() -> (f64, f64) {
@@ -2866,7 +3027,7 @@ fn read_memory_gb() -> (f64, f64) {
     (4.0, 16.0)
 }
 
-fn read_idle_sec() -> f64 {
+pub fn read_idle_sec() -> f64 {
     unsafe {
         let mut lii = LASTINPUTINFO {
             cbSize: size_of::<LASTINPUTINFO>() as u32,
@@ -3151,6 +3312,55 @@ mod tests {
     }
 
     #[test]
+    fn attributed_app_watts_strictly_conserve_compute_power_ceiling() {
+        let ctx = PowerAttributionContext {
+            cpu_w: 65.0,
+            gpu_w: 155.0,
+            ram_w: 8.0,
+            ram_total_mb: 32_768.0,
+            total_cpu_time_pct: 60.0,
+            total_gpu_pct: 95.0,
+            is_fullscreen: true,
+        };
+        let mut procs = vec![
+            ProcAttributionInput {
+                app_key: "honkai-star-rail".into(),
+                category: "game".into(),
+                cpu_pct: 45.0,
+                gpu_pct: 90.0,
+                ram_mb: 8000.0,
+                is_fg: true,
+            },
+            ProcAttributionInput {
+                app_key: "opera".into(),
+                category: "browser".into(),
+                cpu_pct: 10.0,
+                gpu_pct: 4.0,
+                ram_mb: 4000.0,
+                is_fg: false,
+            },
+            ProcAttributionInput {
+                app_key: "windows-system".into(),
+                category: "system".into(),
+                cpu_pct: 5.0,
+                gpu_pct: 1.0,
+                ram_mb: 1000.0,
+                is_fg: false,
+            },
+        ];
+        let res = attribute_app_power(&mut procs, &ctx);
+        let sum_cpu: f64 = res.iter().map(|r| r.cpu_w).sum();
+        let sum_gpu: f64 = res.iter().map(|r| r.gpu_w).sum();
+        let sum_total: f64 = res.iter().map(|r| r.total_w).sum();
+
+        assert!(sum_cpu <= ctx.cpu_w + 1e-6, "sum_cpu={sum_cpu} > cpu_w={}", ctx.cpu_w);
+        assert!(sum_gpu <= ctx.gpu_w + 1e-6, "sum_gpu={sum_gpu} > gpu_w={}", ctx.gpu_w);
+        assert!(sum_total <= ctx.cpu_w + ctx.gpu_w + 1e-6, "sum_total={sum_total} > compute");
+        // Under heavy gaming, idle cap (8W CPU + 14W GPU = 22W) preserves >= 85% of compute power
+        assert!(sum_total >= (ctx.cpu_w + ctx.gpu_w) - 22.5, "got {sum_total:.1}W");
+    }
+
+    #[test]
     fn system_process_information_offsets_and_live_snapshot_read_protected_os_processes() {
         assert_eq!(std::mem::offset_of!(SystemProcessInformation, user_time), 40);
         assert_eq!(std::mem::offset_of!(SystemProcessInformation, kernel_time), 48);
@@ -3167,4 +3377,87 @@ mod tests {
             "snapshot must capture protected OS processes unelevated"
         );
     }
+
+    #[test]
+    fn nvml_sanity_guard_rejects_counter_glitch_spikes() {
+        assert!(is_sane_nvml_gpu_watts(12.5, 170.0));
+        assert!(is_sane_nvml_gpu_watts(185.0, 170.0));
+        assert!(is_sane_nvml_gpu_watts(420.0, 170.0));
+        assert!(is_sane_nvml_gpu_watts(600.0, 170.0));
+        assert!(!is_sane_nvml_gpu_watts(1_422_000.0, 170.0));
+        assert!(!is_sane_nvml_gpu_watts(f64::NAN, 170.0));
+        assert!(!is_sane_nvml_gpu_watts(f64::INFINITY, 170.0));
+        assert!(!is_sane_nvml_gpu_watts(0.0, 170.0));
+        assert!(is_sane_nvml_gpu_watts(950.0, 450.0));
+        assert!(!is_sane_nvml_gpu_watts(1250.0, 600.0));
+    }
+
+    #[test]
+    fn xinput_deadzone_filter_ignores_initial_poll_and_resting_jitter_but_detects_real_input() {
+        let base = XInputSnapshot {
+            buttons: 0,
+            left_trigger: 2,
+            right_trigger: 0,
+            thumb_lx: 400,
+            thumb_ly: -350,
+            thumb_rx: 120,
+            thumb_ry: -90,
+        };
+        // First sighting MUST return false so baseline capture never resets idle
+        assert!(!is_meaningful_xinput_change(None, &base));
+
+        // Resting analog stick & trigger jitter well below deadzone -> false
+        let jitter = XInputSnapshot {
+            buttons: 0,
+            left_trigger: 10,
+            right_trigger: 8,
+            thumb_lx: 1900,
+            thumb_ly: -2100,
+            thumb_rx: -1400,
+            thumb_ry: 1200,
+        };
+        assert!(!is_meaningful_xinput_change(Some(&base), &jitter));
+
+        // Real button press -> true
+        let btn = XInputSnapshot {
+            buttons: 0x1000, // A button
+            ..base
+        };
+        assert!(is_meaningful_xinput_change(Some(&base), &btn));
+
+        // Real trigger pull (> 12 delta) -> true
+        let trig = XInputSnapshot {
+            right_trigger: 45,
+            ..base
+        };
+        assert!(is_meaningful_xinput_change(Some(&base), &trig));
+
+        // Real stick deflection (>= 4500 delta from center, or >= 2500 while deflected > 8000) -> true
+        let stick = XInputSnapshot {
+            thumb_lx: 5200,
+            ..base
+        };
+        assert!(is_meaningful_xinput_change(Some(&base), &stick));
+
+        let held_a = XInputSnapshot {
+            thumb_rx: 9500,
+            ..base
+        };
+        let held_b = XInputSnapshot {
+            thumb_rx: 12_200,
+            ..base
+        };
+        assert!(is_meaningful_xinput_change(Some(&held_a), &held_b));
+    }
+
+    #[test]
+    fn nonforced_shutdown_args_never_contain_force_flag_or_delayed_os_timer() {
+        assert_eq!(NONFORCED_SHUTDOWN_ARGS, &["/s", "/t", "0"]);
+        assert!(!NONFORCED_SHUTDOWN_ARGS.iter().any(|a| a.eq_ignore_ascii_case("/f")));
+    }
+}
+
+fn is_sane_nvml_gpu_watts(watts: f64, power_limit_w: f64) -> bool {
+    let max_sane_w = (power_limit_w.max(100.0) * 2.5).clamp(600.0, 1200.0);
+    watts.is_finite() && watts >= 0.05 && watts <= max_sane_w
 }

@@ -54,6 +54,14 @@ export type AutoSaverAction = 'eco' | 'freeze';
 export type DailyCapStrategy = 'adaptive' | 'even';
 export type SmartPlugProvider = 'shelly' | 'tapo' | 'generic-http';
 
+export interface SleepTrackingSettings {
+  enabled: boolean;
+  customPcSleepWatts?: number | null;
+  calibratedPcSleepWatts?: number | null;
+  externalMonitorStandbyWatts: number;
+  otherStripWatts: number;
+}
+
 export interface SmartPlugSettings {
   enabled: boolean;
   provider: SmartPlugProvider;
@@ -62,6 +70,7 @@ export interface SmartPlugSettings {
   username?: string;
   password?: string;
   jsonPowerPath?: string;
+  jsonEnergyPath?: string;
   pollIntervalSec: number;
 }
 
@@ -73,6 +82,7 @@ export interface BatteryTelemetry {
   dischargeWatts?: number | null;
   chargeWatts?: number | null;
   systemInputWatts?: number | null;
+  remainingWh?: number | null;
 }
 
 export interface SmartPlugLiveStatus {
@@ -83,6 +93,9 @@ export interface SmartPlugLiveStatus {
   voltageV?: number | null;
   currentA?: number | null;
   residualWatts?: number | null;
+  energyKwh?: number | null;
+  energyCounterKind?: 'lifetime' | 'daily' | string | null;
+  monthEnergyKwh?: number | null;
   lastUpdatedTs?: number;
   error?: string | null;
 }
@@ -105,6 +118,156 @@ export interface BudgetSettings {
   dismissedAlertIds?: string[];
 }
 
+export type IdleProfileId = 'default' | 'game' | 'render' | 'ai' | 'app-override';
+export type IdleStageId =
+  | 'active'
+  | 'keeping_awake'
+  | 'counting_to_monitor_off'
+  | 'monitor_off_pending_confirm'
+  | 'monitor_off_confirmed'
+  | 'countdown_sleep'
+  | 'sleeping'
+  | 'countdown_shutdown'
+  | 'completed_dry_run';
+export type IdleNextAction = 'monitor_off' | 'sleep' | 'shutdown';
+export type IdleBlockerKind =
+  | 'oneshot'
+  | 'schedule'
+  | 'media_audio'
+  | 'media_video'
+  | 'presentation'
+  | 'render_workload'
+  | 'ai_workload'
+  | 'ambiguous_workload'
+  | 'unsaved_work'
+  | 'capability'
+  | 'manual_cancel';
+
+export interface StageProfileConfig {
+  monitorOffEnabled: boolean;
+  monitorOffMin: number;
+  sleepEnabled: boolean;
+  sleepAfterMin: number;
+  shutdownEnabled: boolean;
+  shutdownAfterMin: number;
+}
+
+export interface IdleProfileSet {
+  default: StageProfileConfig;
+  game: StageProfileConfig;
+  render: StageProfileConfig;
+  ai: StageProfileConfig;
+}
+
+export interface KeepAwakeAppRule {
+  appKey: string;
+  name: string;
+  exeHint: string;
+  enabled: boolean;
+  allowAudio: boolean;
+  allowVideo: boolean;
+  allowPresentation: boolean;
+}
+
+export interface KeepAwakeSchedule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  startTime: string; // "HH:mm"
+  endTime: string; // "HH:mm"
+  daysOfWeek: number[]; // 1=Mon..7=Sun
+}
+
+export interface AppStageOverride {
+  appKey: string;
+  name: string;
+  enabled: boolean;
+  profile: StageProfileConfig;
+}
+
+export interface IdleAutomationPolicy {
+  enabled: boolean;
+  useCustomPolicy: boolean;
+  dryRun: boolean;
+  protectUnsavedWork: boolean;
+  blockOnAmbiguousWorkload: boolean;
+  oneShotUntilMs: number | null;
+  oneShotLabel: string | null;
+  keepAwakeApps: KeepAwakeAppRule[];
+  schedules: KeepAwakeSchedule[];
+  profiles: IdleProfileSet;
+  appOverrides: AppStageOverride[];
+  unsavedWorkAppKeys: string[];
+}
+
+export interface AppMediaActivitySample {
+  appKey: string;
+  name: string;
+  audioActive: boolean;
+  audioPeak: number;
+  audioMuted: boolean;
+  gsmtcPlaying: boolean;
+  gsmtcIsVideo: boolean;
+  windowVisible: boolean;
+  isPresentationWindow: boolean;
+  videoDecodePct: number;
+  videoDecodeAttributed?: boolean;
+}
+
+export interface IdleBlockerItem {
+  kind: IdleBlockerKind;
+  appKey?: string | null;
+  labelVi: string;
+  detailVi: string;
+}
+
+export interface DerivedStageTimeline {
+  monitorOffAtMin: number | null;
+  sleepAtMin: number | null;
+  shutdownAtMin: number | null;
+  relativeSummaryVi: string;
+}
+
+export interface PendingPowerCountdown {
+  action: 'sleep' | 'shutdown';
+  remainingSec: number;
+  totalSec: number;
+  canCancel: boolean;
+  canSnooze: boolean;
+  commandPreview: string;
+}
+
+export interface SleepToShutdownCapability {
+  supported: boolean;
+  code:
+    | 'supported_s3_rtc'
+    | 'unsupported_modern_standby_s0ix'
+    | 'unsupported_no_s3'
+    | 'unsupported_no_rtc_wake'
+    | 'unsupported_wake_timers_disabled'
+    | 'unsupported_platform'
+    | string;
+  reasonVi: string;
+}
+
+export interface IdleAutomationLiveStatus {
+  activeProfileId: IdleProfileId;
+  activeProfileLabel: string;
+  stage: IdleStageId;
+  effectiveDisplayIdleSec: number;
+  nextAction: IdleNextAction | null;
+  secondsUntilNextAction: number | null;
+  derivedTimeline: DerivedStageTimeline;
+  displayBlockers: IdleBlockerItem[];
+  systemBlockers: IdleBlockerItem[];
+  pendingCountdown: PendingPowerCountdown | null;
+  sleepToShutdownCapability: SleepToShutdownCapability;
+  statusHeadlineVi: string;
+  observedMediaApps: AppMediaActivitySample[];
+  dryRunActive: boolean;
+  lastDryRunEventVi?: string | null;
+}
+
 export interface PowerAutomationSettings {
   activeMode: PowerModeId;
   allowRefreshRateSwitch: boolean;
@@ -117,6 +280,7 @@ export interface PowerAutomationSettings {
   autoMonitorOffEnabled: boolean;
   autoSleepInUltra: boolean;
   protectedAppKeys: string[];
+  idlePolicy?: IdleAutomationPolicy;
 }
 
 export interface DetectedWasteApp {
@@ -244,6 +408,7 @@ export interface AutomationLiveState {
   afkWasteWhToday: number;
   afkWasteVndToday: number;
   recentLogs: AutomationLogItem[];
+  idleStatus?: IdleAutomationLiveStatus | null;
 }
 
 export interface BudgetProgressSummary {
@@ -292,6 +457,10 @@ export interface RawSensorTick {
   currentRefreshHz?: number;
   supportedRefreshRates?: number[];
   battery?: BatteryTelemetry | null;
+  displayOffConfirmed?: boolean;
+  presentationModeActive?: boolean;
+  mediaActivity?: AppMediaActivitySample[];
+  sleepToShutdownCapability?: SleepToShutdownCapability | null;
   components: HardwareComponent[];
   apps: AppLiveMetric[];
 }
@@ -338,9 +507,13 @@ export interface LiveSnapshot {
   todayKwh: number;
   todayCostVnd: number;
   todayActiveSec: number;
+  todaySleepSec?: number | null;
+  todaySleepKwh?: number | null;
   monthKwh: number;
   monthCostVnd: number;
   monthActiveSec: number;
+  monthSleepSec?: number | null;
+  monthSleepKwh?: number | null;
   billingCycleLabel: string;
   currentRateVndPerKwh: number;
   savings?: LiveSavingsSummary;
@@ -378,6 +551,8 @@ export interface HourBucket {
   source?: HistoryDataSource;
   liveSec?: number;
   backfilledSec?: number;
+  sleepSec?: number;
+  sleepKwh?: number;
 }
 
 export interface AppAccumulated {
@@ -411,6 +586,8 @@ export interface DayRecord {
   savedModeKwh?: number;
   savedAppKwh?: number;
   savedMonitorKwh?: number;
+  sleepSec?: number;
+  sleepKwh?: number;
   source?: HistoryDataSource;
 }
 
@@ -477,6 +654,7 @@ export interface AppSettings {
   psuEfficiency: number; // e.g. 0.90 for 80 Plus Gold
   psuRatedWatts?: number; // e.g. 650W PSU for load-dependent 80+ efficiency curve
   smartPlug?: SmartPlugSettings;
+  sleepTracking?: SleepTrackingSettings;
   theme: 'dark' | 'light';
   hudVisible: boolean;
   hudExpanded: boolean;
@@ -527,6 +705,14 @@ export interface WattPulseBridge {
     error?: string;
   }>;
   triggerMonitorOff: () => Promise<{ ok: boolean }>;
+  setKeepAwakeOneshot?: (opts: {
+    durationMin?: number | null;
+    untilMs?: number | null;
+    label?: string | null;
+  }) => Promise<AppSettings>;
+  cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
+  snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;
+  runIdleRuleDiagnostic?: () => Promise<IdleAutomationLiveStatus>;
   runBaselineCalibration: () => Promise<{ ok: boolean; record?: CalibrationRecord; error?: string }>;
   sendTestNotification: () => Promise<{ ok: boolean }>;
   dismissAlert: (alertId: string) => Promise<AppSettings>;

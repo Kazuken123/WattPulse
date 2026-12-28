@@ -13,14 +13,17 @@ use crate::savings::{
 use crate::tariff::{
     compute_budget_progress, days_in_month, estimate_monthly_vnd_for_watts, resolve_mode_target_hz,
 };
+use crate::idle_policy::{IdleAction, IdlePolicyEngine, NONFORCED_SHUTDOWN_COMMAND_PREVIEW};
 use crate::types::{
     ActiveAlertItem, AppSettings, AutomationLiveState, AutomationLogItem, BaselineProfileState,
-    BudgetProgressSummary, CalibrationRecord, DetectedWasteApp, LiveSnapshot, RawSensorTick,
+    BudgetProgressSummary, CalibrationRecord, DetectedWasteApp, IdleAutomationLiveStatus,
+    LiveSnapshot, RawSensorTick,
 };
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+#[allow(dead_code)]
 pub struct ModeMeta {
     pub name: &'static str,
     pub windows_plan: &'static str,
@@ -263,17 +266,20 @@ pub trait SystemController: Send + Sync {
     fn set_app_freeze(&self, app_key: &str, freeze: bool) -> usize;
     fn trigger_monitor_off(&self) -> bool;
     fn trigger_sleep(&self) -> bool;
-    fn send_toast(
-        &self,
-        title: &str,
-        body: &str,
-        alert_id: Option<&str>,
-        reminder_min: u32,
-        mode_label: &str,
-    );
+    fn trigger_shutdown_nonforced(&self) -> bool;
+    fn can_dispatch_idle_power(&self, _raw: &RawSensorTick) -> bool { true }
+    fn set_display_keep_awake(&self, _required: bool) {}
+    fn send_power_countdown_toast(&self, _action: &str, _remaining_sec: u64, _headline: &str) {}
+    fn send_toast(&self, alert: &ActiveAlertItem, mode: &str);
+    fn withdraw_toast(&self, _id: &str) {}
+    fn sync_notifications(&self, _enabled: bool, _power_warning: bool) {}
 }
 
-pub struct WindowsSystemController;
+#[derive(Default)]
+pub struct WindowsSystemController {
+    #[cfg(windows)]
+    pub notices: crate::hud::Notifications,
+}
 
 impl SystemController for WindowsSystemController {
     fn set_power_plan(&self, plan: &str) -> bool {
@@ -294,15 +300,49 @@ impl SystemController for WindowsSystemController {
     fn trigger_sleep(&self) -> bool {
         crate::sensors::ctl_sleep()
     }
-    fn send_toast(
-        &self,
-        title: &str,
-        body: &str,
-        alert_id: Option<&str>,
-        reminder_min: u32,
-        mode_label: &str,
-    ) {
-        send_native_notification(title, body, alert_id, reminder_min, mode_label);
+    fn trigger_shutdown_nonforced(&self) -> bool {
+        crate::sensors::ctl_shutdown_nonforced()
+    }
+    fn can_dispatch_idle_power(&self, raw: &RawSensorTick) -> bool {
+        let age_ms = Local::now().timestamp_millis().saturating_sub(raw.ts);
+        if !(0..=5_000).contains(&age_ms) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            crate::sensors::read_idle_sec() >= raw.idle_sec.max(3.0) - 0.25
+        }
+        #[cfg(not(windows))]
+        {
+            raw.idle_sec >= 3.0
+        }
+    }
+    fn set_display_keep_awake(&self, required: bool) {
+        crate::media_activity::set_display_keep_awake_request(required);
+    }
+    fn send_power_countdown_toast(&self, action: &str, remaining_sec: u64, headline: &str) {
+        // Safety actions must reach Windows immediately, even with the display off.
+        // Never put them behind the mascot's queue, animation or fullscreen gate.
+        send_power_countdown_native_toast(action, remaining_sec, headline);
+        #[cfg(windows)]
+        self.notices.sync(true, true);
+    }
+    fn send_toast(&self, alert: &ActiveAlertItem, mode: &str) {
+        #[cfg(windows)]
+        self.notices.send(alert, mode);
+        #[cfg(not(windows))]
+        send_native_notification(
+            &alert.title, &alert.body, Some(&alert.id), alert.reminder_interval_min,
+            get_mode_meta(mode).name,
+        );
+    }
+    #[cfg(windows)]
+    fn withdraw_toast(&self, id: &str) {
+        self.notices.withdraw(id);
+    }
+    #[cfg(windows)]
+    fn sync_notifications(&self, enabled: bool, power_warning: bool) {
+        self.notices.sync(enabled, power_warning);
     }
 }
 
@@ -313,17 +353,6 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-#[cfg(target_os = "windows")]
-pub fn send_native_notification(
-    title: &str,
-    body: &str,
-    alert_id: Option<&str>,
-    reminder_min: u32,
-    mode_label: &str,
-) {
-    send_windows_native_toast(title, body, alert_id, reminder_min, mode_label);
 }
 
 #[cfg(target_os = "linux")]
@@ -375,7 +404,7 @@ pub fn send_windows_native_toast(
     let t = xml_escape(title);
     let b = xml_escape(body);
     let attr = xml_escape(&format!(
-        "WattPulse · Chế độ {} · nhắc lại mỗi {}p nếu chưa Dismiss",
+        "WattPulse · {} · Nhắc lại sau {} phút",
         mode_label, reminder_min
     ));
 
@@ -384,7 +413,7 @@ pub fn send_windows_native_toast(
         format!(
             "<actions>\
                <action content=\"Mở WattPulse\" activationType=\"protocol\" arguments=\"wattpulse://open\"/>\
-               <action content=\"Dismiss (Không nhắc nữa)\" activationType=\"protocol\" arguments=\"{}\"/>\
+               <action content=\"Tắt lời nhắc\" activationType=\"protocol\" arguments=\"{}\"/>\
              </actions>",
             xml_escape(&dismiss_uri)
         )
@@ -394,6 +423,7 @@ pub fn send_windows_native_toast(
 
     let toast_xml = format!(
         "<toast activationType=\"protocol\" launch=\"wattpulse://open\">\
+           <audio silent=\"true\"/>\
            <visual><binding template=\"ToastGeneric\">\
              <text>{t}</text>\
              <text>{b}</text>\
@@ -433,6 +463,68 @@ fn url_encode_simple(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(target_os = "windows")]
+pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headline: &str) {
+    let act_vi = if action == "shutdown" {
+        "Tắt máy an toàn"
+    } else {
+        "Chuyển sang chế độ Ngủ"
+    };
+    let title = xml_escape(&format!("WattPulse — Sắp {act_vi} ({remaining_sec}s)"));
+    let body = xml_escape(headline);
+    let attr_raw = if action == "shutdown" {
+        format!("Lệnh không ép đóng ({NONFORCED_SHUTDOWN_COMMAND_PREVIEW})")
+    } else {
+        "Chạm chuột/phím hoặc bấm Hủy / Hoãn 15 phút để giữ máy thức".into()
+    };
+    let attr = xml_escape(&attr_raw);
+    let toast_xml = format!(
+        "<toast activationType=\"protocol\" launch=\"wattpulse://open\">\
+           <visual><binding template=\"ToastGeneric\">\
+             <text>{title}</text>\
+             <text>{body}</text>\
+             <text placement=\"attribution\">{attr}</text>\
+           </binding></visual>\
+           <actions>\
+             <action content=\"Hủy lần này\" activationType=\"protocol\" arguments=\"wattpulse://cancel-power\"/>\
+             <action content=\"Hoãn 15 phút\" activationType=\"protocol\" arguments=\"wattpulse://snooze-power\"/>\
+             <action content=\"Mở WattPulse\" activationType=\"protocol\" arguments=\"wattpulse://open\"/>\
+           </actions>\
+         </toast>"
+    );
+    let xml_escaped_ps = toast_xml.replace('\'', "''");
+    let script = format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;\
+         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;\
+         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument;\
+         $xml.LoadXml('{xml_escaped_ps}');\
+         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml);\
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.wattpulse.pcenergy').Show($toast);"
+    );
+    std::thread::spawn(move || {
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headline: &str) {
+    let act_vi = if action == "shutdown" {
+        "Tắt máy"
+    } else {
+        "Ngủ"
+    };
+    send_native_notification(
+        &format!("WattPulse — Sắp {act_vi} ({remaining_sec}s)"),
+        headline,
+        None,
+        15,
+        "Nguồn",
+    );
 }
 
 /// Resolves a human-readable app name responsible for the current Auto-Boost trigger.
@@ -549,7 +641,6 @@ pub struct PowerAutomationEngine {
     afk_waste_wh_today: f64,
     last_tick_ts: i64,
     monitor_turned_off_for_idle: bool,
-    sleep_triggered_for_idle: bool,
     expected_monitor_on_watts: f64,
     smoothed_saved_w: f64,
 
@@ -569,6 +660,8 @@ pub struct PowerAutomationEngine {
     dismissed_runtime: HashSet<String>,
     one_shot_action_keys: HashSet<String>,
     recent_logs: Vec<AutomationLogItem>,
+    idle_engine: IdlePolicyEngine,
+    last_keep_awake_set: bool,
 }
 
 impl PowerAutomationEngine {
@@ -594,7 +687,6 @@ impl PowerAutomationEngine {
             afk_waste_wh_today: 0.0,
             last_tick_ts: 0,
             monitor_turned_off_for_idle: false,
-            sleep_triggered_for_idle: false,
             expected_monitor_on_watts: 45.0,
             smoothed_saved_w: 0.0,
             calibrating: false,
@@ -611,6 +703,8 @@ impl PowerAutomationEngine {
             dismissed_runtime: HashSet::new(),
             one_shot_action_keys: HashSet::new(),
             recent_logs: Vec::new(),
+            idle_engine: IdlePolicyEngine::new(),
+            last_keep_awake_set: false,
         }
     }
 
@@ -694,7 +788,9 @@ impl PowerAutomationEngine {
     }
 
     pub fn mitigate_app(&mut self, app_key: &str, action: &str, live_watts: f64, app_name: &str) -> usize {
-        let key = app_key.to_lowercase();
+        let key = crate::app_catalog::canonicalize_app_identity(app_key, None, None)
+            .map(|app| app.app_key)
+            .unwrap_or_else(|| app_key.trim().to_lowercase());
         match action {
             "restore" => {
                 let mut affected = 0;
@@ -708,6 +804,9 @@ impl PowerAutomationEngine {
                 affected
             }
             "freeze" => {
+                if crate::idle_policy::is_workload_candidate(&key, None) {
+                    return 0;
+                }
                 let affected = self.ctl.set_app_freeze(&key, true);
                 if affected > 0 {
                     self.frozen_apps.insert(
@@ -758,6 +857,11 @@ impl PowerAutomationEngine {
         self.throttled_apps.clear();
     }
 
+    pub fn is_monitor_off_for_idle(&self, idle_sec: f64) -> bool {
+        self.monitor_turned_off_for_idle
+            && (idle_sec >= 15.0 || self.idle_engine.is_manual_monitor_off_latched())
+    }
+
     pub fn trigger_monitor_off(&mut self) -> bool {
         let ok = self.ctl.trigger_monitor_off();
         if ok {
@@ -770,12 +874,70 @@ impl PowerAutomationEngine {
         ok
     }
 
+    /// Explicit manual "Tắt màn hình ngay" override (AC-09): latches manual display-off until
+    /// next real user input, releases any active OS display keep-awake request, and turns off monitor.
+    pub fn trigger_manual_monitor_off(&mut self, now_ms: i64, dry_run: bool) -> bool {
+        if dry_run {
+            self.add_log("display", "Diễn tập (Dry-run): sẽ tắt màn hình ngay".into());
+            return true;
+        }
+        if self.last_keep_awake_set {
+            self.ctl.set_display_keep_awake(false);
+            self.last_keep_awake_set = false;
+        }
+        let ok = self.trigger_monitor_off();
+        if ok {
+            self.idle_engine.on_manual_monitor_off(now_ms);
+        }
+        self.monitor_turned_off_for_idle = self.idle_engine.is_monitor_off_for_idle();
+        ok
+    }
+
+    pub fn cancel_power_countdown(&mut self) -> bool {
+        let cancelled = self.idle_engine.cancel_countdown();
+        if cancelled {
+            self.add_log(
+                "display",
+                "Đã hủy đếm ngược nghỉ nguồn cho phiên không thao tác hiện tại".into(),
+            );
+        }
+        cancelled
+    }
+
+    pub fn snooze_power_countdown(&mut self, minutes: u32) -> bool {
+        let mins = minutes.clamp(1, 120);
+        let snoozed = self.idle_engine.snooze_countdown(mins);
+        if snoozed {
+            self.add_log(
+                "display",
+                format!("Đã hoãn đếm ngược nghỉ nguồn thêm {mins} phút"),
+            );
+        }
+        snoozed
+    }
+
+    pub fn run_idle_rule_diagnostic(
+        &self,
+        raw: &RawSensorTick,
+        settings: &AppSettings,
+        now_ms: i64,
+    ) -> IdleAutomationLiveStatus {
+        self.idle_engine
+            .diagnostic_snapshot(raw, &settings.power_automation, now_ms)
+    }
+
+    pub fn release_keep_awake_on_exit(&mut self) {
+        self.ctl.set_display_keep_awake(false);
+        self.last_keep_awake_set = false;
+    }
+
     pub fn dismiss_alert(&mut self, alert_id: &str) {
         let clean = alert_id.trim();
         if clean.is_empty() {
             return;
         }
         let prev = self.active_alerts.remove(clean);
+        self.ctl.withdraw_toast(clean);
         if clean != "test-alert" {
             self.dismissed_runtime.insert(clean.to_string());
         }
@@ -796,26 +958,22 @@ impl PowerAutomationEngine {
         let now_ms = Local::now().timestamp_millis();
         let mode = settings.power_automation.active_mode.as_str();
         let interval_min = get_alert_reminder_interval_min(mode, "warning");
-        let mode_label = get_mode_meta(mode).name;
-        let title = "WattPulse — Thử thông báo (có nút Dismiss)";
-        let body = format!(
-            "Bấm \"Dismiss (Không nhắc nữa)\" để tắt hẳn thông báo này. Nếu không bấm, WattPulse sẽ nhắc lại sau {interval_min} phút."
-        );
-        self.active_alerts.insert(
-            "test-alert".into(),
-            ActiveAlertItem {
-                id: "test-alert".into(),
-                title: title.into(),
-                body: body.clone(),
-                severity: "warning".into(),
-                reminder_interval_min: interval_min,
-                last_sent_ts: now_ms,
-                next_remind_ts: now_ms + (interval_min as i64) * 60_000,
-                send_count: 1,
+        let alert = ActiveAlertItem {
+            id: "test-alert".into(),
+            title: "Đã nhận thông báo thử!".into(),
+            body: if settings.budget.notify_enabled {
+                format!("Mình sẽ nhắc lại sau {interval_min} phút.")
+            } else {
+                "Bạn đang tắt lời nhắc tự động.".into()
             },
-        );
-        self.ctl
-            .send_toast(title, &body, Some("test-alert"), interval_min, mode_label);
+            severity: "warning".into(),
+            reminder_interval_min: interval_min,
+            last_sent_ts: now_ms,
+            next_remind_ts: now_ms + (interval_min as i64) * 60_000,
+            send_count: 1,
+        };
+        self.ctl.send_toast(&alert, mode);
+        self.active_alerts.insert(alert.id.clone(), alert);
     }
 
     pub fn finish_calibration_record(&mut self, compare_mode: &str) -> Option<CalibrationRecord> {
@@ -994,6 +1152,27 @@ impl PowerAutomationEngine {
         };
         let eff_meta = get_mode_meta(&effective_mode);
 
+        // Evaluate Plan v2 Smart Display Keep-Awake & Staged Power Idle FSM first so
+        // `freeze_blocked_app_keys` protects active/ambiguous Render & AI workloads in Section 3,
+        // while keeping Auto-Boost completely independent of Display Idle (AC-07).
+        let idle_out = self.idle_engine.tick(raw, pa, now_ms);
+        let freeze_blocked: HashSet<String> = idle_out
+            .freeze_blocked_app_keys
+            .iter()
+            .map(|k| k.to_lowercase())
+            .collect();
+
+        // If an app already frozen by Auto-Saver enters `freeze_blocked`, unfreeze it immediately.
+        let frozen_to_unblock: Vec<(String, String)> = self
+            .frozen_apps
+            .iter()
+            .filter(|(k, _)| freeze_blocked.contains(*k))
+            .map(|(k, info)| (k.clone(), info.name.clone()))
+            .collect();
+        for (k, name) in frozen_to_unblock {
+            self.mitigate_app(&k, "restore", 0.0, &name);
+        }
+
         // 2. Auto-resume mitigated app immediately if brought to foreground
         let fg_low = snap.foreground_app_key.to_lowercase();
         if !fg_low.is_empty()
@@ -1109,6 +1288,10 @@ impl PowerAutomationEngine {
                 } else {
                     "eco"
                 };
+                // AC-10: NEVER freeze active or 120s-cooldown Render / AI workloads!
+                if act == "freeze" && freeze_blocked.contains(k) {
+                    continue;
+                }
                 to_mitigate.push((k.clone(), act.into(), v.last_watts, v.name.clone()));
             }
         }
@@ -1119,19 +1302,18 @@ impl PowerAutomationEngine {
         });
 
         for (k, act, w, name) in to_mitigate {
-            self.mitigate_app(&k, &act, w, &name);
+            let affected = self.mitigate_app(&k, &act, w, &name);
             if settings.budget.notify_enabled && settings.budget.notify_waste_vampire {
                 self.trigger_repeating_alert(
                     &format!("vampire:{k}"),
-                    &format!("WattPulse tự tiết kiệm từ {name}"),
-                    &format!(
-                        "{name} chạy nền ăn {w:.1} W. Đã tự {} để giảm tiền điện.",
-                        if act == "freeze" {
-                            "tạm đóng băng (0 W)"
-                        } else {
-                            "bật Windows Efficiency Mode"
-                        }
-                    ),
+                    if affected == 0 {
+                        "Chưa thể giảm tải ứng dụng"
+                    } else if act == "freeze" {
+                        "Đã tạm dừng ứng dụng nền"
+                    } else {
+                        "Đã bật EcoQoS cho ứng dụng"
+                    },
+                    &format!("Ước tính {w:.1} W · {name}").replacen('.', ",", 1),
                     "warning",
                     now_ms,
                     settings,
@@ -1140,42 +1322,64 @@ impl PowerAutomationEngine {
             }
         }
 
-        // 4. AFK Waste + Auto Monitor Off + Optional Ultra Sleep
-        if raw.idle_sec < 15.0 {
-            self.monitor_turned_off_for_idle = false;
-            self.sleep_triggered_for_idle = false;
-        } else if raw.idle_sec >= 180.0 && snap.display_watts > 5.0 {
-            self.afk_waste_wh_today += (snap.wall_watts * dt_sec) / 3600.0;
+        // 4. AFK Waste + Plan v2 Smart Display Keep-Awake & Staged Power Idle Dispatch
+        let require_native_keep_awake = idle_out.keep_awake_required && !pa.idle_policy.dry_run;
+        if require_native_keep_awake != self.last_keep_awake_set {
+            self.ctl.set_display_keep_awake(require_native_keep_awake);
+            self.last_keep_awake_set = require_native_keep_awake;
         }
-
-        if pa.auto_monitor_off_enabled
+        for msg in idle_out.log_messages {
+            self.add_log("display", msg);
+        }
+        let mut transition_interrupted = false;
+        for action in idle_out.actions {
+            if matches!(action, IdleAction::TriggerMonitorOff | IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced)
+                && (pa.idle_policy.dry_run || !self.ctl.can_dispatch_idle_power(raw))
+            {
+                transition_interrupted = true;
+                break;
+            }
+            match action {
+                IdleAction::None => {}
+                IdleAction::TriggerMonitorOff => {
+                    transition_interrupted = !self.trigger_monitor_off();
+                }
+                IdleAction::TriggerSleep => {
+                    transition_interrupted = !self.ctl.trigger_sleep();
+                }
+                IdleAction::TriggerShutdownNonForced => {
+                    transition_interrupted = !self.ctl.trigger_shutdown_nonforced();
+                }
+                IdleAction::NotifyCountdown {
+                    action: cd_act,
+                    remaining_sec,
+                    headline,
+                } => {
+                    if !pa.idle_policy.dry_run {
+                        self.ctl
+                            .send_power_countdown_toast(&cd_act, remaining_sec, &headline);
+                    }
+                }
+            }
+        }
+        let idle_status = if transition_interrupted {
+            self.idle_engine.abort_power_transition(now_ms);
+            self.add_log("display", "Đã đặt lại bộ đếm vì không thể xác nhận hành động nguồn".into());
+            self.idle_engine.diagnostic_snapshot(raw, pa, now_ms)
+        } else {
+            idle_out.status
+        };
+        self.monitor_turned_off_for_idle = !transition_interrupted && idle_out.is_monitor_off_for_idle;
+        self.ctl.sync_notifications(
+            settings.budget.notify_enabled,
+            !pa.idle_policy.dry_run && idle_status.pending_countdown.is_some(),
+        );
+        if raw.idle_sec >= 180.0
             && !self.monitor_turned_off_for_idle
-            && !self.boost_active
-            && raw.gpu_util_pct < 25.0
+            && !idle_out.keep_awake_required
+            && snap.display_watts > 5.0
         {
-            if let Some(afk_min) = eff_meta.afk_monitor_off_min {
-                if raw.idle_sec >= (afk_min * 60) as f64 {
-                    self.monitor_turned_off_for_idle = true;
-                    self.trigger_monitor_off();
-                }
-            }
-        }
-
-        if effective_mode == "ultra"
-            && pa.auto_sleep_in_ultra
-            && !self.sleep_triggered_for_idle
-            && raw.gpu_util_pct < 15.0
-        {
-            if let Some(sleep_min) = eff_meta.afk_sleep_min {
-                if raw.idle_sec >= (sleep_min * 60) as f64 {
-                    self.sleep_triggered_for_idle = true;
-                    self.add_log(
-                        "display",
-                        format!("AFK quá {sleep_min} phút — chuyển máy sang chế độ Sleep"),
-                    );
-                    self.ctl.trigger_sleep();
-                }
-            }
+            self.afk_waste_wh_today += (snap.wall_watts * dt_sec) / 3600.0;
         }
 
         // 5. Real Workload-Normalized Counterfactual Savings + Baseline Learning
@@ -1215,7 +1419,6 @@ impl PowerAutomationEngine {
                 self.calib_freedom_watts.push(snap.wall_watts);
                 self.calib_freedom_hz = self.current_refresh_hz;
                 observe_baseline_sample(baseline_profile, bucket_now, Some(&snap.foreground_app_key), sample);
-                observe_baseline_sample(baseline_profile, bucket_now, Some(&snap.foreground_app_key), sample);
             } else if self.calibration_phase == 2 {
                 self.calib_setup_watts.push(snap.wall_watts);
                 self.calib_setup_hz = self.current_refresh_hz;
@@ -1229,7 +1432,16 @@ impl PowerAutomationEngine {
                 && self.throttled_apps.is_empty()
                 && snap.display_watts > 5.0;
             if is_clean_baseline {
-                observe_baseline_sample(baseline_profile, bucket_now, Some(&snap.foreground_app_key), sample);
+                // When Auto-Boost is active because of a background game/render, never tag
+                // an unrelated foreground desktop app (e.g. ChatGPT/Antigravity) with the game's wattage.
+                let baseline_app_key = if self.boost_active {
+                    self.boost_trigger_app_key
+                        .as_deref()
+                        .filter(|k| k.eq_ignore_ascii_case(&snap.foreground_app_key))
+                } else {
+                    Some(snap.foreground_app_key.as_str())
+                };
+                observe_baseline_sample(baseline_profile, bucket_now, baseline_app_key, sample);
             } else if effective_mode != "freedom"
                 && !self.monitor_turned_off_for_idle
                 && snap.display_watts > 5.0
@@ -1328,10 +1540,8 @@ impl PowerAutomationEngine {
                 test_item.last_sent_ts = now_ms;
                 test_item.next_remind_ts = now_ms + (iv as i64) * 60_000;
                 test_item.send_count += 1;
-                let t = test_item.title.clone();
-                let b = test_item.body.clone();
-                self.ctl
-                    .send_toast(&t, &b, Some("test-alert"), iv, get_mode_meta(&effective_mode).name);
+                test_item.body = format!("Mình sẽ nhắc lại sau {iv} phút.");
+                self.ctl.send_toast(test_item, &effective_mode);
             }
         }
 
@@ -1362,6 +1572,7 @@ impl PowerAutomationEngine {
                 afk_waste_wh_today: r1(self.afk_waste_wh_today),
                 afk_waste_vnd_today: ((self.afk_waste_wh_today / 1000.0) * rate).round(),
                 recent_logs: self.recent_logs.iter().take(10).cloned().collect(),
+                idle_status: Some(idle_status),
             },
             budget,
             savings_eval,
@@ -1402,8 +1613,6 @@ impl PowerAutomationEngine {
         }
         let interval_min = get_alert_reminder_interval_min(effective_mode, severity);
         let interval_ms = (interval_min as i64) * 60_000;
-        let mode_label = get_mode_meta(effective_mode).name;
-
         if let Some(ex) = self.active_alerts.get_mut(id) {
             ex.title = title.into();
             ex.body = body.into();
@@ -1415,8 +1624,7 @@ impl PowerAutomationEngine {
             ex.last_sent_ts = now_ms;
             ex.next_remind_ts = now_ms + interval_ms;
             ex.send_count += 1;
-            self.ctl
-                .send_toast(title, body, Some(id), interval_min, mode_label);
+            self.ctl.send_toast(ex, effective_mode);
             return;
         }
 
@@ -1433,8 +1641,7 @@ impl PowerAutomationEngine {
                 send_count: 1,
             },
         );
-        self.ctl
-            .send_toast(title, body, Some(id), interval_min, mode_label);
+        self.ctl.send_toast(&self.active_alerts[id], effective_mode);
         self.add_log("budget", format!("{title} (nhắc lại mỗi {interval_min}p nếu chưa Dismiss)"));
     }
 
@@ -1453,14 +1660,16 @@ impl PowerAutomationEngine {
         let mut auto_mode: Option<String> = None;
 
         if cfg.notify_daily100 && b.today_pct >= 100.0 {
-            self.active_alerts.remove("daily80");
+            if self.active_alerts.remove("daily80").is_some() {
+                self.ctl.withdraw_toast("daily80");
+            }
             self.trigger_repeating_alert(
                 "daily100",
-                "WattPulse: Đã vượt định mức điện hôm nay!",
+                "Đã chạm hạn mức điện ngày",
                 &format!(
-                    "Hôm nay đã dùng {:.0} ₫ / hạn mức {:.0} ₫ ({:.2} kWh).",
+                    "{:.0} ₫ / {:.0} ₫ · {:.2} kWh",
                     b.today_spent_vnd, b.daily_cap_vnd, b.today_spent_kwh
-                ),
+                ).replace('.', ","),
                 "critical",
                 now_ms,
                 settings,
@@ -1479,9 +1688,9 @@ impl PowerAutomationEngine {
         } else if cfg.notify_daily80 && b.today_pct >= 80.0 {
             self.trigger_repeating_alert(
                 "daily80",
-                "WattPulse: Đã dùng 80% định mức điện hôm nay",
+                "Đã dùng 80% hạn mức ngày",
                 &format!(
-                    "Hiện tại {:.0} ₫ / {:.0} ₫ mục tiêu ngày.",
+                    "Hôm nay · {:.0} ₫ / {:.0} ₫",
                     b.today_spent_vnd, b.daily_cap_vnd
                 ),
                 "warning",
@@ -1494,12 +1703,12 @@ impl PowerAutomationEngine {
         if cfg.daily_time_cap_enabled && cfg.notify_time_cap && b.today_time_pct >= 100.0 {
             self.trigger_repeating_alert(
                 "time100",
-                "WattPulse: Đã vượt giới hạn giờ dùng máy hôm nay",
+                "Đã hết giờ dùng máy hôm nay",
                 &format!(
-                    "PC đã hoạt động {:.1} giờ (vượt mức {:.1} giờ/ngày).",
+                    "Đã dùng {:.1} giờ / {:.1} giờ",
                     b.today_active_sec / 3600.0,
                     cfg.daily_time_cap_hours
-                ),
+                ).replace('.', ","),
                 "critical",
                 now_ms,
                 settings,
@@ -1508,14 +1717,24 @@ impl PowerAutomationEngine {
         }
 
         if cfg.notify_monthly_and_tier && b.month_pct >= 80.0 {
+            // Dismissing the early warning must never mute the later critical alert.
+            let at_limit = b.month_pct >= 100.0;
+            let stale = if at_limit { "month80" } else { "month100" };
+            if self.active_alerts.remove(stale).is_some() {
+                self.ctl.withdraw_toast(stale);
+            }
             self.trigger_repeating_alert(
-                "month80",
-                "WattPulse: Tiền điện tháng đã chạm 80% mục tiêu",
+                if at_limit { "month100" } else { "month80" },
+                if at_limit {
+                    "Đã chạm hạn mức điện tháng"
+                } else {
+                    "Đã dùng 80% hạn mức tháng"
+                },
                 &format!(
-                    "Tháng này đã tiêu {:.0} ₫ / mục tiêu {:.0} ₫.",
+                    "Tháng này · {:.0} ₫ / {:.0} ₫",
                     b.month_spent_vnd, b.monthly_goal_vnd
                 ),
-                if b.month_pct >= 100.0 { "critical" } else { "warning" },
+                if at_limit { "critical" } else { "warning" },
                 now_ms,
                 settings,
                 effective_mode,
@@ -1527,8 +1746,8 @@ impl PowerAutomationEngine {
                 if kwh_left <= 10.0 {
                     self.trigger_repeating_alert(
                         "tier-jump",
-                        &format!("WattPulse: Còn {kwh_left:.1} kWh là lên {next_lbl}"),
-                        "Hãy bật chế độ Tiết kiệm để giữ đơn giá điện ở bậc thấp hơn.",
+                        "Sắp tăng bậc giá điện",
+                        &format!("Còn {kwh_left:.1} kWh đến {next_lbl}").replacen('.', ",", 1),
                         "warning",
                         now_ms,
                         settings,
@@ -1616,7 +1835,37 @@ mod tests {
         fn trigger_sleep(&self) -> bool {
             true
         }
-        fn send_toast(&self, _: &str, _: &str, _: Option<&str>, _: u32, _: &str) {}
+        fn trigger_shutdown_nonforced(&self) -> bool {
+            true
+        }
+        fn send_toast(&self, _: &ActiveAlertItem, _: &str) {}
+    }
+
+    #[test]
+    fn monthly_limit_bypasses_early_warning_repeat_and_dismissal() {
+        for dismissed in [false, true] {
+            let mut engine = PowerAutomationEngine::new(Box::new(StubController));
+            let mut settings = AppSettings::default();
+            settings.budget.enabled = true;
+            settings.budget.notify_enabled = true;
+            settings.budget.notify_monthly_and_tier = true;
+            let mut budget = BudgetProgressSummary { month_pct: 80., ..Default::default() };
+            engine.evaluate_budget_alerts(&budget, &settings, "day", 1000, "eco");
+            assert_eq!(engine.active_alerts["month80"].severity, "warning");
+            if dismissed {
+                engine.dismiss_alert("month80");
+                settings.budget.dismissed_alert_ids.push("month80".into());
+            }
+            budget.month_pct = 100.;
+            engine.evaluate_budget_alerts(&budget, &settings, "day", 2000, "eco");
+            engine.evaluate_budget_alerts(&budget, &settings, "day", 3000, "eco");
+            assert!(!engine.active_alerts.contains_key("month80"));
+            let alert = &engine.active_alerts["month100"];
+            assert_eq!(alert.severity, "critical");
+            assert_eq!(alert.last_sent_ts, 2000);
+            assert_eq!(alert.reminder_interval_min, 15);
+            assert_eq!(alert.send_count, 1);
+        }
     }
 
     #[test]
@@ -1875,5 +2124,1471 @@ mod tests {
         let exited = engine.process_tick(&make_alttab_tick(22_500), &snap, &settings, &icons, &mut bp);
         assert!(!exited.automation.game_boost_active);
         assert_eq!(exited.automation.effective_mode, "balanced");
+    }
+
+    #[test]
+    fn background_auto_boost_does_not_pollute_unrelated_foreground_app_baseline() {
+        let mut engine = PowerAutomationEngine::new(Box::new(StubController));
+        let mut settings = AppSettings::default();
+        settings.power_automation.active_mode = "balanced".into();
+        settings.power_automation.auto_game_boost = true;
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+
+        // Game runs in background at 90% GPU while user Alt-Tabs to ChatGPT
+        let make_tick = |ts: i64| RawSensorTick {
+            ts,
+            foreground_app_key: "chatgpt".into(),
+            cpu_util_pct: 25.0,
+            gpu_util_pct: 90.0,
+            gpu_watts: 135.0,
+            current_refresh_hz: 180,
+            supported_refresh_rates: vec![60, 120, 180],
+            user_active: true,
+            apps: vec![
+                AppLiveMetric {
+                    app_key: "chatgpt".into(),
+                    name: "ChatGPT".into(),
+                    exe_name: "ChatGPT.exe".into(),
+                    watts: 6.0,
+                    gpu_pct: 2.0,
+                    is_foreground: true,
+                    category: Some("other".into()),
+                    ..Default::default()
+                },
+                AppLiveMetric {
+                    app_key: "zenless-zone-zero".into(),
+                    name: "Zenless Zone Zero".into(),
+                    exe_name: "ZenlessZoneZero.exe".into(),
+                    watts: 135.0,
+                    gpu_pct: 88.0,
+                    is_foreground: false,
+                    category: Some("game".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut snap = LiveSnapshot::default();
+        snap.wall_watts = 272.0;
+        snap.display_watts = 48.0;
+        snap.foreground_app_key = "chatgpt".into();
+
+        let _ = engine.process_tick(&make_tick(1_000), &snap, &settings, &icons, &mut bp);
+        let active = engine.process_tick(&make_tick(6_500), &snap, &settings, &icons, &mut bp);
+        assert!(active.automation.game_boost_active);
+        let _ = engine.process_tick(&make_tick(8_000), &snap, &settings, &icons, &mut bp);
+
+        assert!(bp.buckets.contains_key("game-heavy"));
+        assert!(
+            !bp.app_buckets.contains_key("chatgpt|game-heavy"),
+            "background game boost must never pollute chatgpt|game-heavy app_buckets"
+        );
+    }
+
+    use crate::db::EnergyStore;
+    use crate::types::{
+        AppMediaActivitySample, KeepAwakeAppRule, KeepAwakeSchedule, SleepToShutdownCapability,
+        StageProfileConfig,
+    };
+    use chrono::TimeZone;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingStubController {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RecordingStubController {
+        fn new() -> (Self, Arc<Mutex<Vec<String>>>) {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    events: events.clone(),
+                },
+                events,
+            )
+        }
+    }
+
+    impl SystemController for RecordingStubController {
+        fn set_power_plan(&self, plan: &str) -> bool {
+            self.events.lock().unwrap().push(format!("plan:{plan}"));
+            true
+        }
+        fn set_refresh_rate(&self, hz: u32) -> Option<u32> {
+            self.events.lock().unwrap().push(format!("hz:{hz}"));
+            Some(hz)
+        }
+        fn set_app_eco(&self, app_key: &str, enable: bool) -> usize {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("eco:{app_key}:{enable}"));
+            1
+        }
+        fn set_app_freeze(&self, app_key: &str, freeze: bool) -> usize {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("freeze:{app_key}:{freeze}"));
+            1
+        }
+        fn trigger_monitor_off(&self) -> bool {
+            self.events.lock().unwrap().push("monitor_off".into());
+            true
+        }
+        fn trigger_sleep(&self) -> bool {
+            self.events.lock().unwrap().push("sleep".into());
+            true
+        }
+        fn trigger_shutdown_nonforced(&self) -> bool {
+            self.events
+                .lock()
+                .unwrap()
+                .push("shutdown_nonforced".into());
+            true
+        }
+        fn set_display_keep_awake(&self, required: bool) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("keep_awake:{required}"));
+        }
+        fn send_power_countdown_toast(&self, action: &str, remaining_sec: u64, _headline: &str) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("countdown_toast:{action}:{remaining_sec}"));
+        }
+        fn send_toast(&self, _: &ActiveAlertItem, _: &str) {}
+    }
+
+    fn base_snap() -> LiveSnapshot {
+        let mut s = LiveSnapshot::default();
+        s.wall_watts = 110.0;
+        s.display_watts = 42.0;
+        s.psu_efficiency = 0.9;
+        s
+    }
+
+    fn step_ticks<F>(
+        engine: &mut PowerAutomationEngine,
+        settings: &AppSettings,
+        snap: &LiveSnapshot,
+        start_ms: i64,
+        end_ms: i64,
+        mut build_raw: F,
+    ) -> TickAutomationOutput
+    where
+        F: FnMut(i64, f64) -> RawSensorTick,
+    {
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+        let mut t = start_ms;
+        let step_ms = 10_000_i64;
+        loop {
+            t = (t + step_ms).min(end_ms);
+            let elapsed_sec = (t - start_ms) as f64 / 1000.0;
+            let mut raw = build_raw(t, elapsed_sec);
+            raw.ts = t;
+            let out = engine.process_tick(&raw, snap, settings, &icons, &mut bp);
+            if t >= end_ms {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_requires_current_display_confirmation_and_a_full_warning_after_a_late_tick() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        let policy = &mut settings.power_automation.idle_policy;
+        policy.use_custom_policy = true;
+        policy.profiles.default.monitor_off_min = 1;
+        policy.profiles.default.shutdown_enabled = true;
+        policy.profiles.default.shutdown_after_min = 2;
+
+        let t0 = 1_700_000_000_000_i64;
+        let mut baseline = BaselineProfileState::default();
+        let mut tick = |offset: i64, display_off_confirmed| {
+            engine.process_tick(
+                &RawSensorTick {
+                    ts: t0 + offset,
+                    idle_sec: 60.0 + offset as f64 / 1000.0,
+                    display_off_confirmed,
+                    ..Default::default()
+                },
+                &base_snap(),
+                &settings,
+                &HashMap::new(),
+                &mut baseline,
+            ).automation.idle_status.unwrap()
+        };
+
+        assert_eq!(tick(0, false).stage, "monitor_off_pending_confirm");
+        assert_eq!(tick(1_000, true).stage, "monitor_off_confirmed");
+        assert_eq!(tick(10_000, true).pending_countdown.unwrap().remaining_sec, 120);
+        for offset in (20_000..=120_000).step_by(10_000) {
+            tick(offset, true);
+        }
+        assert_eq!(tick(121_000, true).pending_countdown.unwrap().remaining_sec, 9);
+        let wake = tick(130_000, false);
+        assert_eq!(wake.stage, "counting_to_monitor_off");
+        assert!(wake.pending_countdown.is_none());
+        let events = events.lock().unwrap();
+        assert!(events.contains(&"countdown_toast:shutdown:120".into()));
+        assert!(!events.contains(&"shutdown_nonforced".into()));
+    }
+
+    #[test]
+    fn global_presentation_and_audio_only_gsmtc_do_not_hold_a_video_only_browser_rule() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        let policy = &mut settings.power_automation.idle_policy;
+        policy.use_custom_policy = true;
+        policy.profiles.default.monitor_off_min = 1;
+        policy.keep_awake_apps.push(KeepAwakeAppRule {
+            app_key: "opera".into(),
+            enabled: true,
+            allow_audio: false,
+            allow_video: true,
+            allow_presentation: true,
+            ..Default::default()
+        });
+        let out = engine.process_tick(
+            &RawSensorTick {
+                ts: 1_700_000_000_000,
+                idle_sec: 90.0,
+                foreground_app_key: "opera".into(),
+                presentation_mode_active: true,
+                media_activity: vec![AppMediaActivitySample {
+                    app_key: "opera".into(),
+                    gsmtc_playing: true,
+                    gsmtc_is_video: false,
+                    window_visible: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &base_snap(),
+            &settings,
+            &HashMap::new(),
+            &mut BaselineProfileState::default(),
+        );
+        assert!(out.automation.idle_status.unwrap().display_blockers.is_empty());
+        assert!(events.lock().unwrap().contains(&"monitor_off".into()));
+    }
+
+    #[test]
+    fn ambiguous_workload_toggle_changes_idle_python_shutdown_but_preserves_workload_safety() {
+        let cases = [
+            ("python", 0.0, false, None),
+            ("python", 0.0, true, Some("ambiguous_workload")),
+            ("python", 15.0, false, Some("ai_workload")),
+            ("python", 15.0, true, Some("ai_workload")),
+            ("ffmpeg", 0.0, false, Some("ambiguous_workload")),
+            ("ffmpeg", 0.0, true, Some("ambiguous_workload")),
+        ];
+        for (app_key, cpu_pct, protect_ambiguous, blocker_kind) in cases {
+            let case = format!("{app_key}, CPU {cpu_pct}%, ambiguity protection {protect_ambiguous}");
+            let (ctl, events) = RecordingStubController::new();
+            let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+            let mut settings = AppSettings::default();
+            let policy = &mut settings.power_automation.idle_policy;
+            policy.use_custom_policy = true;
+            policy.block_on_ambiguous_workload = protect_ambiguous;
+            policy.profiles.default.monitor_off_min = 1;
+            policy.profiles.default.shutdown_enabled = true;
+            policy.profiles.default.shutdown_after_min = 2;
+            policy.profiles.ai = policy.profiles.default.clone();
+
+            let t0 = 1_700_000_000_000;
+            let out = step_ticks(&mut engine, &settings, &base_snap(), t0, t0 + 180_000, |_, el| RawSensorTick {
+                idle_sec: 60.0 + el,
+                display_off_confirmed: el >= 20.0,
+                apps: vec![AppLiveMetric {
+                    app_key: app_key.into(),
+                    name: app_key.into(),
+                    cpu_pct,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let status = out.automation.idle_status.unwrap();
+            assert!(status.display_blockers.is_empty(), "{case}");
+            let expected_events: &[&str] = if let Some(kind) = blocker_kind {
+                assert_eq!(status.stage, "monitor_off_confirmed", "{case}");
+                assert!(status.system_blockers.iter().any(|blocker| {
+                    blocker.kind == kind && blocker.app_key.as_deref() == Some(app_key)
+                }), "{case}");
+                &["monitor_off"]
+            } else {
+                assert!(status.system_blockers.is_empty(), "{case}");
+                &["monitor_off", "countdown_toast:shutdown:120", "shutdown_nonforced"]
+            };
+            assert_eq!(engine.mitigate_app(&format!("{app_key}.exe"), "freeze", 25.0, app_key), 0, "{case}");
+            let events = events.lock().unwrap();
+            assert_eq!(events.as_slice(), expected_events, "{case}");
+        }
+    }
+
+    #[test]
+    fn ac01_custom_stage_relative_7_12_37_waits_for_display_off_confirmed() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        settings.power_automation.idle_policy.use_custom_policy = true;
+        settings.power_automation.idle_policy.profiles.default = StageProfileConfig {
+            monitor_off_enabled: true,
+            monitor_off_min: 7,
+            sleep_enabled: true,
+            sleep_after_min: 5, // 7 + 5 = 12 min
+            shutdown_enabled: true,
+            shutdown_after_min: 25, // 12 + 25 = 37 min (only when capability supported)
+        };
+        let s3_cap = SleepToShutdownCapability {
+            supported: true,
+            code: "supported_s3_rtc".into(),
+            reason_vi: "Hỗ trợ S3".into(),
+        };
+        let snap = base_snap();
+        let t0 = 1_700_000_000_000_i64;
+
+        // Initial user activity at t0
+        let _ = engine.process_tick(
+            &RawSensorTick {
+                ts: t0,
+                idle_sec: 0.5,
+                sleep_to_shutdown_capability: Some(s3_cap.clone()),
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &HashMap::new(),
+            &mut BaselineProfileState::default(),
+        );
+
+        // Advance 7 min -> triggers monitor_off once
+        let at_7m = step_ticks(&mut engine, &settings, &snap, t0, t0 + 7 * 60_000, |_, el| {
+            RawSensorTick {
+                idle_sec: 0.5 + el,
+                display_off_confirmed: false,
+                sleep_to_shutdown_capability: Some(s3_cap.clone()),
+                ..Default::default()
+            }
+        });
+        let st_7m = at_7m.automation.idle_status.as_ref().unwrap();
+        assert_eq!(st_7m.derived_timeline.monitor_off_at_min, Some(7));
+        assert_eq!(st_7m.derived_timeline.sleep_at_min, Some(12));
+        assert_eq!(st_7m.derived_timeline.shutdown_at_min, Some(37));
+        assert_eq!(st_7m.stage, "monitor_off_pending_confirm");
+        assert!(events.lock().unwrap().contains(&"monitor_off".to_string()));
+
+        // Wait another 6 min WITHOUT display_off_confirmed -> Stage 2 MUST NOT count or sleep!
+        let unconf = step_ticks(
+            &mut engine,
+            &settings,
+            &snap,
+            t0 + 7 * 60_000,
+            t0 + 13 * 60_000,
+            |_, el| RawSensorTick {
+                idle_sec: 420.5 + el,
+                display_off_confirmed: false,
+                sleep_to_shutdown_capability: Some(s3_cap.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            unconf.automation.idle_status.as_ref().unwrap().stage,
+            "monitor_off_pending_confirm"
+        );
+        assert!(!events.lock().unwrap().contains(&"sleep".to_string()));
+
+        // Confirm display off now -> Stage 2 starts full +5 min countdown (60s warning at +4m, sleep at +5m)
+        let t_conf = t0 + 13 * 60_000 + 2_000;
+        let conf = engine.process_tick(
+            &RawSensorTick {
+                ts: t_conf,
+                idle_sec: 782.5,
+                display_off_confirmed: true,
+                sleep_to_shutdown_capability: Some(s3_cap.clone()),
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &HashMap::new(),
+            &mut BaselineProfileState::default(),
+        );
+        assert_eq!(
+            conf.automation.idle_status.as_ref().unwrap().stage,
+            "monitor_off_confirmed"
+        );
+
+        let _ = step_ticks(
+            &mut engine,
+            &settings,
+            &snap,
+            t_conf,
+            t_conf + 5 * 60_000,
+            |_, el| RawSensorTick {
+                idle_sec: 782.5 + el,
+                display_off_confirmed: true,
+                sleep_to_shutdown_capability: Some(s3_cap.clone()),
+                ..Default::default()
+            },
+        );
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.iter().any(|e| e.starts_with("countdown_toast:sleep:")));
+        assert!(evs.contains(&"sleep".to_string()));
+    }
+
+    #[test]
+    fn ac02_ac03_ac04_ac05_opera_and_spotify_media_rules_and_dot_counterexamples() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        settings.power_automation.idle_policy.use_custom_policy = true;
+        settings.power_automation.idle_policy.profiles.default.monitor_off_min = 5;
+        settings.power_automation.idle_policy.keep_awake_apps = vec![
+            KeepAwakeAppRule {
+                app_key: "opera".into(),
+                name: "Opera GX".into(),
+                exe_hint: "opera.exe".into(),
+                enabled: true,
+                allow_audio: true,
+                allow_video: true,
+                allow_presentation: false,
+            },
+            KeepAwakeAppRule {
+                app_key: "spotify".into(),
+                name: "Spotify".into(),
+                exe_hint: "Spotify.exe".into(),
+                enabled: true,
+                allow_audio: true,
+                allow_video: false,
+                allow_presentation: false,
+            },
+        ];
+        let snap = base_snap();
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+        let t0 = 1_700_010_000_000_i64;
+
+        // AC-02: Opera GX unmuted audio > 0.0005 holds display awake via PowerRequestDisplayRequired
+        let out_audio = engine.process_tick(
+            &RawSensorTick {
+                ts: t0,
+                idle_sec: 600.0,
+                foreground_app_key: "opera".into(),
+                media_activity: vec![AppMediaActivitySample {
+                    app_key: "opera".into(),
+                    name: "Opera GX".into(),
+                    audio_active: true,
+                    audio_peak: 0.04,
+                    audio_muted: false,
+                    window_visible: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            out_audio.automation.idle_status.as_ref().unwrap().stage,
+            "keeping_awake"
+        );
+        assert!(events.lock().unwrap().contains(&"keep_awake:true".to_string()));
+        assert!(!events.lock().unwrap().contains(&"monitor_off".to_string()));
+
+        // AC-03: Opera GX silent visible video (attributed per-PID decode >= 3%) holds display awake
+        let out_vid = engine.process_tick(
+            &RawSensorTick {
+                ts: t0 + 2_000,
+                idle_sec: 602.0,
+                foreground_app_key: "opera".into(),
+                media_activity: vec![AppMediaActivitySample {
+                    app_key: "opera".into(),
+                    name: "Opera GX".into(),
+                    audio_active: false,
+                    audio_peak: 0.0,
+                    audio_muted: true,
+                    window_visible: true,
+                    video_decode_pct: 9.5,
+                    video_decode_attributed: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            out_vid.automation.idle_status.as_ref().unwrap().stage,
+            "keeping_awake"
+        );
+
+        // DOT Counterexample 1: Opera GX idle foreground while UNRELATED unselected VLC is decoding video
+        // (global gpu_video_decode_pct = 30.0, Opera video_decode_attributed = false) -> MUST NOT keep display awake!
+        let out_unrel = engine.process_tick(
+            &RawSensorTick {
+                ts: t0 + 4_000,
+                idle_sec: 604.0,
+                foreground_app_key: "opera".into(),
+                gpu_video_decode_pct: 30.0,
+                media_activity: vec![
+                    AppMediaActivitySample {
+                        app_key: "opera".into(),
+                        name: "Opera GX".into(),
+                        window_visible: true,
+                        video_decode_pct: 0.0,
+                        video_decode_attributed: false,
+                        ..Default::default()
+                    },
+                    AppMediaActivitySample {
+                        app_key: "vlc".into(),
+                        name: "VLC Media Player".into(),
+                        window_visible: true,
+                        video_decode_pct: 30.0,
+                        video_decode_attributed: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            out_unrel.automation.idle_status.as_ref().unwrap().stage,
+            "counting_to_monitor_off",
+            "unrelated VLC decode or unattributed global decode must NEVER keep selected idle Opera awake"
+        );
+        assert!(events.lock().unwrap().contains(&"keep_awake:false".to_string()));
+
+        // DOT Counterexample 2: Opera GX static F11 fullscreen (is_fullscreen_app = true,
+        // presentation_mode_active = false, is_presentation_window = false) -> MUST NOT keep display awake!
+        let mut settings_pres = settings.clone();
+        settings_pres.power_automation.idle_policy.keep_awake_apps[0].allow_presentation = true;
+        let out_f11 = engine.process_tick(
+            &RawSensorTick {
+                ts: t0 + 6_000,
+                idle_sec: 606.0,
+                foreground_app_key: "opera".into(),
+                is_fullscreen_app: true,
+                presentation_mode_active: false,
+                media_activity: vec![AppMediaActivitySample {
+                    app_key: "opera".into(),
+                    name: "Opera GX".into(),
+                    window_visible: true,
+                    is_presentation_window: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &snap,
+            &settings_pres,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            out_f11.automation.idle_status.as_ref().unwrap().stage,
+            "counting_to_monitor_off",
+            "static F11 browser page must NOT keep display awake"
+        );
+
+        // AC-04: Muted + minimized video or paused Spotify MUST NOT hold display
+        let out_muted_min = engine.process_tick(
+            &RawSensorTick {
+                ts: t0 + 8_000,
+                idle_sec: 608.0,
+                media_activity: vec![AppMediaActivitySample {
+                    app_key: "opera".into(),
+                    name: "Opera GX".into(),
+                    audio_active: false,
+                    audio_muted: true,
+                    gsmtc_playing: true,
+                    window_visible: false, // minimized!
+                    video_decode_pct: 12.0,
+                    video_decode_attributed: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            out_muted_min.automation.idle_status.as_ref().unwrap().stage,
+            "counting_to_monitor_off"
+        );
+
+        // AC-05: Spotify minimized playing audio holds; pausing resets full 5-min (300s) countdown
+        let out_sp_play = engine.process_tick(
+            &RawSensorTick {
+                ts: t0 + 10_000,
+                idle_sec: 900.0,
+                media_activity: vec![AppMediaActivitySample {
+                    app_key: "spotify".into(),
+                    name: "Spotify".into(),
+                    audio_active: true,
+                    audio_peak: 0.18,
+                    audio_muted: false,
+                    window_visible: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            out_sp_play.automation.idle_status.as_ref().unwrap().stage,
+            "keeping_awake"
+        );
+
+        let out_sp_pause = engine.process_tick(
+            &RawSensorTick {
+                ts: t0 + 12_000,
+                idle_sec: 902.0,
+                media_activity: vec![AppMediaActivitySample {
+                    app_key: "spotify".into(),
+                    name: "Spotify".into(),
+                    audio_active: false,
+                    audio_peak: 0.0,
+                    gsmtc_playing: false,
+                    window_visible: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        let st_pause = out_sp_pause.automation.idle_status.as_ref().unwrap();
+        assert_eq!(st_pause.stage, "counting_to_monitor_off");
+        assert_eq!(st_pause.seconds_until_next_action, Some(300));
+    }
+
+    #[test]
+    fn ac06_ac07_powerpoint_holds_display_while_afk_fullscreen_game_turns_off_display_keeping_auto_boost() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        settings.power_automation.active_mode = "balanced".into();
+        settings.power_automation.auto_game_boost = true;
+        settings.power_automation.idle_policy.use_custom_policy = true;
+        settings.power_automation.idle_policy.profiles.game.monitor_off_min = 3;
+        let snap = base_snap();
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+        let t0 = 1_700_020_000_000_i64;
+
+        // AC-06: PowerPoint `screenClass` slideshow holds display awake automatically
+        let ppt = engine.process_tick(
+            &RawSensorTick {
+                ts: t0,
+                idle_sec: 500.0,
+                foreground_app_key: "powerpnt".into(),
+                media_activity: vec![AppMediaActivitySample {
+                    app_key: "powerpnt".into(),
+                    name: "Microsoft PowerPoint".into(),
+                    window_visible: true,
+                    is_presentation_window: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            ppt.automation.idle_status.as_ref().unwrap().stage,
+            "keeping_awake"
+        );
+
+        // AC-06 & AC-07: User plays Black Myth: Wukong fullscreen at 88% GPU, then goes AFK for 3 min.
+        // Auto-Boost MUST activate and STAY ON (Max Hz / freedom), while monitor STILL turns off at 3 min!
+        let mk_wukong = |ts: i64, idle_s: f64| RawSensorTick {
+            ts,
+            idle_sec: idle_s,
+            user_active: idle_s < 60.0,
+            foreground_app_key: "black-myth-wukong".into(),
+            is_fullscreen_app: true,
+            gpu_util_pct: 88.0,
+            gpu_watts: 145.0,
+            supported_refresh_rates: vec![60, 144, 180],
+            current_refresh_hz: 180,
+            apps: vec![AppLiveMetric {
+                app_key: "black-myth-wukong".into(),
+                name: "Black Myth: Wukong".into(),
+                exe_name: "b1-Win64-Shipping.exe".into(),
+                watts: 155.0,
+                gpu_pct: 88.0,
+                is_foreground: true,
+                category: Some("game".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let _ = engine.process_tick(&mk_wukong(t0 + 5_000, 0.5), &snap, &settings, &icons, &mut bp);
+        let boosted = engine.process_tick(
+            &mk_wukong(t0 + 11_000, 1.0),
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert!(boosted.automation.game_boost_active);
+
+        // Go AFK for 3 full minutes with GPU still at 88%
+        let afk_done = step_ticks(
+            &mut engine,
+            &settings,
+            &snap,
+            t0 + 11_000,
+            t0 + 11_000 + 185_000,
+            |ts, el| mk_wukong(ts, 1.0 + el),
+        );
+        assert!(
+            afk_done.automation.game_boost_active,
+            "Auto-Boost must remain active while game is running"
+        );
+        assert!(
+            events.lock().unwrap().contains(&"monitor_off".to_string()),
+            "Display must turn off on Game AFK despite high GPU utilization and Auto-Boost"
+        );
+    }
+
+    #[test]
+    fn ac08_ac09_schedule_oneshot_union_reset_and_manual_monitor_off_override() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        settings.power_automation.idle_policy.use_custom_policy = true;
+        settings.power_automation.idle_policy.profiles.default.monitor_off_min = 4;
+
+        // Pick a deterministic local timestamp at 23:30 so cross-midnight schedule 23:00 -> 00:30 is active
+        let local_dt = Local
+            .with_ymd_and_hms(2026, 5, 11, 23, 30, 0) // Monday 23:30
+            .single()
+            .unwrap();
+        let t0 = local_dt.timestamp_millis();
+
+        settings.power_automation.idle_policy.schedules = vec![
+            KeepAwakeSchedule {
+                id: "night1".into(),
+                name: "Đọc tài liệu đêm".into(),
+                enabled: true,
+                start_time: "23:00".into(),
+                end_time: "00:15".into(),
+                days_of_week: vec![1], // Monday night -> Tuesday 00:15
+            },
+            KeepAwakeSchedule {
+                id: "night2".into(),
+                name: "Ôn thi khuya".into(),
+                enabled: true,
+                start_time: "23:50".into(),
+                end_time: "00:30".into(),
+                days_of_week: vec![1], // Overlaps and extends union to 00:30
+            },
+        ];
+        settings.power_automation.idle_policy.one_shot_until_ms = Some(t0 + 20 * 60_000);
+        settings.power_automation.idle_policy.one_shot_label = Some("Chép bài".into());
+
+        let snap = base_snap();
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+
+        // Active during union window (Monday 23:30 and Tuesday 00:20 cross-midnight)
+        let r_mon = engine.process_tick(
+            &RawSensorTick {
+                ts: t0,
+                idle_sec: 800.0,
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            r_mon.automation.idle_status.as_ref().unwrap().stage,
+            "keeping_awake"
+        );
+
+        let t_tue_0020 = t0 + 50 * 60_000; // Tuesday 00:20 (oneshot expired, night2 still active)
+        let r_tue = engine.process_tick(
+            &RawSensorTick {
+                ts: t_tue_0020,
+                idle_sec: 3800.0,
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            r_tue.automation.idle_status.as_ref().unwrap().stage,
+            "keeping_awake"
+        );
+
+        // AC-09: User clicks "Tắt màn hình ngay" during active schedule -> overrides schedule & turns off!
+        assert!(engine.trigger_manual_monitor_off(t_tue_0020 + 1_000, true));
+        assert!(!events.lock().unwrap().contains(&"monitor_off".to_string()));
+        assert!(engine.trigger_manual_monitor_off(t_tue_0020 + 1_000, false));
+        assert!(events.lock().unwrap().contains(&"monitor_off".to_string()));
+        assert!(events.lock().unwrap().contains(&"keep_awake:false".to_string()));
+
+        let r_latched = engine.process_tick(
+            &RawSensorTick {
+                ts: t_tue_0020 + 3_000,
+                idle_sec: 3803.0,
+                display_off_confirmed: true,
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            r_latched.automation.idle_status.as_ref().unwrap().stage,
+            "monitor_off_confirmed",
+            "manual monitor-off must stay latched over active schedule until user input"
+        );
+
+        // Real user input clears manual latch -> schedule resumes keeping display awake
+        let r_wake = engine.process_tick(
+            &RawSensorTick {
+                ts: t_tue_0020 + 5_000,
+                idle_sec: 0.4,
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert_eq!(
+            r_wake.automation.idle_status.as_ref().unwrap().stage,
+            "keeping_awake"
+        );
+
+        // At Tuesday 00:31 (after union expires), countdown resets to full 4 min (240s)
+        let t_expired = t0 + 61 * 60_000;
+        let r_exp = engine.process_tick(
+            &RawSensorTick {
+                ts: t_expired,
+                idle_sec: 660.0,
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        let st_exp = r_exp.automation.idle_status.as_ref().unwrap();
+        assert_eq!(st_exp.stage, "counting_to_monitor_off");
+        assert_eq!(st_exp.seconds_until_next_action, Some(240));
+    }
+
+    #[test]
+    fn ac10_ac11_render_ai_and_multiapp_dominance_allow_monitor_off_but_block_sleep_shutdown_and_freeze() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        settings.power_automation.active_mode = "ultra".into(); // Ultra tries Auto-Saver `freeze`!
+        settings.power_automation.auto_saver_enabled = true;
+        settings.power_automation.auto_saver_action = "freeze".into();
+        settings.power_automation.protected_app_keys.clear();
+        settings.power_automation.idle_policy.use_custom_policy = true;
+        settings.power_automation.idle_policy.protect_unsaved_work = false;
+        settings.power_automation.idle_policy.profiles.game = StageProfileConfig {
+            monitor_off_enabled: true,
+            monitor_off_min: 2,
+            sleep_enabled: true,
+            sleep_after_min: 2,
+            shutdown_enabled: false,
+            shutdown_after_min: 10,
+        };
+        settings.power_automation.idle_policy.profiles.ai = StageProfileConfig {
+            monitor_off_enabled: true,
+            monitor_off_min: 2,
+            sleep_enabled: true,
+            sleep_after_min: 2,
+            shutdown_enabled: false,
+            shutdown_after_min: 10,
+        };
+
+        let t0 = 1_700_030_000_000_i64;
+        // AC-11: Foreground Game AFK + Background Ollama AI running simultaneously
+        let mk_apps = |ollama_active: bool| {
+            vec![
+                AppLiveMetric {
+                    app_key: "zenless-zone-zero".into(),
+                    name: "Zenless Zone Zero".into(),
+                    exe_name: "ZenlessZoneZero.exe".into(),
+                    watts: 45.0,
+                    gpu_pct: 30.0,
+                    is_foreground: true,
+                    category: Some("game".into()),
+                    ..Default::default()
+                },
+                AppLiveMetric {
+                    app_key: "ollama".into(),
+                    name: "Ollama".into(),
+                    exe_name: "ollama.exe".into(),
+                    watts: if ollama_active { 65.0 } else { 9.0 },
+                    cpu_pct: if ollama_active { 40.0 } else { 1.0 },
+                    gpu_pct: if ollama_active { 50.0 } else { 0.0 },
+                    is_foreground: false,
+                    category: Some("dev".into()),
+                    ..Default::default()
+                },
+                AppLiveMetric {
+                    app_key: "blender".into(),
+                    name: "Blender".into(),
+                    exe_name: "blender.exe".into(),
+                    watts: if ollama_active { 38.0 } else { 9.0 },
+                    cpu_pct: if ollama_active { 25.0 } else { 1.0 },
+                    gpu_pct: if ollama_active { 20.0 } else { 0.0 },
+                    is_foreground: false,
+                    category: Some("creative".into()),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        let mut snap = base_snap();
+        snap.apps = mk_apps(true);
+        snap.foreground_app_key = "zenless-zone-zero".into();
+
+        // Advance 5 min AFK while Ollama + Blender are active -> Monitor turns off at 2m,
+        // but Sleep and Auto-Saver `freeze` on ollama/blender MUST be blocked!
+        let _ = engine.process_tick(
+            &RawSensorTick {
+                ts: t0,
+                idle_sec: 0.5,
+                foreground_app_key: "zenless-zone-zero".into(),
+                apps: mk_apps(true),
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &HashMap::new(),
+            &mut BaselineProfileState::default(),
+        );
+        let out_active = step_ticks(
+            &mut engine,
+            &settings,
+            &snap,
+            t0,
+            t0 + 5 * 60_000,
+            |_, el| RawSensorTick {
+                idle_sec: 0.5 + el,
+                display_off_confirmed: el >= 125.0,
+                foreground_app_key: "zenless-zone-zero".into(),
+                apps: mk_apps(true),
+                ..Default::default()
+            },
+        );
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.contains(&"monitor_off".to_string()));
+        assert!(!evs.contains(&"sleep".to_string()));
+        assert!(
+            !evs.iter().any(|e| e.starts_with("freeze:ollama:") || e.starts_with("freeze:blender:")),
+            "Auto-Saver must NEVER freeze active AI/Render apps: {evs:?}"
+        );
+        assert!(
+            !out_active
+                .automation
+                .idle_status
+                .as_ref()
+                .unwrap()
+                .system_blockers
+                .is_empty()
+        );
+
+        // AC-10: Workload drops below threshold (e.g. Blender between frames, Ollama closed) ->
+        // 120s ambiguous cooldown still blocks Sleep and Freeze!
+        let blender_idle_apps = vec![AppLiveMetric {
+            app_key: "blender".into(),
+            name: "Blender".into(),
+            exe_name: "blender.exe".into(),
+            watts: 10.0,
+            cpu_pct: 1.0,
+            gpu_pct: 0.5,
+            is_foreground: false,
+            category: Some("creative".into()),
+            ..Default::default()
+        }];
+        snap.apps = blender_idle_apps.clone();
+        let t_cool = t0 + 5 * 60_000 + 60_000; // +60s into 120s cooldown
+        let out_cool = engine.process_tick(
+            &RawSensorTick {
+                ts: t_cool,
+                idle_sec: 360.5,
+                display_off_confirmed: true,
+                apps: blender_idle_apps,
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &HashMap::new(),
+            &mut BaselineProfileState::default(),
+        );
+        assert!(
+            out_cool
+                .automation
+                .idle_status
+                .as_ref()
+                .unwrap()
+                .system_blockers
+                .iter()
+                .any(|b| b.kind == "ambiguous_workload"),
+            "120s ambiguous workload hold must remain active"
+        );
+        assert!(!events.lock().unwrap().contains(&"sleep".to_string()));
+    }
+
+    #[test]
+    fn ac12_ac13_skip_sleep_direct_shutdown_dry_run_and_cancel_snooze_user_input() {
+        // Part A: Dry-run 7p -> skip sleep -> +30p = 37p records dry-run without calling controller
+        {
+            let (ctl, events) = RecordingStubController::new();
+            let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+            let mut settings = AppSettings::default();
+            settings.power_automation.idle_policy.use_custom_policy = true;
+            settings.power_automation.idle_policy.dry_run = true;
+            settings.power_automation.idle_policy.protect_unsaved_work = false;
+            settings.power_automation.idle_policy.profiles.default = StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 7,
+                sleep_enabled: false,
+                sleep_after_min: 20,
+                shutdown_enabled: true,
+                shutdown_after_min: 30,
+            };
+            let snap = base_snap();
+            let t0 = 1_700_040_000_000_i64;
+            let _ = engine.process_tick(
+                &RawSensorTick {
+                    ts: t0,
+                    idle_sec: 0.5,
+                    ..Default::default()
+                },
+                &snap,
+                &settings,
+                &HashMap::new(),
+                &mut BaselineProfileState::default(),
+            );
+            let done = step_ticks(
+                &mut engine,
+                &settings,
+                &snap,
+                t0,
+                t0 + 38 * 60_000,
+                |_, el| RawSensorTick {
+                    idle_sec: 0.5 + el,
+                    display_off_confirmed: false, // dry-run auto-confirms virtual display off
+                    ..Default::default()
+                },
+            );
+            let st = done.automation.idle_status.as_ref().unwrap();
+            assert_eq!(st.stage, "completed_dry_run");
+            assert!(st
+                .last_dry_run_event_vi
+                .as_deref()
+                .unwrap_or("")
+                .contains("shutdown.exe /s /t 0"));
+            let evs = events.lock().unwrap().clone();
+            assert!(!evs.contains(&"monitor_off".to_string()));
+            assert!(!evs.contains(&"shutdown_nonforced".to_string()));
+        }
+
+        // Part B: Live mock controller 7p -> +30p = 37p with snooze 15m, cancel, and user input abort
+        {
+            let (ctl, events) = RecordingStubController::new();
+            let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+            let mut settings = AppSettings::default();
+            settings.power_automation.idle_policy.use_custom_policy = true;
+            settings.power_automation.idle_policy.dry_run = false;
+            settings.power_automation.idle_policy.protect_unsaved_work = false;
+            settings.power_automation.idle_policy.profiles.default = StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 7,
+                sleep_enabled: false,
+                sleep_after_min: 20,
+                shutdown_enabled: true,
+                shutdown_after_min: 30,
+            };
+            let snap = base_snap();
+            let t0 = 1_700_050_000_000_i64;
+            let _ = engine.process_tick(
+                &RawSensorTick {
+                    ts: t0,
+                    idle_sec: 0.5,
+                    ..Default::default()
+                },
+                &snap,
+                &settings,
+                &HashMap::new(),
+                &mut BaselineProfileState::default(),
+            );
+            // Reach 7m monitor off + confirm at 7m10s + advance 28m into 120s shutdown countdown (35m10s)
+            let at_cd = step_ticks(
+                &mut engine,
+                &settings,
+                &snap,
+                t0,
+                t0 + 35 * 60_000 + 10_000,
+                |_, el| RawSensorTick {
+                    idle_sec: 0.5 + el,
+                    display_off_confirmed: el >= 425.0,
+                    ..Default::default()
+                },
+            );
+            let st_cd = at_cd.automation.idle_status.as_ref().unwrap();
+            assert_eq!(st_cd.stage, "countdown_shutdown");
+            assert_eq!(
+                st_cd
+                    .pending_countdown
+                    .as_ref()
+                    .map(|p| p.command_preview.as_str()),
+                Some("shutdown.exe /s /t 0")
+            );
+
+            // Snooze 15 min -> pushes deadline by +15m
+            assert!(engine.snooze_power_countdown(15));
+            let after_snooze = step_ticks(
+                &mut engine,
+                &settings,
+                &snap,
+                t0 + 35 * 60_000 + 10_000,
+                t0 + 38 * 60_000,
+                |_, el| RawSensorTick {
+                    idle_sec: 2110.5 + el,
+                    display_off_confirmed: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                after_snooze.automation.idle_status.as_ref().unwrap().stage,
+                "monitor_off_confirmed"
+            );
+            assert!(!events
+                .lock()
+                .unwrap()
+                .contains(&"shutdown_nonforced".to_string()));
+
+            // Re-enter 120s countdown after snoozed window, then Cancel for this idle episode
+            let re_cd = step_ticks(
+                &mut engine,
+                &settings,
+                &snap,
+                t0 + 38 * 60_000,
+                t0 + 50 * 60_000 + 20_000,
+                |_, el| RawSensorTick {
+                    idle_sec: 2280.5 + el,
+                    display_off_confirmed: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                re_cd.automation.idle_status.as_ref().unwrap().stage,
+                "countdown_shutdown"
+            );
+            assert!(engine.cancel_power_countdown());
+
+            let post_cancel = step_ticks(
+                &mut engine,
+                &settings,
+                &snap,
+                t0 + 50 * 60_000 + 20_000,
+                t0 + 55 * 60_000,
+                |_, el| RawSensorTick {
+                    idle_sec: 3020.5 + el,
+                    display_off_confirmed: true,
+                    ..Default::default()
+                },
+            );
+            assert!(!events
+                .lock()
+                .unwrap()
+                .contains(&"shutdown_nonforced".to_string()));
+            assert_eq!(
+                post_cancel
+                    .automation
+                    .idle_status
+                    .as_ref()
+                    .unwrap()
+                    .next_action,
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn ac14_s0ix_capability_blocks_sleep_to_shutdown_and_wake_or_clock_jump_never_blind_shuts_down() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        settings.power_automation.idle_policy.use_custom_policy = true;
+        settings.power_automation.idle_policy.protect_unsaved_work = false;
+        settings.power_automation.idle_policy.profiles.default = StageProfileConfig {
+            monitor_off_enabled: true,
+            monitor_off_min: 1,
+            sleep_enabled: true,
+            sleep_after_min: 2,
+            shutdown_enabled: true,
+            shutdown_after_min: 5,
+        };
+        let s0ix = SleepToShutdownCapability {
+            supported: false,
+            code: "unsupported_modern_standby_s0ix".into(),
+            reason_vi: "Modern Standby (S0ix) không hỗ trợ đánh thức sang Tắt máy".into(),
+        };
+        let snap = base_snap();
+        let icons = HashMap::new();
+        let mut bp = BaselineProfileState::default();
+        let t0 = 1_700_060_000_000_i64;
+
+        let out = engine.process_tick(
+            &RawSensorTick {
+                ts: t0,
+                idle_sec: 10.0,
+                sleep_to_shutdown_capability: Some(s0ix.clone()),
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        let st = out.automation.idle_status.as_ref().unwrap();
+        assert_eq!(st.derived_timeline.shutdown_at_min, None);
+        assert!(st.system_blockers.iter().any(|b| b.kind == "capability"));
+
+        // Now test skip-sleep direct shutdown with a sudden +2 hour wake gap and -30s backward NTP jump
+        settings.power_automation.idle_policy.profiles.default.sleep_enabled = false;
+        let _ = step_ticks(
+            &mut engine,
+            &settings,
+            &snap,
+            t0,
+            t0 + 2 * 60_000,
+            |_, el| RawSensorTick {
+                idle_sec: 10.0 + el,
+                display_off_confirmed: el >= 65.0,
+                sleep_to_shutdown_capability: Some(s0ix.clone()),
+                ..Default::default()
+            },
+        );
+        // Jump clock forward by +2 hours in a single tick (simulating OS wake from manual sleep)
+        let t_wake = t0 + 2 * 3_600_000;
+        let wake_out = engine.process_tick(
+            &RawSensorTick {
+                ts: t_wake,
+                idle_sec: 7200.0,
+                display_off_confirmed: false,
+                sleep_to_shutdown_capability: Some(s0ix.clone()),
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .contains(&"shutdown_nonforced".to_string()),
+            "wake gap > 25s must NEVER blind-fire shutdown"
+        );
+        assert_eq!(
+            wake_out.automation.idle_status.as_ref().unwrap().stage,
+            "counting_to_monitor_off"
+        );
+
+        // Negative clock jump (-30s) must also re-anchor safely without firing
+        let back_out = engine.process_tick(
+            &RawSensorTick {
+                ts: t_wake - 30_000,
+                idle_sec: 7205.0,
+                sleep_to_shutdown_capability: Some(s0ix),
+                ..Default::default()
+            },
+            &snap,
+            &settings,
+            &icons,
+            &mut bp,
+        );
+        assert!(!events
+            .lock()
+            .unwrap()
+            .contains(&"shutdown_nonforced".to_string()));
+        assert_eq!(
+            back_out.automation.idle_status.as_ref().unwrap().stage,
+            "counting_to_monitor_off"
+        );
+    }
+
+    #[test]
+    fn ac15_sqlite_temp_dir_upgrades_legacy_settings_persists_idle_policy_and_preserve_safe_defaults() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wattpulse-ac15-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Seed a legacy settings.json WITHOUT `idlePolicy`
+        let legacy_json = serde_json::json!({
+            "tariffMode": "evn-6-tier",
+            "fixedRateVnd": 3333.0,
+            "powerAutomation": {
+                "activeMode": "eco",
+                "allowRefreshRateSwitch": false,
+                "autoMonitorOffEnabled": true,
+                "autoSleepInUltra": false
+            }
+        });
+        std::fs::write(
+            tmp_dir.join("settings.json"),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let expired_ts = Local::now().timestamp_millis() - 60_000;
+
+        {
+            let mut store = EnergyStore::open(&tmp_dir).expect("open legacy temp EnergyStore");
+            assert_eq!(store.settings().tariff_mode, "evn-6-tier");
+            assert_eq!(store.settings().power_automation.active_mode, "eco");
+            assert!(!store.settings().power_automation.allow_refresh_rate_switch);
+
+            // Safe defaults on upgrade: sleep & shutdown disabled in all profiles
+            let profs = &store.settings().power_automation.idle_policy.profiles;
+            assert!(!profs.default.sleep_enabled);
+            assert!(!profs.default.shutdown_enabled);
+            assert!(!profs.game.sleep_enabled);
+            assert!(!profs.game.shutdown_enabled);
+
+            // Update idlePolicy via partial JSON patch (including an expired one-shot)
+            let saved = store.update_settings_from_value(serde_json::json!({
+                "powerAutomation": {
+                    "idlePolicy": {
+                        "useCustomPolicy": true,
+                        "oneShotUntilMs": expired_ts,
+                        "oneShotLabel": "Hết hạn",
+                        "keepAwakeApps": [{
+                            "appKey": "opera",
+                            "name": "Opera GX",
+                            "exeHint": "opera.exe",
+                            "enabled": true,
+                            "allowAudio": true,
+                            "allowVideo": true,
+                            "allowPresentation": false
+                        }],
+                        "profiles": {
+                            "default": {
+                                "monitorOffEnabled": true,
+                                "monitorOffMin": 7,
+                                "sleepEnabled": false,
+                                "sleepAfterMin": 20,
+                                "shutdownEnabled": true,
+                                "shutdownAfterMin": 30
+                            }
+                        }
+                    }
+                }
+            }));
+            assert!(saved.power_automation.idle_policy.use_custom_policy);
+            assert_eq!(
+                saved
+                    .power_automation
+                    .idle_policy
+                    .profiles
+                    .default
+                    .monitor_off_min,
+                7
+            );
+            store.flush();
+        }
+
+        // 2. Reopen store (simulating app restart) + run startup expired-oneshot cleanup
+        {
+            let mut store = EnergyStore::open(&tmp_dir).expect("reopen temp EnergyStore");
+            assert_eq!(store.settings().tariff_mode, "evn-6-tier");
+            assert!(!store.settings().power_automation.allow_refresh_rate_switch);
+            assert!(store.settings().power_automation.idle_policy.use_custom_policy);
+            assert_eq!(
+                store.settings().power_automation.idle_policy.keep_awake_apps.len(),
+                1
+            );
+            assert_eq!(
+                store.settings().power_automation.idle_policy.keep_awake_apps[0].app_key,
+                "opera"
+            );
+            assert_eq!(
+                store
+                    .settings()
+                    .power_automation
+                    .idle_policy
+                    .profiles
+                    .default
+                    .shutdown_after_min,
+                30
+            );
+
+            let now_ms = Local::now().timestamp_millis();
+            if store
+                .settings()
+                .power_automation
+                .idle_policy
+                .one_shot_until_ms
+                .is_some_and(|u| u <= now_ms)
+            {
+                let pol = &mut store.settings_mut().power_automation.idle_policy;
+                pol.one_shot_until_ms = None;
+                pol.one_shot_label = None;
+                store.save_settings();
+            }
+            assert!(store
+                .settings()
+                .power_automation
+                .idle_policy
+                .one_shot_until_ms
+                .is_none());
+            assert!(store
+                .settings()
+                .power_automation
+                .idle_policy
+                .one_shot_label
+                .is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

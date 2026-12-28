@@ -10,6 +10,7 @@ import type {
   CalibrationRecord,
   HistoryPayload,
   HudPreviewId,
+  IdleAutomationLiveStatus,
   LiveSnapshot,
   PowerModeId,
   SmartPlugSettings,
@@ -75,6 +76,17 @@ export function createTauriBridge(): WattPulseBridge {
         error?: string;
       }>('test_smart_plug', { cfg }),
     triggerMonitorOff: () => invoke<{ ok: boolean }>('trigger_monitor_off'),
+    setKeepAwakeOneshot: (opts) =>
+      invoke<AppSettings>('set_keep_awake_oneshot', {
+        durationMin: opts.durationMin ?? null,
+        untilMs: opts.untilMs ?? null,
+        label: opts.label ?? null,
+      }),
+    cancelPowerCountdown: () => invoke<{ ok: boolean }>('cancel_power_countdown'),
+    snoozePowerCountdown: (minutes) =>
+      invoke<{ ok: boolean }>('snooze_power_countdown', { minutes: minutes ?? 15 }),
+    runIdleRuleDiagnostic: () =>
+      invoke<IdleAutomationLiveStatus>('run_idle_rule_diagnostic'),
     runBaselineCalibration: () =>
       invoke<{ ok: boolean; record?: CalibrationRecord; error?: string }>('run_baseline_calibration'),
     sendTestNotification: () => invoke<{ ok: boolean }>('send_test_notification'),

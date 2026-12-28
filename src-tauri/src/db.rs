@@ -1,16 +1,22 @@
-use chrono::{DateTime, Local, TimeZone, Timelike};
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{params, Connection};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::app_catalog::canonicalize_app_identity;
 use crate::savings::TickSavingsEvaluation;
+use crate::sleep::{
+    active_avg_watts, active_kwh_of, compute_live_tick_encroachment,
+    reconcile_hour_bucket_sleep_and_active, reconcile_smart_plug_sleep_gap,
+    resolve_sleep_wall_power, split_sleep_category_kwh, PlugCounterKind, SleepPowerModelInput,
+    SleepState, SmartPlugSleepGapInput, LAPTOP_CHARGER_EFFICIENCY,
+};
 use crate::srum::{SrumParseResult, WindowsBackfillPayload};
 use crate::tariff::{
-    calculate_pc_electricity_cost, compute_psu_efficiency_at_load, get_current_billing_cycle,
-    get_marginal_rate_vnd_per_kwh, kwh_to_vnd,
+    calculate_pc_electricity_cost, compute_psu_efficiency_at_load, get_billing_cycle_for_date,
+    get_current_billing_cycle, get_marginal_rate_vnd_per_kwh, kwh_to_vnd,
 };
 use crate::types::{
     AppAccumulated, AppLiveMetric, AppSettings, BaselineProfileState, CategoryWatts, DayRecord,
@@ -19,9 +25,10 @@ use crate::types::{
 };
 
 pub fn local_date_key(ts_ms: i64) -> String {
-    let dt: DateTime<Local> = Local
-        .timestamp_millis_opt(ts_ms)
-        .single()
+    let res = Local.timestamp_millis_opt(ts_ms);
+    let dt: DateTime<Local> = res
+        .earliest()
+        .or_else(|| res.latest())
         .unwrap_or_else(Local::now);
     dt.format("%Y-%m-%d").to_string()
 }
@@ -41,6 +48,8 @@ pub fn create_empty_day(date: &str) -> DayRecord {
             source: None,
             live_sec: Some(0.0),
             backfilled_sec: Some(0.0),
+            sleep_sec: None,
+            sleep_kwh: None,
         });
     }
     DayRecord {
@@ -58,6 +67,8 @@ pub fn create_empty_day(date: &str) -> DayRecord {
         saved_mode_kwh: None,
         saved_app_kwh: None,
         saved_monitor_kwh: None,
+        sleep_sec: None,
+        sleep_kwh: None,
         source: None,
     }
 }
@@ -84,6 +95,17 @@ impl Default for LegacyHistoryFile {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartPlugAnchor {
+    pub ts_ms: i64,
+    pub energy_kwh: f64,
+    pub counter_kind: String, // "lifetime" | "daily"
+    pub month_energy_kwh: Option<f64>,
+    pub local_date: String,  // YYYY-MM-DD
+    pub local_month: String, // YYYY-MM
+}
+
 pub struct EnergyStore {
     base_dir: PathBuf,
     conn: Connection,
@@ -104,6 +126,12 @@ pub struct EnergyStore {
 
     last_tick_ts: i64,
     last_persist_ts: i64,
+    last_external_monitor_count: u32,
+    last_is_laptop: bool,
+    last_ac_online: bool,
+    last_battery_wh: Option<f64>,
+    last_plug_anchor: Option<SmartPlugAnchor>,
+    last_reconciled_wake_end_ms: i64,
     dirty_days: HashMap<String, bool>,
     dirty_icons: HashMap<String, bool>,
     dirty_meta: bool,
@@ -153,6 +181,12 @@ impl EnergyStore {
             cur_min_cat_sum: CategoryWatts::default(),
             last_tick_ts: 0,
             last_persist_ts: 0,
+            last_external_monitor_count: 1,
+            last_is_laptop: false,
+            last_ac_online: true,
+            last_battery_wh: None,
+            last_plug_anchor: None,
+            last_reconciled_wake_end_ms: 0,
             dirty_days: HashMap::new(),
             dirty_icons: HashMap::new(),
             dirty_meta: false,
@@ -255,6 +289,14 @@ impl EnergyStore {
         }
         if let Some(bs) = self.read_meta("backfilled_session_start_ms") {
             self.backfilled_session_start_ms = bs.parse::<i64>().unwrap_or(0);
+        }
+        if let Some(pa) = self.read_meta("smart_plug_anchor") {
+            if let Ok(parsed) = serde_json::from_str::<SmartPlugAnchor>(&pa) {
+                self.last_plug_anchor = Some(parsed);
+            }
+        }
+        if let Some(rw) = self.read_meta("last_reconciled_wake_end_ms") {
+            self.last_reconciled_wake_end_ms = rw.parse::<i64>().unwrap_or(0);
         }
 
         // 4. One-time automatic zero-data-loss migration from legacy Electron history.json!
@@ -500,11 +542,32 @@ impl EnergyStore {
         &mut self.settings
     }
 
+    #[cfg(test)]
     pub fn record_tick(
         &mut self,
         raw: &RawSensorTick,
         smart_plug_opt: Option<SmartPlugLiveStatus>,
     ) -> LiveSnapshot {
+        self.record_tick_with_options(raw, smart_plug_opt, false)
+    }
+
+    pub fn record_tick_with_options(
+        &mut self,
+        raw: &RawSensorTick,
+        smart_plug_opt: Option<SmartPlugLiveStatus>,
+        monitor_off_by_saver: bool,
+    ) -> LiveSnapshot {
+        const MAX_SANE_COMPONENT_WATTS: f64 = 1500.0;
+        const MAX_SANE_WALL_WATTS: f64 = 3500.0;
+        const MAX_SANE_PLUG_WATTS: f64 = 5000.0;
+        let sanitize_comp_w = |v: f64| -> f64 {
+            if v.is_finite() && (0.0..=MAX_SANE_COMPONENT_WATTS).contains(&v) {
+                v
+            } else {
+                0.0
+            }
+        };
+
         let now_ms = if raw.ts > 0 { raw.ts } else { Local::now().timestamp_millis() };
         let dt_sec = if self.last_tick_ts > 0 {
             ((now_ms - self.last_tick_ts) as f64 / 1000.0).clamp(0.2, 5.0)
@@ -518,22 +581,34 @@ impl EnergyStore {
         let mut dc_internal_w = 0.0_f64;
         let mut display_w = 0.0_f64;
         let mut external_display_ac_w = 0.0_f64;
+        let mut external_monitor_count = 0u32;
         let mut peripheral_w = 0.0_f64;
         let mut cat_w = CategoryWatts::default();
 
         for c in &raw.components {
             let ov = self.settings.component_overrides.get(&c.id);
             let enabled = ov.and_then(|o| o.enabled).unwrap_or(true);
-            let w = if !enabled {
+            let raw_w = if !enabled {
                 0.0
             } else if let Some(ov_w) = ov.and_then(|o| o.watts) {
-                ov_w.max(0.0)
+                ov_w
             } else {
-                c.watts.max(0.0)
+                c.watts
             };
+            let mut w = sanitize_comp_w(raw_w);
 
             let mut item = c.clone();
-            item.base_watts = Some(c.watts);
+            let conn_low = item.connection_type.to_lowercase();
+            let is_internal_display = conn_low.contains("internal")
+                || conn_low.contains("edp")
+                || conn_low.contains("built-in")
+                || conn_low.contains("laptop");
+            if enabled && item.category == "display" && !is_internal_display && monitor_off_by_saver {
+                w = w.min(0.5);
+                item.status = "standby".into();
+            }
+
+            item.base_watts = Some(sanitize_comp_w(c.watts));
             item.watts = (w * 100.0).round() / 100.0;
             item.override_watts = ov.and_then(|o| o.watts);
             item.enabled = Some(enabled);
@@ -546,23 +621,20 @@ impl EnergyStore {
                     "display" => {
                         display_w += w;
                         cat_w.display += w;
-                        let conn_low = item.connection_type.to_lowercase();
-                        if conn_low.contains("internal")
-                            || conn_low.contains("edp")
-                            || conn_low.contains("built-in")
-                            || conn_low.contains("laptop")
-                        {
+                        if is_internal_display {
                             // Built-in laptop panels run off the laptop DC rail, not a separate AC plug.
                             dc_internal_w += w;
                         } else {
                             external_display_ac_w += w;
+                            external_monitor_count += 1;
                         }
                     }
                     "peripheral" => {
-                        peripheral_w += w;
-                        cat_w.peripheral += w;
-                        // USB-powered peripherals draw from PC PSU DC rail
+                        // Only USB-powered peripherals draw from PC PSU DC rail; battery-powered
+                        // Bluetooth devices do not draw AC wall power and must not inflate cat_w.
                         if item.connection_type.contains("USB") {
+                            peripheral_w += w;
+                            cat_w.peripheral += w;
                             dc_internal_w += w;
                         }
                     }
@@ -592,6 +664,7 @@ impl EnergyStore {
                     "display" => {
                         display_w += w;
                         external_display_ac_w += w;
+                        external_monitor_count += 1;
                         cat_w.display += w;
                     }
                     "peripheral" => {
@@ -770,7 +843,7 @@ impl EnergyStore {
             (eff, pc_ac_w, psu_loss_w)
         };
 
-        let estimated_wall_w = pc_ac_w + external_display_ac_w + other_ac_w;
+        let estimated_wall_w = (pc_ac_w + external_display_ac_w + other_ac_w).clamp(0.0, MAX_SANE_WALL_WATTS);
         let mut wall_w = estimated_wall_w;
         let mut final_smart_plug = smart_plug_opt;
 
@@ -778,7 +851,7 @@ impl EnergyStore {
         if let Some(ref mut sp) = final_smart_plug {
             if sp.enabled && sp.connected {
                 if let Some(plug_w) = sp.wall_watts {
-                    if plug_w > 5.0 {
+                    if plug_w.is_finite() && plug_w > 5.0 && plug_w <= MAX_SANE_PLUG_WATTS {
                         let residual = plug_w - estimated_wall_w;
                         sp.residual_watts = Some((residual * 10.0).round() / 10.0);
                         wall_w = plug_w;
@@ -807,6 +880,20 @@ impl EnergyStore {
             }
         }
 
+        if !wall_w.is_finite() || wall_w < 0.0 {
+            wall_w = 0.0;
+        }
+        // Keep category_watts strictly consistent with wall_w (handles laptop battery/adapter
+        // overrides and negative smart-plug residuals so parts always sum to total wall draw).
+        let pre_scale_cat_sum = cat_w.compute + cat_w.display + cat_w.peripheral + cat_w.system;
+        if pre_scale_cat_sum > 0.1 && wall_w > 0.0 && (pre_scale_cat_sum - wall_w).abs() > 0.5 {
+            let k = wall_w / pre_scale_cat_sum;
+            cat_w.compute *= k;
+            cat_w.display *= k;
+            cat_w.peripheral *= k;
+            cat_w.system *= k;
+        }
+
         // 4. Canonicalize & sanitize live apps + store newly captured icons
         let mut canonical_apps: HashMap<String, AppLiveMetric> = HashMap::new();
         for a in &raw.apps {
@@ -832,10 +919,17 @@ impl EnergyStore {
                 self.app_icons.get(&id.app_key).cloned().or_else(|| a.icon_base64.clone())
             };
             let resolved_cat = merge_detected_category(Some(&id.category), a.category.as_deref());
+            let clean_cpu_w = sanitize_comp_w(a.cpu_watts);
+            let clean_gpu_w = sanitize_comp_w(a.gpu_watts);
+            let clean_total_w = if a.watts.is_finite() && (0.0..=MAX_SANE_COMPONENT_WATTS).contains(&a.watts) {
+                a.watts
+            } else {
+                clean_cpu_w + clean_gpu_w
+            };
             if let Some(prev) = canonical_apps.get_mut(&id.app_key) {
-                prev.watts += a.watts;
-                prev.cpu_watts += a.cpu_watts;
-                prev.gpu_watts += a.gpu_watts;
+                prev.watts += clean_total_w;
+                prev.cpu_watts += clean_cpu_w;
+                prev.gpu_watts += clean_gpu_w;
                 prev.cpu_pct += a.cpu_pct;
                 prev.gpu_pct = (prev.gpu_pct + a.gpu_pct).min(100.0);
                 prev.ram_mb += a.ram_mb;
@@ -854,9 +948,9 @@ impl EnergyStore {
                         name: id.name,
                         exe_name: id.exe_name,
                         exe_path: a.exe_path.clone(),
-                        watts: a.watts,
-                        cpu_watts: a.cpu_watts,
-                        gpu_watts: a.gpu_watts,
+                        watts: clean_total_w,
+                        cpu_watts: clean_cpu_w,
+                        gpu_watts: clean_gpu_w,
                         cpu_pct: a.cpu_pct,
                         gpu_pct: a.gpu_pct,
                         ram_mb: a.ram_mb,
@@ -881,10 +975,48 @@ impl EnergyStore {
                     .unwrap_or_default()
             });
 
+        // Track chassis / AC / battery / monitor hardware truth for sleep modeling
+        self.last_external_monitor_count = external_monitor_count;
+        if let Some(ref batt) = raw.battery {
+            self.last_is_laptop = batt.present;
+            self.last_ac_online = batt.ac_online;
+            self.last_battery_wh = batt.remaining_wh;
+        } else {
+            self.last_is_laptop = false;
+            self.last_ac_online = true;
+            self.last_battery_wh = None;
+        }
+
+        // Update Smart Plug cumulative energy anchor on EVERY valid live tick so
+        // unattended maintenance wakes (e.g. 3 AM Windows Update) are never double-counted.
+        if let Some(ref sp) = final_smart_plug {
+            if sp.enabled && sp.connected {
+                if let Some(ekwh) = sp.energy_kwh {
+                    let dt_loc = Local
+                        .timestamp_millis_opt(now_ms)
+                        .earliest()
+                        .unwrap_or_else(Local::now);
+                    let kind = sp
+                        .energy_counter_kind
+                        .clone()
+                        .unwrap_or_else(|| "lifetime".into());
+                    self.last_plug_anchor = Some(SmartPlugAnchor {
+                        ts_ms: now_ms,
+                        energy_kwh: ekwh,
+                        counter_kind: kind,
+                        month_energy_kwh: sp.month_energy_kwh,
+                        local_date: dt_loc.format("%Y-%m-%d").to_string(),
+                        local_month: dt_loc.format("%Y-%m").to_string(),
+                    });
+                    self.dirty_meta = true;
+                }
+            }
+        }
+
         // 5. Integrate energy into DayRecord & HourBucket
         let dt_local: DateTime<Local> = Local
             .timestamp_millis_opt(now_ms)
-            .single()
+            .earliest()
             .unwrap_or_else(Local::now);
         let today_key = dt_local.format("%Y-%m-%d").to_string();
         let hour = dt_local.hour().min(23) as usize;
@@ -901,27 +1033,66 @@ impl EnergyStore {
             .days
             .entry(today_key.clone())
             .or_insert_with(|| create_empty_day(&today_key));
-        day.kwh += add_kwh;
-        day.total_tracked_sec += dt_sec;
-        day.active_sec += dt_sec;
-        day.samples += 1;
-        day.sum_watts += wall_w;
-        if wall_w > day.peak_watts {
-            day.peak_watts = (wall_w * 10.0).round() / 10.0;
-        }
-        day.category_kwh.compute += add_cat.compute;
-        day.category_kwh.display += add_cat.display;
-        day.category_kwh.peripheral += add_cat.peripheral;
-        day.category_kwh.system += add_cat.system;
-        day.source = Some(match day.source.as_deref() {
-            Some("windows-eventlog") | Some("srum-taskmgr") | Some("mixed") => "mixed".into(),
-            _ => "live".into(),
-        });
 
         let hb = &mut day.hours[hour];
+        let prev_hb_active = hb.active_sec;
+        let prev_live = hb.live_sec.unwrap_or(0.0);
+        let prev_bf = hb.backfilled_sec.unwrap_or(0.0);
+        let prev_sleep_sec = hb.sleep_sec.unwrap_or(0.0);
+        let prev_sleep_kwh = hb.sleep_kwh.unwrap_or(0.0);
+
+        // Enforce 3-state simplex (Live + Backfill + Sleep <= 3600s) with dominance Live > Sleep > Backfill.
+        let enc = compute_live_tick_encroachment(
+            prev_live,
+            prev_bf,
+            prev_sleep_sec,
+            prev_sleep_kwh,
+            dt_sec,
+        );
+        let mut trimmed_backfill = enc.trimmed_any;
+        if enc.active_energy_cut_frac > 0.0 {
+            let prev_active_kwh = active_kwh_of(hb.kwh, hb.sleep_kwh);
+            let cut_active_kwh = (prev_active_kwh * enc.active_energy_cut_frac).max(0.0);
+            if cut_active_kwh > 0.0 && prev_active_kwh > 0.0 {
+                // Trim ONLY active energy & active category portions, never scaling sleep_kwh!
+                let prev_comp = hb.category_kwh.compute;
+                let prev_peri = hb.category_kwh.peripheral;
+                let keep_act = (1.0 - enc.active_energy_cut_frac).clamp(0.0, 1.0);
+                let cut_comp = (prev_comp * (1.0 - keep_act)).min(prev_comp);
+                let cut_peri = (prev_peri * (1.0 - keep_act)).min(prev_peri);
+                hb.category_kwh.compute = (prev_comp - cut_comp).max(0.0);
+                hb.category_kwh.peripheral = (prev_peri - cut_peri).max(0.0);
+
+                let rem_cut = (cut_active_kwh - cut_comp - cut_peri).max(0.0);
+                let ds_sum = (hb.category_kwh.display + hb.category_kwh.system).max(0.0);
+                let ds_active_avail = (ds_sum - prev_sleep_kwh).max(0.0);
+                let ds_cut = rem_cut.min(ds_active_avail);
+                if ds_cut > 0.0 && ds_sum > 1e-12 {
+                    let d_share = hb.category_kwh.display / ds_sum;
+                    let cut_d = (ds_cut * d_share).min(hb.category_kwh.display);
+                    let cut_s = (ds_cut - cut_d).min(hb.category_kwh.system);
+                    hb.category_kwh.display = (hb.category_kwh.display - cut_d).max(0.0);
+                    hb.category_kwh.system = (hb.category_kwh.system - cut_s).max(0.0);
+                }
+                hb.kwh = (hb.kwh - cut_active_kwh).max(prev_sleep_kwh);
+            }
+            hb.backfilled_sec = Some(enc.next_bf_sec);
+        }
+        if enc.sleep_energy_trim_kwh > 0.0 {
+            let trim_s = enc.sleep_energy_trim_kwh.min(prev_sleep_kwh);
+            hb.sleep_kwh = Some((prev_sleep_kwh - trim_s).max(0.0));
+            hb.sleep_sec = Some(enc.next_sleep_sec);
+            hb.kwh = (hb.kwh - trim_s).max(0.0);
+            let cut_sys = trim_s.min(hb.category_kwh.system);
+            hb.category_kwh.system = (hb.category_kwh.system - cut_sys).max(0.0);
+            let rem_disp = (trim_s - cut_sys).min(hb.category_kwh.display);
+            hb.category_kwh.display = (hb.category_kwh.display - rem_disp).max(0.0);
+            trimmed_backfill = true;
+        }
         hb.kwh += add_kwh;
-        hb.active_sec = (hb.active_sec + dt_sec).min(3600.0);
-        hb.live_sec = Some((hb.live_sec.unwrap_or(0.0) + dt_sec).min(3600.0));
+        hb.live_sec = Some(enc.next_live_sec);
+        hb.active_sec = (enc.next_live_sec + enc.next_bf_sec).min(3600.0);
+        let added_active = (hb.active_sec - prev_hb_active).max(0.0);
         hb.samples += 1;
         hb.sum_watts += wall_w;
         if wall_w > hb.peak_watts {
@@ -936,7 +1107,28 @@ impl EnergyStore {
             _ => "live".into(),
         });
 
-        let hb_apps = hb.apps.get_or_insert_with(HashMap::new);
+        day.total_tracked_sec += dt_sec;
+        if trimmed_backfill {
+            Self::recompute_day_totals(day);
+        } else {
+            day.kwh += add_kwh;
+            day.active_sec += added_active;
+            day.samples += 1;
+            day.sum_watts += wall_w;
+            if wall_w > day.peak_watts {
+                day.peak_watts = (wall_w * 10.0).round() / 10.0;
+            }
+            day.category_kwh.compute += add_cat.compute;
+            day.category_kwh.display += add_cat.display;
+            day.category_kwh.peripheral += add_cat.peripheral;
+            day.category_kwh.system += add_cat.system;
+            day.source = Some(match day.source.as_deref() {
+                Some("windows-eventlog") | Some("srum-taskmgr") | Some("mixed") => "mixed".into(),
+                _ => "live".into(),
+            });
+        }
+
+        let hb_apps = day.hours[hour].apps.get_or_insert_with(HashMap::new);
         for app in &live_apps {
             let app_kwh = (app.watts * dt_sec) / 3_600_000.0;
             let cpu_kwh = (app.cpu_watts * dt_sec) / 3_600_000.0;
@@ -1058,10 +1250,14 @@ impl EnergyStore {
         let cycle = get_current_billing_cycle(self.settings.billing_start_day);
         let mut month_kwh = 0.0_f64;
         let mut month_active_sec = 0.0_f64;
+        let mut month_sleep_sec = 0.0_f64;
+        let mut month_sleep_kwh = 0.0_f64;
         for (dk, rec) in &self.days {
             if dk >= &cycle.start_date_key && dk <= &cycle.end_date_key {
                 month_kwh += rec.kwh;
                 month_active_sec += rec.active_sec;
+                month_sleep_sec += rec.sleep_sec.unwrap_or(0.0);
+                month_sleep_kwh += rec.sleep_kwh.unwrap_or(0.0);
             }
         }
         let month_bill = calculate_pc_electricity_cost(month_kwh, &self.settings);
@@ -1075,6 +1271,8 @@ impl EnergyStore {
         let today_rec = self.days.get(&today_key).unwrap();
         let today_kwh = today_rec.kwh;
         let today_active_sec = today_rec.active_sec;
+        let today_sleep_sec = today_rec.sleep_sec.filter(|v| *v > 0.0);
+        let today_sleep_kwh = today_rec.sleep_kwh.filter(|v| *v > 0.0);
         let today_cost_vnd = kwh_to_vnd(today_kwh, eff_rate);
 
         // Flush to SQLite WAL every 15s
@@ -1098,11 +1296,11 @@ impl EnergyStore {
                 peripheral: r1(cat_w.peripheral),
                 system: r1(cat_w.system),
             },
-            cpu_watts: r1(raw.cpu_watts),
+            cpu_watts: r1(sanitize_comp_w(raw.cpu_watts)),
             cpu_sensor_real: raw.cpu_sensor_real,
             cpu_util_pct: r1(raw.cpu_util_pct),
             cpu_temp_c: r1(raw.cpu_temp_c),
-            gpu_watts: r1(raw.gpu_watts),
+            gpu_watts: r1(sanitize_comp_w(raw.gpu_watts)),
             gpu_sensor_real: raw.gpu_sensor_real,
             gpu_util_pct: r1(raw.gpu_util_pct),
             gpu_temp_c: r1(raw.gpu_temp_c),
@@ -1117,9 +1315,21 @@ impl EnergyStore {
             today_kwh,
             today_cost_vnd,
             today_active_sec,
+            today_sleep_sec,
+            today_sleep_kwh,
             month_kwh,
             month_cost_vnd: month_bill.total_vnd,
             month_active_sec,
+            month_sleep_sec: if month_sleep_sec > 0.0 {
+                Some(month_sleep_sec)
+            } else {
+                None
+            },
+            month_sleep_kwh: if month_sleep_kwh > 0.0 {
+                Some(month_sleep_kwh)
+            } else {
+                None
+            },
             billing_cycle_label: format!("{} ({})", cycle.short_label, cycle.range_label),
             current_rate_vnd_per_kwh: eff_rate,
             savings: None,
@@ -1232,6 +1442,50 @@ impl EnergyStore {
         }
     }
 
+    /// Time-weighted average live active wall wattage across recorded live/mixed days
+    /// (excluding sleep_kwh to avoid short-wake wattage explosion), used to seed Event Log backfill.
+    pub fn historical_live_avg_watts(&self) -> Option<f64> {
+        let mut total_active_kwh = 0.0;
+        let mut total_sec = 0.0;
+        for d in self.days.values() {
+            if matches!(d.source.as_deref(), Some("live") | Some("mixed")) && d.active_sec >= 600.0 {
+                let act_kwh = active_kwh_of(d.kwh, d.sleep_kwh);
+                if act_kwh > 0.0 {
+                    let day_avg = (act_kwh * 3_600_000.0) / d.active_sec;
+                    if (25.0..=600.0).contains(&day_avg) {
+                        total_active_kwh += act_kwh;
+                        total_sec += d.active_sec;
+                    }
+                }
+            }
+        }
+        if total_sec >= 600.0 {
+            Some(((total_active_kwh * 3_600_000.0) / total_sec).clamp(45.0, 260.0))
+        } else {
+            None
+        }
+    }
+
+    pub fn sleep_power_model_input(&self) -> SleepPowerModelInput {
+        let st = &self.settings.sleep_tracking;
+        SleepPowerModelInput {
+            enabled: st.enabled,
+            is_laptop: self.last_is_laptop,
+            custom_pc_sleep_watts: st.custom_pc_sleep_watts,
+            calibrated_pc_sleep_watts: st.calibrated_pc_sleep_watts,
+            external_monitor_count: self.last_external_monitor_count,
+            external_monitor_standby_watts: st.external_monitor_standby_watts,
+        }
+    }
+
+    pub fn last_plug_anchor(&self) -> Option<SmartPlugAnchor> {
+        self.last_plug_anchor.clone()
+    }
+
+    pub fn last_power_context(&self) -> (bool, bool, Option<f64>) {
+        (self.last_is_laptop, self.last_ac_online, self.last_battery_wh)
+    }
+
     pub fn apply_windows_backfill(
         &mut self,
         payload: &WindowsBackfillPayload,
@@ -1255,6 +1509,10 @@ impl EnergyStore {
                 system: 0.23,
             }
         };
+
+        let sleep_cfg = self.sleep_power_model_input();
+        let p_s3_ac = resolve_sleep_wall_power(SleepState::S3, true, &sleep_cfg);
+        let p_s0ix_ac = resolve_sleep_wall_power(SleepState::S0ix, true, &sleep_cfg);
 
         for (k, icon) in &payload.app_icons {
             if icon.is_empty() {
@@ -1280,17 +1538,84 @@ impl EnergyStore {
             let mut touched = false;
 
             for h in 0..24 {
-                let event_sec = src_day.hour_active_sec[h].clamp(0.0, 3600.0);
-                if event_sec <= 0.0 {
+                let event_on_sec = src_day.hour_active_sec[h].clamp(0.0, 3600.0);
+                let (event_sleep_sec, event_sleep_kwh, sleep_disp_ratio) = if sleep_cfg.enabled {
+                    let s3_sec = src_day
+                        .hour_sleep_s3_ac_sec
+                        .get(h)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 3600.0);
+                    let s0ix_sec = src_day
+                        .hour_sleep_s0ix_ac_sec
+                        .get(h)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 3600.0);
+                    let batt_sec = src_day
+                        .hour_sleep_batt_sec
+                        .get(h)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 3600.0);
+                    let tot_sleep_sec = (s3_sec + s0ix_sec + batt_sec).min(3600.0);
+                    let s3_kwh = (p_s3_ac.total_watts * s3_sec) / 3_600_000.0;
+                    let s0ix_kwh = (p_s0ix_ac.total_watts * s0ix_sec) / 3_600_000.0;
+                    // On-battery laptop sleep draws 0 W from AC wall (recharge is billed via chg_w / 0.90)
+                    let tot_sleep_kwh = s3_kwh + s0ix_kwh;
+                    let disp_kwh =
+                        (p_s3_ac.display_watts * s3_sec + p_s0ix_ac.display_watts * s0ix_sec)
+                            / 3_600_000.0;
+                    let d_ratio = if tot_sleep_kwh > 0.0 {
+                        (disp_kwh / tot_sleep_kwh).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (tot_sleep_sec, tot_sleep_kwh, d_ratio)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+
+                if event_on_sec <= 0.0 && event_sleep_sec <= 0.0 {
                     continue;
                 }
+
                 let hb = &mut day.hours[h];
                 let live_sec = hb.live_sec.unwrap_or(0.0);
                 let prev_bf = hb.backfilled_sec.unwrap_or(0.0);
-                let desired_bf = (event_sec - live_sec).max(0.0);
-                let delta_sec = desired_bf - prev_bf;
+                let prev_sleep_sec = hb.sleep_sec.unwrap_or(0.0);
+                let prev_sleep_kwh = hb.sleep_kwh.unwrap_or(0.0);
 
-                if delta_sec > 10.0 {
+                let rec = reconcile_hour_bucket_sleep_and_active(
+                    live_sec,
+                    prev_bf,
+                    prev_sleep_sec,
+                    prev_sleep_kwh,
+                    event_on_sec,
+                    event_sleep_sec,
+                    event_sleep_kwh,
+                );
+
+                if rec.delta_sleep_sec > 0.0 {
+                    hb.sleep_sec = Some(rec.next_sleep_sec);
+                    hb.sleep_kwh = Some(rec.next_sleep_kwh);
+                    if rec.delta_sleep_kwh > 0.0 {
+                        hb.kwh += rec.delta_sleep_kwh;
+                        let sleep_cat =
+                            split_sleep_category_kwh(rec.delta_sleep_kwh, sleep_disp_ratio, 1.0);
+                        // compute == 0, peripheral == 0 -> zero leakage into SRUM app pool
+                        hb.category_kwh.display += sleep_cat.display;
+                        hb.category_kwh.system += sleep_cat.system;
+                    }
+                    if hb.source.is_none() {
+                        hb.source = Some("windows-eventlog".into());
+                    } else if hb.source.as_deref() == Some("live") {
+                        hb.source = Some("mixed".into());
+                    }
+                    touched = true;
+                }
+
+                if rec.delta_bf_sec > 0.0 {
                     let hour_factor = if h >= 20 || h <= 1 {
                         1.08
                     } else if (13..=18).contains(&h) {
@@ -1299,12 +1624,12 @@ impl EnergyStore {
                         0.92
                     };
                     let est_w = wall_w * hour_factor;
-                    let add_kwh = (est_w * delta_sec) / 3_600_000.0;
-                    let add_samples = delta_sec.round().max(1.0) as u64;
+                    let add_kwh = (est_w * rec.delta_bf_sec) / 3_600_000.0;
+                    let add_samples = rec.delta_bf_sec.round().max(1.0) as u64;
 
                     hb.kwh += add_kwh;
-                    hb.active_sec = (live_sec + desired_bf).min(3600.0);
-                    hb.backfilled_sec = Some(desired_bf);
+                    hb.active_sec = (live_sec + rec.next_bf_sec).min(3600.0);
+                    hb.backfilled_sec = Some(rec.next_bf_sec);
                     hb.samples += add_samples;
                     hb.sum_watts += est_w * add_samples as f64;
                     hb.peak_watts = hb.peak_watts.max((est_w * 1.15 * 10.0).round() / 10.0);
@@ -1345,16 +1670,185 @@ impl EnergyStore {
             sessions_imported: payload.session_count,
             days_imported: days_imported.max(payload.days.len()),
             apps_imported: apps_count,
-            message: format!(
-                "Đã đồng bộ {} ngày ({} phiên bật máy) từ Windows Event Log & Task Manager",
-                payload.days.len(),
-                payload.session_count
-            ),
+            message: if payload.sleep_session_count > 0 && sleep_cfg.enabled {
+                format!(
+                    "Đã đồng bộ {} ngày ({} phiên bật máy, {} phiên ngủ) từ Windows Event Log & Task Manager",
+                    payload.days.len(),
+                    payload.session_count,
+                    payload.sleep_session_count
+                )
+            } else {
+                format!(
+                    "Đã đồng bộ {} ngày ({} phiên bật máy) từ Windows Event Log & Task Manager",
+                    payload.days.len(),
+                    payload.session_count
+                )
+            },
         };
         self.task_manager_sync = Some(status.clone());
         self.dirty_meta = true;
         self.flush();
         status
+    }
+
+    /// Reconciles a live wake-up gap after OS resume using:
+    /// 1. Event Log verified sleep intervals (`apply_windows_backfill`),
+    /// 2. Optional Smart Plug cumulative kWh counter delta + EWMA calibration,
+    /// 3. Optional Laptop sleep-completed AC battery recharge `(E_bw - E_bs) / (1000 * 0.88)`.
+    /// Returns `true` if settings (e.g. calibrated sleep watts) were updated.
+    pub fn reconcile_wake_gap(
+        &mut self,
+        payload: &WindowsBackfillPayload,
+        wall_watts: f64,
+        cat_watts: &CategoryWatts,
+        pre_sleep_anchor: Option<SmartPlugAnchor>,
+        post_wake_plug: Option<&SmartPlugLiveStatus>,
+        pre_sleep_ac: bool,
+        post_wake_ac: bool,
+        pre_sleep_batt_wh: Option<f64>,
+        post_wake_batt_wh: Option<f64>,
+    ) -> bool {
+        self.apply_windows_backfill(payload, wall_watts, cat_watts);
+        if !self.settings.sleep_tracking.enabled {
+            return false;
+        }
+
+        let Some(last_iv) = payload.sleep_intervals.last().copied() else {
+            return false;
+        };
+        if last_iv.end_ms <= self.last_reconciled_wake_end_ms {
+            return false;
+        }
+        let dt_sec = ((last_iv.end_ms - last_iv.start_ms) as f64 / 1000.0).max(0.0);
+        if dt_sec < 30.0 {
+            return false;
+        }
+
+        let sleep_cfg = self.sleep_power_model_input();
+        let model_w = resolve_sleep_wall_power(last_iv.state, last_iv.ac_online, &sleep_cfg);
+        let model_kwh = (model_w.total_watts * dt_sec) / 3_600_000.0;
+
+        let mut adjust_kwh = 0.0_f64;
+        let mut used_plug = false;
+        let mut settings_updated = false;
+
+        // A. Smart Plug cumulative counter reconciliation + EWMA auto-calibration
+        if let (Some(anchor), Some(plug)) = (pre_sleep_anchor, post_wake_plug) {
+            if plug.enabled && plug.connected {
+                if let (Some(c1_kwh), Some(plug_ts)) = (plug.energy_kwh, plug.last_updated_ts) {
+                    let start_skew = (last_iv.start_ms - anchor.ts_ms).abs();
+                    let end_skew = (plug_ts - last_iv.end_ms).abs();
+                    if start_skew <= 180_000 && end_skew <= 180_000 {
+                        let dt_wake = Local
+                            .timestamp_millis_opt(plug_ts)
+                            .earliest()
+                            .unwrap_or_else(Local::now);
+                        let wake_date = dt_wake.format("%Y-%m-%d").to_string();
+                        let wake_month = dt_wake.format("%Y-%m").to_string();
+                        let dt_post_midnight_sec = (dt_wake.hour() as f64) * 3600.0
+                            + (dt_wake.minute() as f64) * 60.0
+                            + (dt_wake.second() as f64);
+                        let kind = if anchor.counter_kind == "daily" {
+                            PlugCounterKind::DailyResetKwh
+                        } else {
+                            PlugCounterKind::LifetimeKwh
+                        };
+
+                        let gap_out = reconcile_smart_plug_sleep_gap(&SmartPlugSleepGapInput {
+                            counter_kind: kind,
+                            c0_kwh: anchor.energy_kwh,
+                            c1_kwh,
+                            same_local_day: anchor.local_date == wake_date,
+                            same_local_month: anchor.local_month == wake_month,
+                            month0_kwh: anchor.month_energy_kwh,
+                            month1_kwh: plug.month_energy_kwh,
+                            dt_sec,
+                            dt_post_midnight_sec,
+                            other_strip_watts: self.settings.sleep_tracking.other_strip_watts,
+                            model_total_sleep_watts: model_w.total_watts,
+                            ext_display_standby_watts: model_w.display_watts,
+                            is_laptop: self.last_is_laptop,
+                            sleep_state: last_iv.state,
+                            prev_calibrated_pc_watts: self
+                                .settings
+                                .sleep_tracking
+                                .calibrated_pc_sleep_watts,
+                        });
+
+                        if gap_out.used_plug_counter {
+                            used_plug = true;
+                            adjust_kwh = gap_out.sleep_kwh - model_kwh;
+                            if gap_out.updated_calibrated_pc_watts
+                                != self.settings.sleep_tracking.calibrated_pc_sleep_watts
+                            {
+                                self.settings.sleep_tracking.calibrated_pc_sleep_watts =
+                                    gap_out.updated_calibrated_pc_watts;
+                                self.save_settings();
+                                settings_updated = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // B. Laptop plugged-in battery recharge completed while asleep (when no smart plug override)
+        if !used_plug && self.last_is_laptop && post_wake_ac {
+            if let (Some(b0), Some(b1)) = (pre_sleep_batt_wh, post_wake_batt_wh) {
+                if b0.is_finite() && b1.is_finite() && b1 > b0 + 0.2 {
+                    let recharge_kwh = (b1 - b0) / (1000.0 * LAPTOP_CHARGER_EFFICIENCY);
+                    if pre_sleep_ac || post_wake_ac {
+                        adjust_kwh += recharge_kwh;
+                    }
+                }
+            }
+        }
+
+        if adjust_kwh.abs() > 1e-7 {
+            let now = Local::now();
+            let mut cursor = last_iv.start_ms;
+            let mut touched_dates: HashSet<String> = HashSet::new();
+            while cursor < last_iv.end_ms {
+                let dt = Local
+                    .timestamp_millis_opt(cursor)
+                    .earliest()
+                    .unwrap_or(now);
+                let sec_past_hour = (dt.minute() as i64) * 60 + (dt.second() as i64);
+                let ms_past_hour = sec_past_hour * 1000 + (dt.timestamp_subsec_millis() as i64);
+                let next_hour_ms = cursor + (3_600_000 - ms_past_hour).clamp(1, 3_600_000);
+                let slice_end = last_iv.end_ms.min(next_hour_ms);
+                let slice_sec = ((slice_end - cursor) as f64 / 1000.0).max(0.0);
+                let weight = (slice_sec / dt_sec).clamp(0.0, 1.0);
+                let slice_delta = adjust_kwh * weight;
+
+                let date_key = dt.format("%Y-%m-%d").to_string();
+                let h = dt.hour().min(23) as usize;
+                let day = self
+                    .days
+                    .entry(date_key.clone())
+                    .or_insert_with(|| create_empty_day(&date_key));
+                let hb = &mut day.hours[h];
+                let prev_s = hb.sleep_kwh.unwrap_or(0.0);
+                let next_s = (prev_s + slice_delta).max(0.0);
+                let applied = next_s - prev_s;
+                hb.sleep_kwh = Some(next_s);
+                hb.kwh = (hb.kwh + applied).max(0.0);
+                hb.category_kwh.system = (hb.category_kwh.system + applied).max(0.0);
+                touched_dates.insert(date_key);
+                cursor = slice_end;
+            }
+            for dk in touched_dates {
+                if let Some(day) = self.days.get_mut(&dk) {
+                    Self::recompute_day_totals(day);
+                    self.dirty_days.insert(dk, true);
+                }
+            }
+        }
+
+        self.last_reconciled_wake_end_ms = last_iv.end_ms;
+        self.dirty_meta = true;
+        self.flush();
+        settings_updated
     }
 
     pub fn apply_srum_records(&mut self, parsed: &SrumParseResult, wall_watts: f64) -> TaskManagerSyncStatus {
@@ -1405,45 +1899,127 @@ impl EnergyStore {
                 .entry(date_key.clone())
                 .or_insert_with(|| create_empty_day(date_key));
 
+            // 1. Populate hourly apps first with strict per-hour <= 3600s caps & dimensionally separated pools
+            let mut capped_day_fg: HashMap<String, f64> = HashMap::new();
+            let mut capped_day_bg: HashMap<String, f64> = HashMap::new();
+            for h in 0..24u32 {
+                if let Some(h_map) = by_day_hour.get(&(date_key.clone(), h)) {
+                    let hb = &mut day.hours[h as usize];
+                    let hb_apps = hb.apps.get_or_insert_with(HashMap::new);
+                    let h_pool = hb.category_kwh.compute.max(0.005);
+                    let h_real_kwh: f64 = h_map
+                        .values()
+                        .filter(|a| parsed.has_energy_mj && a.2 > 0.0)
+                        .map(|a| a.2)
+                        .sum();
+                    let h_rem_pool = (h_pool - h_real_kwh).max(0.0);
+                    let h_time_weight_sum: f64 = h_map
+                        .values()
+                        .filter(|a| !(parsed.has_energy_mj && a.2 > 0.0))
+                        .map(|a| a.4 + 30.0)
+                        .sum::<f64>()
+                        .max(1.0);
+                    let hour_cap_sec = if hb.active_sec > 0.0 {
+                        hb.active_sec.max(300.0).min(3600.0)
+                    } else {
+                        3600.0
+                    };
+
+                    for (ak, info) in h_map {
+                        let raw_fg = if info.4 > 0.0 {
+                            info.4
+                        } else {
+                            info.5 as f64 * 300.0
+                        };
+                        let fg = raw_fg.clamp(0.0, hour_cap_sec);
+                        let bg = (info.6 as f64 * 180.0 - fg).clamp(0.0, (3600.0 - fg).max(0.0));
+                        *capped_day_fg.entry(ak.clone()).or_insert(0.0) += fg;
+                        *capped_day_bg.entry(ak.clone()).or_insert(0.0) += bg;
+
+                        if matches!(
+                            hb_apps.get(ak).and_then(|e| e.source.as_deref()),
+                            Some("live") | Some("mixed")
+                        ) {
+                            continue;
+                        }
+                        let akwh = if parsed.has_energy_mj && info.2 > 0.0 {
+                            info.2
+                        } else {
+                            h_rem_pool * ((info.4 + 30.0) / h_time_weight_sum)
+                        };
+                        let aw = (akwh * 3_600_000.0) / (fg + bg).max(60.0);
+                        hb_apps.insert(
+                            ak.clone(),
+                            HourAppAccumulated {
+                                app_key: ak.clone(),
+                                name: info.0.clone(),
+                                exe_name: info.1.clone(),
+                                kwh: akwh,
+                                foreground_sec: fg,
+                                background_sec: bg,
+                                peak_watts: (aw * 1.4 * 10.0).round() / 10.0,
+                                // Windows SRUM E3 reports CPU/Disk/Net/Display, not discrete GPU energy.
+                                cpu_kwh: if info.3 > 0.0 { info.3 } else { akwh },
+                                gpu_kwh: 0.0,
+                                category: info.7.clone(),
+                                source: Some("srum-taskmgr".into()),
+                            },
+                        );
+                    }
+                }
+            }
+
+            // 2. Populate daily apps using capped hourly durations & dimensionally clean kWh pool
             let day_compute_pool = if day.category_kwh.compute > 0.005 {
                 day.category_kwh.compute
             } else {
                 ((wall_watts.max(45.0) * 0.4 * day.active_sec.max(3600.0)) / 3_600_000.0).max(0.05)
             };
-
-            let sum_weight: f64 = apps_map
+            let day_real_kwh: f64 = apps_map
                 .values()
-                .map(|a| {
-                    if parsed.has_energy_mj && a.2 > 0.0 {
-                        a.2
-                    } else {
-                        a.4 + a.6 as f64 * 30.0
-                    }
-                })
+                .filter(|a| parsed.has_energy_mj && a.2 > 0.0)
+                .map(|a| a.2)
+                .sum();
+            let day_rem_pool = (day_compute_pool - day_real_kwh).max(0.0);
+            let day_time_weight_sum: f64 = apps_map
+                .values()
+                .filter(|a| !(parsed.has_energy_mj && a.2 > 0.0))
+                .map(|a| a.4 + a.6 as f64 * 30.0)
                 .sum::<f64>()
                 .max(1.0);
+            let day_cap_sec = if day.active_sec > 0.0 {
+                day.active_sec.max(3600.0).min(86_400.0)
+            } else {
+                86_400.0
+            };
 
             for (app_key, info) in apps_map {
                 if date_key == &today_key
-                    && day
-                        .apps
-                        .get(app_key)
-                        .and_then(|e| e.source.as_deref())
-                        == Some("live")
+                    && matches!(
+                        day.apps.get(app_key).and_then(|e| e.source.as_deref()),
+                        Some("live") | Some("mixed")
+                    )
                 {
                     continue;
                 }
                 let app_kwh = if parsed.has_energy_mj && info.2 > 0.0 {
                     info.2
                 } else {
-                    day_compute_pool * ((info.4 + info.6 as f64 * 30.0) / sum_weight)
+                    day_rem_pool * ((info.4 + info.6 as f64 * 30.0) / day_time_weight_sum)
                 };
-                let fg_sec = if info.4 > 0.0 {
-                    info.4
-                } else {
-                    info.5 as f64 * 300.0
-                };
-                let bg_sec = (info.6 as f64 * 180.0 - fg_sec).max(0.0);
+                let raw_fg = capped_day_fg.get(app_key).copied().unwrap_or_else(|| {
+                    if info.4 > 0.0 {
+                        info.4
+                    } else {
+                        info.5 as f64 * 300.0
+                    }
+                });
+                let fg_sec = raw_fg.clamp(0.0, day_cap_sec);
+                let raw_bg = capped_day_bg
+                    .get(app_key)
+                    .copied()
+                    .unwrap_or_else(|| (info.6 as f64 * 180.0 - fg_sec).max(0.0));
+                let bg_sec = raw_bg.clamp(0.0, (86_400.0 - fg_sec).max(0.0));
                 let avg_w = if fg_sec + bg_sec > 0.0 {
                     (app_kwh * 3_600_000.0) / (fg_sec + bg_sec).max(60.0)
                 } else {
@@ -1460,70 +2036,15 @@ impl EnergyStore {
                         foreground_sec: fg_sec,
                         background_sec: bg_sec,
                         peak_watts: (avg_w * 1.4 * 10.0).round() / 10.0,
-                        sum_watts: avg_w * 60.0,
-                        samples: 60,
-                        cpu_kwh: if info.3 > 0.0 { info.3 } else { app_kwh * 0.65 },
-                        gpu_kwh: if info.3 > 0.0 {
-                            (app_kwh - info.3).max(0.0)
-                        } else {
-                            app_kwh * 0.35
-                        },
+                        sum_watts: 0.0,
+                        samples: 0,
+                        cpu_kwh: if info.3 > 0.0 { info.3 } else { app_kwh },
+                        gpu_kwh: 0.0,
                         category: info.7.clone(),
                         source: Some("srum-taskmgr".into()),
                     },
                 );
                 total_apps += 1;
-            }
-
-            // Populate hourly apps for each day/hour
-            for h in 0..24u32 {
-                if let Some(h_map) = by_day_hour.get(&(date_key.clone(), h)) {
-                    let hb = &mut day.hours[h as usize];
-                    let hb_apps = hb.apps.get_or_insert_with(HashMap::new);
-                    let h_pool = hb.category_kwh.compute.max(0.005);
-                    let h_w: f64 = h_map
-                        .values()
-                        .map(|a| if parsed.has_energy_mj && a.2 > 0.0 { a.2 } else { a.4 + 30.0 })
-                        .sum::<f64>()
-                        .max(1.0);
-                    for (ak, info) in h_map {
-                        if hb_apps
-                            .get(ak)
-                            .and_then(|e| e.source.as_deref())
-                            == Some("live")
-                        {
-                            continue;
-                        }
-                        let akwh = if parsed.has_energy_mj && info.2 > 0.0 {
-                            info.2
-                        } else {
-                            h_pool * ((info.4 + 30.0) / h_w)
-                        };
-                        let fg = if info.4 > 0.0 { info.4 } else { info.5 as f64 * 300.0 };
-                        let bg = (info.6 as f64 * 180.0 - fg).max(0.0);
-                        let aw = (akwh * 3_600_000.0) / (fg + bg).max(60.0);
-                        hb_apps.insert(
-                            ak.clone(),
-                            HourAppAccumulated {
-                                app_key: ak.clone(),
-                                name: info.0.clone(),
-                                exe_name: info.1.clone(),
-                                kwh: akwh,
-                                foreground_sec: fg,
-                                background_sec: bg,
-                                peak_watts: (aw * 1.4 * 10.0).round() / 10.0,
-                                cpu_kwh: if info.3 > 0.0 { info.3 } else { akwh * 0.65 },
-                                gpu_kwh: if info.3 > 0.0 {
-                                    (akwh - info.3).max(0.0)
-                                } else {
-                                    akwh * 0.35
-                                },
-                                category: info.7.clone(),
-                                source: Some("srum-taskmgr".into()),
-                            },
-                        );
-                    }
-                }
             }
 
             self.dirty_days.insert(date_key.clone(), true);
@@ -1554,6 +2075,8 @@ impl EnergyStore {
     fn recompute_day_totals(day: &mut DayRecord) {
         let mut kwh = 0.0;
         let mut active_sec = 0.0;
+        let mut sleep_sec = 0.0;
+        let mut sleep_kwh = 0.0;
         let mut samples = 0u64;
         let mut sum_watts = 0.0;
         let mut peak_watts = 0.0_f64;
@@ -1565,6 +2088,8 @@ impl EnergyStore {
         for h in &day.hours {
             kwh += h.kwh;
             active_sec += h.active_sec;
+            sleep_sec += h.sleep_sec.unwrap_or(0.0);
+            sleep_kwh += h.sleep_kwh.unwrap_or(0.0);
             samples += h.samples;
             sum_watts += h.sum_watts;
             if h.peak_watts > peak_watts {
@@ -1589,7 +2114,17 @@ impl EnergyStore {
 
         day.kwh = kwh;
         day.active_sec = active_sec;
-        day.total_tracked_sec = day.total_tracked_sec.max(active_sec);
+        day.sleep_sec = if sleep_sec > 0.0 {
+            Some(sleep_sec)
+        } else {
+            None
+        };
+        day.sleep_kwh = if sleep_kwh > 0.0 {
+            Some(sleep_kwh)
+        } else {
+            None
+        };
+        day.total_tracked_sec = day.total_tracked_sec.max(active_sec + sleep_sec);
         day.samples = samples;
         day.sum_watts = sum_watts;
         day.peak_watts = peak_watts;
@@ -1669,25 +2204,57 @@ impl EnergyStore {
     }
 
     pub fn export_csv_to_path(&self, out_path: &Path) -> Result<(), String> {
+        // Group days by billing cycle so progressive EVN tiers use each cycle's true effective rate
+        // and daily Cost_VND rows sum consistently to each billing cycle's bill.
+        let mut cycle_kwh_map: HashMap<String, f64> = HashMap::new();
+        for (date, d) in &self.days {
+            if let Ok(nd) = NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+                let cycle = get_billing_cycle_for_date(nd, self.settings.billing_start_day);
+                *cycle_kwh_map.entry(cycle.start_date_key).or_insert(0.0) += d.kwh;
+            }
+        }
+        let mut cycle_rate_map: HashMap<String, f64> = HashMap::new();
+        for (ck, total_kwh) in &cycle_kwh_map {
+            let bill = calculate_pc_electricity_cost(*total_kwh, &self.settings);
+            let rate = if *total_kwh > 0.01 {
+                bill.effective_rate_vnd_per_kwh
+            } else {
+                get_marginal_rate_vnd_per_kwh(*total_kwh, &self.settings)
+            };
+            cycle_rate_map.insert(ck.clone(), rate);
+        }
+
         let mut lines = vec![
-            "Date,kWh,Cost_VND,ActiveHours,AvgWatts,PeakWatts,Saved_kWh,Source".to_string(),
+            "Date,kWh,Cost_VND,ActiveHours,AvgWatts,PeakWatts,Saved_kWh,SleepHours,Sleep_kWh,Source"
+                .to_string(),
         ];
         for (date, d) in &self.days {
-            let avg_w = if d.samples > 0 {
-                d.sum_watts / d.samples as f64
-            } else {
-                0.0
-            };
-            let bill = calculate_pc_electricity_cost(d.kwh, &self.settings);
+            let avg_w = active_avg_watts(d.kwh, d.sleep_kwh, d.active_sec).unwrap_or_else(|| {
+                if d.samples > 0 {
+                    d.sum_watts / d.samples as f64
+                } else {
+                    0.0
+                }
+            });
+            let cost_vnd = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .ok()
+                .and_then(|nd| {
+                    let c = get_billing_cycle_for_date(nd, self.settings.billing_start_day);
+                    cycle_rate_map.get(&c.start_date_key).copied()
+                })
+                .map(|rate| kwh_to_vnd(d.kwh, rate))
+                .unwrap_or_else(|| calculate_pc_electricity_cost(d.kwh, &self.settings).total_vnd);
             lines.push(format!(
-                "{},{:.4},{:.0},{:.2},{:.1},{:.1},{:.4},{}",
+                "{},{:.4},{:.0},{:.2},{:.1},{:.1},{:.4},{:.2},{:.4},{}",
                 date,
                 d.kwh,
-                bill.total_vnd,
+                cost_vnd,
                 d.active_sec / 3600.0,
                 avg_w,
                 d.peak_watts,
                 d.saved_kwh.unwrap_or(0.0),
+                d.sleep_sec.unwrap_or(0.0) / 3600.0,
+                d.sleep_kwh.unwrap_or(0.0),
                 d.source.as_deref().unwrap_or("live")
             ));
         }
@@ -1700,10 +2267,12 @@ impl EnergyStore {
         self.baseline_profile = BaselineProfileState::default();
         self.task_manager_sync = None;
         self.backfilled_session_start_ms = 0;
+        self.last_plug_anchor = None;
+        self.last_reconciled_wake_end_ms = 0;
         self.dirty_days.clear();
         let _ = self.conn.execute("DELETE FROM days", []);
         let _ = self.conn.execute(
-            "DELETE FROM meta WHERE k IN ('baseline_profile', 'task_manager_sync', 'backfilled_session_start_ms')",
+            "DELETE FROM meta WHERE k IN ('baseline_profile', 'task_manager_sync', 'backfilled_session_start_ms', 'smart_plug_anchor', 'last_reconciled_wake_end_ms')",
             [],
         );
     }
@@ -1760,6 +2329,18 @@ impl EnergyStore {
                 let _ = tx.execute(
                     "INSERT INTO meta (k, v) VALUES ('backfilled_session_start_ms', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                     params![self.backfilled_session_start_ms.to_string()],
+                );
+                if let Some(ref anchor) = self.last_plug_anchor {
+                    if let Ok(s) = serde_json::to_string(anchor) {
+                        let _ = tx.execute(
+                            "INSERT INTO meta (k, v) VALUES ('smart_plug_anchor', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                            params![s],
+                        );
+                    }
+                }
+                let _ = tx.execute(
+                    "INSERT INTO meta (k, v) VALUES ('last_reconciled_wake_end_ms', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    params![self.last_reconciled_wake_end_ms.to_string()],
                 );
             }
             let _ = tx.commit();
@@ -2079,6 +2660,7 @@ mod tests {
             discharge_watts: Some(17.2),
             charge_watts: None,
             system_input_watts: None,
+            remaining_wh: None,
         });
         tick_batt.components = vec![
             HardwareComponent {
@@ -2116,6 +2698,7 @@ mod tests {
             discharge_watts: None,
             charge_watts: Some(18.0),
             system_input_watts: None,
+            remaining_wh: None,
         });
         tick_ac.components[0].watts = 13.2; // 13.2 + 4.8 (eDP) + 18.0 (charge) = 36.0W DC
         let snap_ac = store.record_tick(&tick_ac, None);
@@ -2170,6 +2753,252 @@ mod tests {
             store.enterprise_device_token().as_deref(),
             Some("wp_dev_secret_token")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn record_tick_rejects_nvml_megawatt_spike_and_keeps_category_sum_equal_wall_watts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wattpulse-spike-guard-test-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut store = EnergyStore::open(&tmp).unwrap();
+
+        let mut tick = RawSensorTick::default();
+        tick.ts = 1_766_800_000_000;
+        tick.cpu_watts = 30.0;
+        tick.gpu_watts = 1_422_000.0; // Corrupted NVML counter glitch
+        tick.components = vec![
+            HardwareComponent {
+                id: "cpu-0".into(),
+                name: "CPU".into(),
+                category: "compute".into(),
+                sub_type: "cpu".into(),
+                watts: 30.0,
+                ..Default::default()
+            },
+            HardwareComponent {
+                id: "gpu-0".into(),
+                name: "GPU".into(),
+                category: "compute".into(),
+                sub_type: "gpu".into(),
+                watts: 1_422_000.0,
+                ..Default::default()
+            },
+            HardwareComponent {
+                id: "display-0".into(),
+                name: "Monitor".into(),
+                category: "display".into(),
+                sub_type: "monitor".into(),
+                connection_type: "DisplayPort (AC)".into(),
+                watts: 48.0,
+                ..Default::default()
+            },
+            HardwareComponent {
+                id: "bt-mouse".into(),
+                name: "Bluetooth Mouse".into(),
+                category: "peripheral".into(),
+                sub_type: "mouse".into(),
+                connection_type: "Bluetooth".into(),
+                watts: 2.5,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Normal tick: megawatt GPU glitch discarded, Bluetooth peripheral excluded from AC wall categories
+        let snap = store.record_tick_with_options(&tick, None, false);
+        assert!(snap.wall_watts < 150.0, "spike leaked into wall_watts: {}", snap.wall_watts);
+        assert_eq!(snap.gpu_watts, 0.0);
+        assert_eq!(snap.category_watts.peripheral, 0.0);
+        let cat_sum = snap.category_watts.compute
+            + snap.category_watts.display
+            + snap.category_watts.peripheral
+            + snap.category_watts.system;
+        assert!((cat_sum - snap.wall_watts).abs() < 0.5, "cat_sum={cat_sum} != wall={}", snap.wall_watts);
+
+        // 2. Monitor-off by saver drops external monitor to <= 0.5 W standby
+        tick.ts += 1500;
+        let snap_off = store.record_tick_with_options(&tick, None, true);
+        assert!(snap_off.display_watts <= 0.5, "expected standby display <= 0.5W, got {}", snap_off.display_watts);
+        assert!(snap_off.wall_watts < snap.wall_watts - 40.0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apply_srum_records_caps_foreground_seconds_and_splits_energy_pools_cleanly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wattpulse-srum-cap-test-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut store = EnergyStore::open(&tmp).unwrap();
+
+        // Simulate 400 E3 rows in 1 day without FaceTime (previously summed to 400 * 300s = 120,000s > 24h!)
+        let mut records = Vec::new();
+        for i in 0..400u32 {
+            records.push(crate::srum::SrumAppHourRecord {
+                date: "2026-12-20".into(),
+                hour: i % 24,
+                app_key: "windows-system".into(),
+                name: "Windows System".into(),
+                exe_name: "System".into(),
+                energy_kwh: 0.0005,
+                cpu_energy_kwh: 0.0004,
+                active_sec: 300.0,
+                is_foreground: true,
+                category: Some("system".into()),
+            });
+        }
+        // Plus one app without energy_mj in the same day to test dimensional pool split
+        records.push(crate::srum::SrumAppHourRecord {
+            date: "2026-12-20".into(),
+            hour: 10,
+            app_key: "chrome".into(),
+            name: "Google Chrome".into(),
+            exe_name: "chrome.exe".into(),
+            energy_kwh: 0.0,
+            cpu_energy_kwh: 0.0,
+            active_sec: 1200.0,
+            is_foreground: true,
+            category: Some("browser".into()),
+        });
+
+        let parsed = SrumParseResult {
+            records,
+            row_count: 401,
+            has_energy_mj: true,
+        };
+        store.apply_srum_records(&parsed, 120.0);
+
+        let day = store.days.get("2026-12-20").unwrap();
+        let sys = day.apps.get("windows-system").unwrap();
+        assert!(
+            sys.foreground_sec <= 86_400.0,
+            "foreground_sec exceeded 24h: {}",
+            sys.foreground_sec
+        );
+        assert_eq!(sys.gpu_kwh, 0.0);
+        assert_eq!(sys.samples, 0);
+        for hb in &day.hours {
+            if let Some(ref map) = hb.apps {
+                if let Some(ha) = map.get("windows-system") {
+                    assert!(ha.foreground_sec <= 3600.0, "hour fg exceeded 3600s: {}", ha.foreground_sec);
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sleep_backfill_and_smart_plug_wake_reconciliation_are_idempotent_and_isolated() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wattpulse-sleep-e2e-test-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut store = EnergyStore::open(&tmp).unwrap();
+
+        // Build a synthetic 2h S3 AC sleep interval spanning 02:00..04:00 local time
+        let day_date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let start_dt = Local
+            .from_local_datetime(&day_date.and_hms_opt(2, 0, 0).unwrap())
+            .earliest()
+            .unwrap();
+        let end_dt = Local
+            .from_local_datetime(&day_date.and_hms_opt(4, 0, 0).unwrap())
+            .earliest()
+            .unwrap();
+
+        let mut s3_hours = vec![0.0; 24];
+        s3_hours[2] = 3600.0;
+        s3_hours[3] = 3600.0;
+        let payload = WindowsBackfillPayload {
+            generated_at: end_dt.timestamp_millis(),
+            session_count: 1,
+            sleep_session_count: 1,
+            days: vec![crate::srum::WindowsBackfillDay {
+                date: "2026-12-22".into(),
+                hour_active_sec: vec![0.0; 24],
+                hour_sleep_s3_ac_sec: s3_hours,
+                hour_sleep_s0ix_ac_sec: vec![0.0; 24],
+                hour_sleep_batt_sec: vec![0.0; 24],
+            }],
+            sleep_intervals: vec![crate::srum::WindowsSleepInterval {
+                start_ms: start_dt.timestamp_millis(),
+                end_ms: end_dt.timestamp_millis(),
+                state: SleepState::S3,
+                ac_online: true,
+            }],
+            app_icons: HashMap::new(),
+        };
+
+        let cat = CategoryWatts::default();
+        // Desktop default: 3.5 W PC + 1 monitor * 0.5 W = 4.0 W -> 2h = 0.008 kWh
+        store.apply_windows_backfill(&payload, 100.0, &cat);
+        let d1 = store.days.get("2026-12-22").unwrap();
+        assert!((d1.sleep_sec.unwrap() - 7200.0).abs() < 1e-6);
+        assert!((d1.sleep_kwh.unwrap() - 0.008).abs() < 1e-9);
+        assert!((d1.kwh - 0.008).abs() < 1e-9);
+        assert_eq!(d1.active_sec, 0.0);
+        assert_eq!(d1.category_kwh.compute, 0.0);
+        assert!((d1.category_kwh.display + d1.category_kwh.system - 0.008).abs() < 1e-12);
+
+        // Re-applying identical backfill must be strictly idempotent (zero double count!)
+        store.apply_windows_backfill(&payload, 100.0, &cat);
+        let d2 = store.days.get("2026-12-22").unwrap();
+        assert!((d2.kwh - 0.008).abs() < 1e-9);
+
+        // Now reconcile with a Smart Plug lifetime counter measuring 0.010 kWh over the same 2h (5.0 W total -> 4.5 W PC)
+        let anchor = SmartPlugAnchor {
+            ts_ms: start_dt.timestamp_millis(),
+            energy_kwh: 50.0,
+            counter_kind: "lifetime".into(),
+            month_energy_kwh: None,
+            local_date: "2026-12-22".into(),
+            local_month: "2026-12".into(),
+        };
+        let post_plug = SmartPlugLiveStatus {
+            enabled: true,
+            connected: true,
+            provider_label: "Shelly LAN".into(),
+            wall_watts: Some(120.0),
+            energy_kwh: Some(50.010),
+            energy_counter_kind: Some("lifetime".into()),
+            last_updated_ts: Some(end_dt.timestamp_millis()),
+            ..Default::default()
+        };
+        let updated_settings = store.reconcile_wake_gap(
+            &payload,
+            100.0,
+            &cat,
+            Some(anchor.clone()),
+            Some(&post_plug),
+            true,
+            true,
+            None,
+            None,
+        );
+        assert!(updated_settings);
+        assert_eq!(store.settings().sleep_tracking.calibrated_pc_sleep_watts, Some(4.5));
+        let d3 = store.days.get("2026-12-22").unwrap();
+        assert!((d3.sleep_kwh.unwrap() - 0.010).abs() < 1e-9);
+        assert!((d3.kwh - 0.010).abs() < 1e-9);
+
+        // Calling reconcile_wake_gap again for the same interval must be a no-op
+        let updated_again = store.reconcile_wake_gap(
+            &payload,
+            100.0,
+            &cat,
+            Some(anchor),
+            Some(&post_plug),
+            true,
+            true,
+            None,
+            None,
+        );
+        assert!(!updated_again);
+        assert!((store.days.get("2026-12-22").unwrap().kwh - 0.010).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -140,6 +140,14 @@ pub fn ctl_sleep() -> bool {
         .unwrap_or(false)
 }
 
+pub fn ctl_shutdown_nonforced() -> bool {
+    Command::new("osascript")
+        .args(["-e", "tell app \"System Events\" to shut down"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 // ============================================================================
 // macOS Hardware Readers (ioreg, sysctl, vm_stat, ps, lsappinfo)
 // ============================================================================
@@ -250,6 +258,7 @@ fn read_macos_battery_telemetry() -> Option<BatteryTelemetry> {
         discharge_watts,
         charge_watts,
         system_input_watts,
+        remaining_wh: None,
     })
 }
 
@@ -570,18 +579,40 @@ impl TelemetryCollector {
             components.push(d.clone());
         }
 
-        // Attribute watts to sampled apps
+        // Attribute watts to sampled apps (using idle-equiv floor so idle apps don't absorb 100% CPU/GPU)
         let mut final_apps = apps;
-        let sum_cpu: f64 = final_apps.iter().map(|a| a.cpu_pct).sum::<f64>().max(1.0);
+        const CPU_IDLE_EQUIV_PCT: f64 = 10.0;
+        let sum_cpu: f64 = final_apps.iter().map(|a| a.cpu_pct).sum::<f64>();
+        let cpu_denom = (sum_cpu + CPU_IDLE_EQUIV_PCT).max(1.0);
         let ram_total_mb = ram_total_gb * 1024.0;
-        for app in &mut final_apps {
-            let share = (app.cpu_pct / sum_cpu).clamp(0.0, 1.0);
-            let app_cpu_w = cpu_w * share;
-            let app_gpu_w = if app.is_foreground { gpu_w * 0.6 } else { gpu_w * 0.4 * share };
+        let active_gpu_weights: Vec<f64> = final_apps
+            .iter()
+            .map(|a| {
+                let cpu_share = (a.cpu_pct / cpu_denom).clamp(0.0, 1.0);
+                if gpu_w > 1.0 && (a.cpu_pct >= 0.5 || a.is_foreground) {
+                    if a.is_foreground {
+                        0.55 + 0.45 * cpu_share
+                    } else {
+                        0.45 * cpu_share
+                    }
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let gpu_weight_sum: f64 = active_gpu_weights.iter().sum::<f64>().max(1.0);
+        for (app, gpu_weight) in final_apps.iter_mut().zip(active_gpu_weights.into_iter()) {
+            let share = (app.cpu_pct / cpu_denom).clamp(0.0, 1.0);
             let app_ram_w = ram_w * (app.ram_mb / ram_total_mb.max(1024.0)).clamp(0.0, 1.0);
+            let app_cpu_w = cpu_w * share + app_ram_w;
+            let app_gpu_w = if sum_cpu >= 0.5 && gpu_weight > 0.0 {
+                gpu_w * (gpu_weight / gpu_weight_sum).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             app.cpu_watts = round1(app_cpu_w);
             app.gpu_watts = round1(app_gpu_w);
-            app.watts = round1(app_cpu_w + app_gpu_w + app_ram_w);
+            app.watts = round1(app.cpu_watts + app.gpu_watts);
         }
         final_apps.sort_by(|a, b| b.watts.partial_cmp(&a.watts).unwrap_or(std::cmp::Ordering::Equal));
         final_apps.truncate(24);
@@ -614,6 +645,12 @@ impl TelemetryCollector {
             current_refresh_hz: 60,
             supported_refresh_rates: vec![60],
             battery,
+            display_off_confirmed: false,
+            presentation_mode_active: false,
+            media_activity: Vec::new(),
+            sleep_to_shutdown_capability: Some(
+                crate::media_activity::probe_sleep_to_shutdown_capability(),
+            ),
             components,
             apps: final_apps,
         }

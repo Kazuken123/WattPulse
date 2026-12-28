@@ -92,6 +92,30 @@ pub struct AppLiveMetric {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct SleepTrackingSettings {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_pc_sleep_watts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibrated_pc_sleep_watts: Option<f64>,
+    pub external_monitor_standby_watts: f64,
+    pub other_strip_watts: f64,
+}
+
+impl Default for SleepTrackingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            custom_pc_sleep_watts: None,
+            calibrated_pc_sleep_watts: None,
+            external_monitor_standby_watts: 0.5,
+            other_strip_watts: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SmartPlugSettings {
     pub enabled: bool,
     pub provider: String, // shelly | tapo | generic-http
@@ -104,6 +128,8 @@ pub struct SmartPlugSettings {
     pub password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json_power_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_energy_path: Option<String>,
     pub poll_interval_sec: u32,
 }
 
@@ -117,6 +143,7 @@ impl Default for SmartPlugSettings {
             username: Some(String::new()),
             password: Some(String::new()),
             json_power_path: Some("apower".into()),
+            json_energy_path: None,
             poll_interval_sec: 2,
         }
     }
@@ -135,6 +162,12 @@ pub struct SmartPlugLiveStatus {
     pub current_a: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub residual_watts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energy_kwh: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energy_counter_kind: Option<String>, // "lifetime" | "daily"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month_energy_kwh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_updated_ts: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +237,271 @@ pub fn default_protected_apps() -> Vec<String> {
     .collect()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StageProfileConfig {
+    pub monitor_off_enabled: bool,
+    pub monitor_off_min: u32,
+    pub sleep_enabled: bool,
+    pub sleep_after_min: u32,
+    pub shutdown_enabled: bool,
+    pub shutdown_after_min: u32,
+}
+
+impl Default for StageProfileConfig {
+    fn default() -> Self {
+        Self {
+            monitor_off_enabled: true,
+            monitor_off_min: 15,
+            sleep_enabled: false,
+            sleep_after_min: 20,
+            shutdown_enabled: false,
+            shutdown_after_min: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdleProfileSet {
+    pub default: StageProfileConfig,
+    pub game: StageProfileConfig,
+    pub render: StageProfileConfig,
+    pub ai: StageProfileConfig,
+}
+
+impl Default for IdleProfileSet {
+    fn default() -> Self {
+        Self {
+            default: StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 15,
+                sleep_enabled: false,
+                sleep_after_min: 20,
+                shutdown_enabled: false,
+                shutdown_after_min: 30,
+            },
+            game: StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 10,
+                sleep_enabled: false,
+                sleep_after_min: 30,
+                shutdown_enabled: false,
+                shutdown_after_min: 45,
+            },
+            render: StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 10,
+                sleep_enabled: false,
+                sleep_after_min: 30,
+                shutdown_enabled: false,
+                shutdown_after_min: 60,
+            },
+            ai: StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 10,
+                sleep_enabled: false,
+                sleep_after_min: 30,
+                shutdown_enabled: false,
+                shutdown_after_min: 60,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeepAwakeAppRule {
+    pub app_key: String,
+    pub name: String,
+    pub exe_hint: String,
+    pub enabled: bool,
+    pub allow_audio: bool,
+    pub allow_video: bool,
+    pub allow_presentation: bool,
+}
+
+impl Default for KeepAwakeAppRule {
+    fn default() -> Self {
+        Self {
+            app_key: String::new(),
+            name: String::new(),
+            exe_hint: String::new(),
+            enabled: true,
+            allow_audio: true,
+            allow_video: true,
+            allow_presentation: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeepAwakeSchedule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub start_time: String, // "HH:mm"
+    pub end_time: String,   // "HH:mm"
+    pub days_of_week: Vec<u8>, // 1=Mon..7=Sun
+}
+
+impl Default for KeepAwakeSchedule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            start_time: "19:00".into(),
+            end_time: "21:30".into(),
+            days_of_week: vec![1, 2, 3, 4, 5, 6, 7],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppStageOverride {
+    pub app_key: String,
+    pub name: String,
+    pub enabled: bool,
+    pub profile: StageProfileConfig,
+}
+
+impl Default for AppStageOverride {
+    fn default() -> Self {
+        Self {
+            app_key: String::new(),
+            name: String::new(),
+            enabled: true,
+            profile: StageProfileConfig::default(),
+        }
+    }
+}
+
+/// Fixed-struct + Vec idle policy stored cleanly under `PowerAutomationSettings.idlePolicy`
+/// so `db.rs`'s `merge_json` handles nested structs, arrays, and Option nulls without modification.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdleAutomationPolicy {
+    pub enabled: bool,
+    pub use_custom_policy: bool,
+    pub dry_run: bool,
+    pub protect_unsaved_work: bool,
+    pub block_on_ambiguous_workload: bool,
+    pub one_shot_until_ms: Option<i64>,
+    pub one_shot_label: Option<String>,
+    pub keep_awake_apps: Vec<KeepAwakeAppRule>,
+    pub schedules: Vec<KeepAwakeSchedule>,
+    pub profiles: IdleProfileSet,
+    pub app_overrides: Vec<AppStageOverride>,
+    pub unsaved_work_app_keys: Vec<String>,
+}
+
+impl Default for IdleAutomationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            use_custom_policy: false,
+            dry_run: false,
+            protect_unsaved_work: true,
+            block_on_ambiguous_workload: true,
+            one_shot_until_ms: None,
+            one_shot_label: None,
+            keep_awake_apps: Vec::new(),
+            schedules: Vec::new(),
+            profiles: IdleProfileSet::default(),
+            app_overrides: Vec::new(),
+            unsaved_work_app_keys: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppMediaActivitySample {
+    pub app_key: String,
+    pub name: String,
+    pub audio_active: bool,
+    pub audio_peak: f32,
+    pub audio_muted: bool,
+    pub gsmtc_playing: bool,
+    pub gsmtc_is_video: bool,
+    pub window_visible: bool,
+    pub is_presentation_window: bool,
+    pub video_decode_pct: f64,
+    pub video_decode_attributed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdleBlockerItem {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_key: Option<String>,
+    pub label_vi: String,
+    pub detail_vi: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DerivedStageTimeline {
+    pub monitor_off_at_min: Option<u32>,
+    pub sleep_at_min: Option<u32>,
+    pub shutdown_at_min: Option<u32>,
+    pub relative_summary_vi: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PendingPowerCountdown {
+    pub action: String, // sleep | shutdown
+    pub remaining_sec: u64,
+    pub total_sec: u64,
+    pub can_cancel: bool,
+    pub can_snooze: bool,
+    pub command_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SleepToShutdownCapability {
+    pub supported: bool,
+    pub code: String,
+    pub reason_vi: String,
+}
+
+impl Default for SleepToShutdownCapability {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            code: "unsupported_platform".into(),
+            reason_vi: "Chưa kiểm tra khả năng hẹn giờ đánh thức từ Ngủ sang Tắt máy trên thiết bị này.".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdleAutomationLiveStatus {
+    pub active_profile_id: String,
+    pub active_profile_label: String,
+    pub stage: String,
+    pub effective_display_idle_sec: f64,
+    pub next_action: Option<String>,
+    pub seconds_until_next_action: Option<u64>,
+    pub derived_timeline: DerivedStageTimeline,
+    pub display_blockers: Vec<IdleBlockerItem>,
+    pub system_blockers: Vec<IdleBlockerItem>,
+    pub pending_countdown: Option<PendingPowerCountdown>,
+    pub sleep_to_shutdown_capability: SleepToShutdownCapability,
+    pub status_headline_vi: String,
+    pub observed_media_apps: Vec<AppMediaActivitySample>,
+    pub dry_run_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_dry_run_event_vi: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PowerAutomationSettings {
@@ -218,6 +516,8 @@ pub struct PowerAutomationSettings {
     pub auto_monitor_off_enabled: bool,
     pub auto_sleep_in_ultra: bool,
     pub protected_app_keys: Vec<String>,
+    #[serde(default)]
+    pub idle_policy: IdleAutomationPolicy,
 }
 
 impl Default for PowerAutomationSettings {
@@ -234,6 +534,7 @@ impl Default for PowerAutomationSettings {
             auto_monitor_off_enabled: true,
             auto_sleep_in_ultra: false,
             protected_app_keys: default_protected_apps(),
+            idle_policy: IdleAutomationPolicy::default(),
         }
     }
 }
@@ -333,6 +634,8 @@ pub struct AppSettings {
     pub psu_efficiency: f64,
     pub psu_rated_watts: f64,
     pub smart_plug: SmartPlugSettings,
+    #[serde(default)]
+    pub sleep_tracking: SleepTrackingSettings,
     pub theme: String, // dark | light
     pub hud_visible: bool,
     pub hud_expanded: bool,
@@ -364,6 +667,7 @@ impl Default for AppSettings {
             psu_efficiency: 0.9,
             psu_rated_watts: 650.0,
             smart_plug: SmartPlugSettings::default(),
+            sleep_tracking: SleepTrackingSettings::default(),
             theme: "dark".into(),
             hud_visible: true,
             hud_expanded: false,
@@ -514,6 +818,8 @@ pub struct AutomationLiveState {
     pub afk_waste_wh_today: f64,
     pub afk_waste_vnd_today: f64,
     pub recent_logs: Vec<AutomationLogItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_status: Option<IdleAutomationLiveStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -553,6 +859,8 @@ pub struct BatteryTelemetry {
     pub charge_watts: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_input_watts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_wh: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -585,6 +893,11 @@ pub struct RawSensorTick {
     pub supported_refresh_rates: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery: Option<BatteryTelemetry>,
+    pub display_off_confirmed: bool,
+    pub presentation_mode_active: bool,
+    pub media_activity: Vec<AppMediaActivitySample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep_to_shutdown_capability: Option<SleepToShutdownCapability>,
     pub components: Vec<HardwareComponent>,
     pub apps: Vec<AppLiveMetric>,
 }
@@ -619,9 +932,17 @@ pub struct LiveSnapshot {
     pub today_kwh: f64,
     pub today_cost_vnd: f64,
     pub today_active_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today_sleep_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today_sleep_kwh: Option<f64>,
     pub month_kwh: f64,
     pub month_cost_vnd: f64,
     pub month_active_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month_sleep_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month_sleep_kwh: Option<f64>,
     pub billing_cycle_label: String,
     pub current_rate_vnd_per_kwh: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -672,6 +993,10 @@ pub struct HourBucket {
     pub live_sec: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backfilled_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep_kwh: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -715,6 +1040,10 @@ pub struct DayRecord {
     pub saved_app_kwh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_monitor_kwh: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep_kwh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
