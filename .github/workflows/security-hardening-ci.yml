@@ -1,0 +1,110 @@
+name: Security Hardening CI
+
+on:
+  push:
+    branches:
+      - feat/signpath-security-hardening
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend, Math Proofs & Enterprise Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            enterprise/server/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run verify:math
+      - run: npm test
+      - run: npm run build:renderer
+      - name: Enterprise Server Build & Test
+        run: |
+          npm --prefix enterprise/server ci
+          npm --prefix enterprise/server run build
+          npm --prefix enterprise/server test
+
+  rust-and-keyring:
+    name: Rust Tests, Native Keyring & Artifact Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      TAURI_APT_PACKAGES: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev libssl-dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: rust-security-hardening
+          workspaces: './src-tauri -> target'
+
+      - name: Install Linux Tauri & Secret Service dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $TAURI_APT_PACKAGES patchelf dbus-x11 gnome-keyring libsecret-1-0
+
+      - run: npm ci
+      - run: npm run build:renderer
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Run Windows DPAPI integration test
+        if: matrix.os == 'windows-latest'
+        working-directory: src-tauri
+        run: cargo test real_os_credential_store_round_trip_and_delete -- --ignored --nocapture
+
+      - name: Create & test isolated temporary macOS Keychain
+        if: matrix.os == 'macos-latest'
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/wp-ci-test.keychain-db"
+          KEYCHAIN_PW="wp-ci-temp-keychain-pw"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | sed 's/"//g')
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security set-keychain-settings -u "$KEYCHAIN_PATH"
+          cargo test --manifest-path src-tauri/Cargo.toml real_os_credential_store_round_trip_and_delete -- --ignored --nocapture
+
+      - name: Cleanup temporary macOS Keychain
+        if: always() && matrix.os == 'macos-latest'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/wp-ci-test.keychain-db" || true
+
+      - name: Run Linux Secret Service integration test in ephemeral D-Bus session
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          dbus-run-session -- bash -c '
+            eval $(printf "wp-ci-keyring-pw\n" | gnome-keyring-daemon --start --components=secrets --unlock)
+            export GNOME_KEYRING_CONTROL
+            cargo test --manifest-path src-tauri/Cargo.toml real_os_credential_store_round_trip_and_delete -- --ignored --nocapture
+          '
+
+      - name: Build artifact-only bundle (macOS .app / Linux .deb)
+        if: matrix.os != 'windows-latest'
+        run: |
+          printf '%s\n' '{"build":{"beforeBuildCommand":null}}' > tauri.ci.conf.json
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            npx tauri build --bundles app --config tauri.ci.conf.json
+          else
+            npx tauri build --bundles deb --config tauri.ci.conf.json
+          fi
+          rm -f tauri.ci.conf.json

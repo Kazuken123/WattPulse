@@ -719,10 +719,25 @@ impl EnergyStore {
         if trimmed.is_empty() {
             return Err("Token thiết bị trống.".into());
         }
-        let sealed = backend.seal("enterprise_device_token", trimmed)?;
-        self.with_savepoint("wp_set_ent_tok", || {
-            self.write_meta_checked("enterprise_device_token", &sealed)
-        })
+        let prev_ref = self.read_meta("enterprise_device_token");
+        let new_ref = backend.seal("enterprise_device_token", trimmed)?;
+        let res = self.with_savepoint("wp_set_ent_tok", || {
+            self.write_meta_checked("enterprise_device_token", &new_ref)
+        });
+        match res {
+            Ok(()) => {
+                if let Some(old) = prev_ref {
+                    if old != new_ref {
+                        let _ = backend.delete_ref(&old);
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ = backend.delete_ref(&new_ref);
+                Err(err)
+            }
+        }
     }
 
     pub fn clear_enterprise_device_token_checked(&self) -> Result<(), String> {
@@ -733,10 +748,14 @@ impl EnergyStore {
         &self,
         backend: &dyn SecretBackend,
     ) -> Result<(), String> {
+        let prev_ref = self.read_meta("enterprise_device_token");
         self.with_savepoint("wp_clear_ent_tok", || {
-            self.delete_meta_checked("enterprise_device_token")?;
-            backend.delete("enterprise_device_token")
-        })
+            self.delete_meta_checked("enterprise_device_token")
+        })?;
+        if let Some(old) = prev_ref {
+            backend.delete_ref(&old)?;
+        }
+        Ok(())
     }
 
     pub fn enterprise_local_opt_out_checked(&mut self) -> Result<AppSettings, String> {
@@ -748,19 +767,27 @@ impl EnergyStore {
         backend: &dyn SecretBackend,
     ) -> Result<AppSettings, String> {
         let prev_settings = self.settings.clone();
+        let prev_ref = self.read_meta("enterprise_device_token");
         let res = self.with_savepoint_mut("wp_ent_opt_out", |this| {
             this.delete_meta_checked("enterprise_device_token")?;
-            backend.delete("enterprise_device_token")?;
             this.settings.enterprise = crate::types::EnterpriseSettings::default();
             this.settings.enterprise.app_mode = "personal".into();
             this.save_settings_checked()?;
             this.enterprise_generation = this.enterprise_generation.saturating_add(1);
             Ok(this.settings.clone())
         });
-        if res.is_err() {
-            self.settings = prev_settings;
+        match res {
+            Ok(saved) => {
+                if let Some(old) = prev_ref {
+                    backend.delete_ref(&old)?;
+                }
+                Ok(saved)
+            }
+            Err(err) => {
+                self.settings = prev_settings;
+                Err(err)
+            }
         }
-        res
     }
 
     fn read_smart_plug_secret_target(&self) -> Option<(String, String, u16, String, String)> {
@@ -792,19 +819,31 @@ impl EnergyStore {
         if trimmed.is_empty() {
             return Err("Token thiết bị trống.".into());
         }
-        let sealed = backend.seal("enterprise_device_token", trimmed)?;
+        let prev_ref = self.read_meta("enterprise_device_token");
+        let new_ref = backend.seal("enterprise_device_token", trimmed)?;
         let prev_settings = self.settings.clone();
         let res = self.with_savepoint_mut("wp_commit_enroll", |this| {
-            this.write_meta_checked("enterprise_device_token", &sealed)?;
+            this.write_meta_checked("enterprise_device_token", &new_ref)?;
             update_fn(&mut this.settings);
             this.save_settings_checked()?;
             this.enterprise_generation = this.enterprise_generation.saturating_add(1);
             Ok(this.settings.clone())
         });
-        if res.is_err() {
-            self.settings = prev_settings;
+        match res {
+            Ok(saved) => {
+                if let Some(old) = prev_ref {
+                    if old != new_ref {
+                        let _ = backend.delete_ref(&old);
+                    }
+                }
+                Ok(saved)
+            }
+            Err(err) => {
+                self.settings = prev_settings;
+                let _ = backend.delete_ref(&new_ref);
+                Err(err)
+            }
         }
-        res
     }
 
     pub fn set_smart_plug_secret_with_backend(
@@ -816,35 +855,54 @@ impl EnergyStore {
         if trimmed.is_empty() {
             return self.clear_smart_plug_secret_with_backend(backend);
         }
-        let sealed = backend.seal("smart_plug_secret", trimmed)?;
+        let prev_ref = self.read_meta("smart_plug_secret");
+        let new_ref = backend.seal("smart_plug_secret", trimmed)?;
         let target_json = serde_json::to_string(
             &crate::smart_plug::canonical_smart_plug_target(&self.settings.smart_plug),
         )
         .map_err(|e| format!("Serialize smart_plug_secret_target: {e}"))?;
-        self.with_savepoint_mut("wp_set_plug_secret", |this| {
-            this.write_meta_checked("smart_plug_secret", &sealed)?;
+        let res = self.with_savepoint_mut("wp_set_plug_secret", |this| {
+            this.write_meta_checked("smart_plug_secret", &new_ref)?;
             this.write_meta_checked("smart_plug_secret_target", &target_json)?;
             this.settings.smart_plug.password = Some(trimmed.to_string());
             this.legacy_unmigrated_plug_pw = None;
             this.smart_plug_secret_error = None;
             this.save_settings_checked()
-        })
+        });
+        match res {
+            Ok(()) => {
+                if let Some(old) = prev_ref {
+                    if old != new_ref {
+                        let _ = backend.delete_ref(&old);
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ = backend.delete_ref(&new_ref);
+                Err(err)
+            }
+        }
     }
 
     pub fn clear_smart_plug_secret_with_backend(
         &mut self,
         backend: &dyn SecretBackend,
     ) -> Result<(), String> {
+        let prev_ref = self.read_meta("smart_plug_secret");
         self.with_savepoint_mut("wp_clear_plug_secret", |this| {
             this.delete_meta_checked("smart_plug_secret")?;
             this.delete_meta_checked("smart_plug_secret_target")?;
-            backend.delete("smart_plug_secret")?;
             this.settings.smart_plug.username = None;
             this.settings.smart_plug.password = None;
             this.legacy_unmigrated_plug_pw = None;
             this.smart_plug_secret_error = None;
             this.save_settings_checked()
-        })
+        })?;
+        if let Some(old) = prev_ref {
+            backend.delete_ref(&old)?;
+        }
+        Ok(())
     }
 
     /// Migrates legacy plaintext `enterprise_device_token` and `settings.smart_plug.password`
@@ -3446,7 +3504,7 @@ mod tests {
                 let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).map_err(|e| e.to_string())?;
                 String::from_utf8(bytes).map_err(|e| e.to_string())
             }
-            fn delete(&self, _account: &str) -> Result<(), String> {
+            fn delete_ref(&self, _stored_ref: &str) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -3458,8 +3516,8 @@ mod tests {
             fn unseal(&self, _account: &str, _stored: &str) -> Result<String, String> {
                 Err("keyring unavailable".into())
             }
-            fn delete(&self, _account: &str) -> Result<(), String> {
-                Ok(())
+            fn delete_ref(&self, _stored_ref: &str) -> Result<(), String> {
+                Err("keyring unavailable".into())
             }
         }
 
@@ -3542,7 +3600,33 @@ mod tests {
             assert_eq!(restarted.settings.smart_plug.password.as_deref(), Some("bound_pw"));
         }
 
-        // Atomic enrollment rollback if settings write fails
+        // Atomic enrollment rollback if settings write fails: external keyring entry MUST be rolled back too
+        struct MockExternalKeyring(std::sync::Mutex<HashMap<String, String>>);
+        impl SecretBackend for MockExternalKeyring {
+            fn seal(&self, account: &str, plaintext: &str) -> Result<String, String> {
+                let r = crate::secret_store::generate_immutable_ref(account);
+                self.0.lock().unwrap().insert(r.clone(), plaintext.to_string());
+                Ok(r)
+            }
+            fn unseal(&self, account: &str, stored: &str) -> Result<String, String> {
+                let prefix = format!("{} {}:", crate::secret_store::KEYRING_REF_PREFIX, account).replace(' ', "");
+                if !stored.starts_with(&prefix) {
+                    return Err("wrong account".into());
+                }
+                self.0.lock().unwrap().get(stored).cloned().ok_or_else(|| "missing".into())
+            }
+            fn delete_ref(&self, stored_ref: &str) -> Result<(), String> {
+                self.0.lock().unwrap().remove(stored_ref);
+                Ok(())
+            }
+        }
+
+        let ext = MockExternalKeyring(std::sync::Mutex::new(HashMap::new()));
+        restarted
+            .set_enterprise_device_token_with_backend(&ext, "wp_dev_prior_live")
+            .expect("seed prior external token");
+        assert_eq!(ext.0.lock().unwrap().len(), 1);
+
         restarted
             .conn
             .execute_batch(
@@ -3550,12 +3634,18 @@ mod tests {
             )
             .unwrap();
         assert!(restarted
-            .commit_enterprise_enrollment_with_backend(&MockSealBackend, "wp_dev_atomic", |s| {
+            .commit_enterprise_enrollment_with_backend(&ext, "wp_dev_atomic_new", |s| {
                 s.enterprise.app_mode = "enterprise_employee".into();
             })
             .is_err());
         restarted.conn.execute_batch("DROP TRIGGER block_settings_upd;").unwrap();
         assert_ne!(restarted.settings.enterprise.app_mode, "enterprise_employee");
+        // Prior external keyring entry MUST remain intact and orphaned new entry must be deleted!
+        assert_eq!(ext.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            restarted.enterprise_device_token_with_backend(&ext).as_deref(),
+            Some("wp_dev_prior_live")
+        );
 
         // SQLite write error (locked/trigger fail) MUST fail closed & leave old state intact
         restarted
