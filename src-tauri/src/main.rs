@@ -401,9 +401,13 @@ fn build_hud_render_data(
         d.cpu_watts = s.cpu_watts;
         d.cpu_util_pct = s.cpu_util_pct;
         d.cpu_temp_c = s.cpu_temp_c;
+        d.cpu_temp_source = s.cpu_temp_source.unwrap_or(types::CpuTempSource::None);
+        d.cpu_temp_age_ms = s.cpu_temp_age_ms;
         d.gpu_watts = s.gpu_watts;
         d.gpu_util_pct = s.gpu_util_pct;
+        d.gpu_util_source = s.gpu_util_source.unwrap_or(types::GpuUtilSource::Unavailable);
         d.gpu_temp_c = s.gpu_temp_c;
+        d.gpu_temp_source = s.gpu_temp_source.unwrap_or(types::GpuTempSource::None);
         d.ram_used_gb = s.ram_used_gb;
         d.ram_total_gb = s.ram_total_gb;
         d.today_kwh = s.today_kwh;

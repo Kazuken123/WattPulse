@@ -88,4 +88,121 @@ describe('SidebarSensorSummary compute metric blocks', () => {
       snap.categoryWatts.system;
     expect(sumParts).toBeCloseTo(snap.wallWatts, 1);
   });
+
+  it('renders raw legitimate GPU temperature steps with exact rounding and zero smoothing or clamping', () => {
+    const stepOneBefore = buildComputeMetricBlocks(makeSnapshot({ gpuTempC: 81.0 }));
+    const stepOneAfter = buildComputeMetricBlocks(makeSnapshot({ gpuTempC: 67.0 }));
+    expect(stepOneBefore[1].tempText).toBe('81°C');
+    expect(stepOneAfter[1].tempText).toBe('67°C');
+
+    const stepTwoBefore = buildComputeMetricBlocks(makeSnapshot({ gpuTempC: 76.0 }));
+    const stepTwoAfter = buildComputeMetricBlocks(makeSnapshot({ gpuTempC: 64.0 }));
+    expect(stepTwoBefore[1].tempText).toBe('76°C');
+    expect(stepTwoAfter[1].tempText).toBe('64°C');
+  });
+
+  it('marks acpi-zone CPU fallback as muted and explicitly distinguishes it from CPU package temperature', () => {
+    const [cpuBlock] = buildComputeMetricBlocks(
+      makeSnapshot({
+        cpuTempC: 45.6,
+        cpuTempSource: 'acpi-zone',
+      })
+    );
+
+    expect(cpuBlock.tempText).toBe('46°C');
+    expect(cpuBlock.hasTemp).toBe(true);
+    expect(cpuBlock.tempMuted).toBe(true);
+    expect(cpuBlock.tempSourceNote).toBe('ACPI');
+    expect(cpuBlock.tempTitle).toBe('Nhiệt độ vùng ACPI (dự phòng, không phải gói CPU): 46°C');
+    expect(cpuBlock.tempTitle).not.toMatch(/^Nhiệt độ gói CPU:/);
+  });
+
+  it('exposes sample age and mutes stale SHM CPU package temperature while keeping fresh SHM unmuted', () => {
+    const [staleBlock] = buildComputeMetricBlocks(
+      makeSnapshot({
+        cpuTempC: 63.4,
+        cpuTempSource: 'shm-intel-msr',
+        cpuTempAgeMs: 6200,
+      })
+    );
+    expect(staleBlock.tempText).toBe('63°C');
+    expect(staleBlock.tempMuted).toBe(true);
+    expect(staleBlock.tempSourceNote).toBe('6s');
+    expect(staleBlock.tempTitle).toBe('Nhiệt độ gói CPU (mẫu cách đây 6 giây): 63°C');
+
+    const [freshBlock] = buildComputeMetricBlocks(
+      makeSnapshot({
+        cpuTempC: 63.4,
+        cpuTempSource: 'shm-intel-msr',
+        cpuTempAgeMs: 850,
+      })
+    );
+    expect(freshBlock.tempText).toBe('63°C');
+    expect(freshBlock.tempMuted).toBe(false);
+    expect(freshBlock.tempSourceNote).toBeUndefined();
+    expect(freshBlock.tempTitle).toBe('Nhiệt độ gói CPU: 63°C');
+    const [amdBoundaryStale] = buildComputeMetricBlocks(
+      makeSnapshot({
+        cpuTempC: 58.0,
+        cpuTempSource: 'shm-amd-smn',
+        cpuTempAgeMs: 4000,
+      })
+    );
+    expect(amdBoundaryStale.tempMuted).toBe(true);
+    expect(amdBoundaryStale.tempSourceNote).toBe('4s');
+    expect(amdBoundaryStale.tempTitle).toBe('Nhiệt độ gói CPU (mẫu cách đây 4 giây): 58°C');
+  });
+
+  it('preserves NVML GPU temperature provenance under partial power failure and renders unavailable GPU load as em-dash', () => {
+    const [, gpuPartialPowerUnavailableUtil] = buildComputeMetricBlocks(
+      makeSnapshot({
+        gpuSensorReal: false,
+        gpuTempC: 66.6,
+        gpuTempSource: 'nvml',
+        gpuUtilPct: 0,
+        gpuUtilSource: 'unavailable',
+      })
+    );
+    expect(gpuPartialPowerUnavailableUtil.tempText).toBe('67°C');
+    expect(gpuPartialPowerUnavailableUtil.hasTemp).toBe(true);
+    expect(gpuPartialPowerUnavailableUtil.tempTitle).toBe('Nhiệt độ GPU (NVML): 67°C');
+    expect(gpuPartialPowerUnavailableUtil.loadText).toBe('—');
+
+    const [, gpuIdleNvml] = buildComputeMetricBlocks(
+      makeSnapshot({
+        gpuSensorReal: false,
+        gpuTempC: 44.2,
+        gpuTempSource: 'nvml',
+        gpuUtilPct: 0,
+        gpuUtilSource: 'nvml',
+      })
+    );
+    expect(gpuIdleNvml.tempText).toBe('44°C');
+    expect(gpuIdleNvml.tempTitle).toBe('Nhiệt độ GPU (NVML): 44°C');
+    expect(gpuIdleNvml.loadText).toBe('0%');
+
+    const [, gpuDrmHwmon] = buildComputeMetricBlocks(
+      makeSnapshot({
+        gpuTempC: 51.4,
+        gpuTempSource: 'hwmon',
+        gpuUtilPct: 0,
+        gpuUtilSource: 'drm',
+      })
+    );
+    expect(gpuDrmHwmon.tempText).toBe('51°C');
+    expect(gpuDrmHwmon.tempTitle).toBe('Nhiệt độ GPU (hwmon): 51°C');
+    expect(gpuDrmHwmon.loadText).toBe('0%');
+
+    const [, gpuPdhMatched] = buildComputeMetricBlocks(
+      makeSnapshot({
+        gpuTempC: 0,
+        gpuTempSource: 'none',
+        gpuUtilPct: 44.2,
+        gpuUtilSource: 'pdh-matched',
+      })
+    );
+    expect(gpuPdhMatched.tempText).toBe('—');
+    expect(gpuPdhMatched.hasTemp).toBe(false);
+    expect(gpuPdhMatched.loadText).toBe('44%');
+  });
 });

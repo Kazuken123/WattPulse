@@ -4,6 +4,18 @@ export type AppCategoryId = 'game' | 'browser' | 'creative' | 'dev' | 'media' | 
 
 export type TelemetrySource = 'sensor' | 'usb-spec' | 'estimated' | 'custom';
 
+export type CpuTempSource =
+  | 'intel-msr'
+  | 'amd-smn'
+  | 'shm-intel-msr'
+  | 'shm-amd-smn'
+  | 'acpi-zone'
+  | 'hwmon'
+  | 'none';
+
+export type GpuTempSource = 'nvml' | 'hwmon' | 'none';
+export type GpuUtilSource = 'nvml' | 'pdh-matched' | 'drm' | 'unavailable';
+
 export interface HardwareComponent {
   id: string;
   name: string;
@@ -438,10 +450,14 @@ export interface RawSensorTick {
   cpuSensorReal: boolean;
   cpuUtilPct: number;
   cpuTempC?: number;
+  cpuTempSource?: CpuTempSource;
+  cpuTempAgeMs?: number;
   gpuWatts: number;
   gpuSensorReal: boolean;
   gpuUtilPct: number;
+  gpuUtilSource?: GpuUtilSource;
   gpuTempC: number;
+  gpuTempSource?: GpuTempSource;
   ramWatts: number;
   ramUsedGb: number;
   ramTotalGb: number;
@@ -492,10 +508,14 @@ export interface LiveSnapshot {
   cpuSensorReal: boolean;
   cpuUtilPct: number;
   cpuTempC?: number;
+  cpuTempSource?: CpuTempSource;
+  cpuTempAgeMs?: number;
   gpuWatts: number;
   gpuSensorReal: boolean;
   gpuUtilPct: number;
+  gpuUtilSource?: GpuUtilSource;
   gpuTempC: number;
+  gpuTempSource?: GpuTempSource;
   ramUsedGb: number;
   ramTotalGb: number;
   diskPct: number;

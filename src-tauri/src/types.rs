@@ -863,6 +863,47 @@ pub struct BatteryTelemetry {
     pub remaining_wh: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CpuTempSource {
+    IntelMsr,
+    AmdSmn,
+    ShmIntelMsr,
+    ShmAmdSmn,
+    AcpiZone,
+    Hwmon,
+    #[default]
+    None,
+}
+
+impl CpuTempSource {
+    pub fn is_package(self) -> bool {
+        matches!(
+            self,
+            Self::IntelMsr | Self::AmdSmn | Self::ShmIntelMsr | Self::ShmAmdSmn | Self::Hwmon
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuTempSource {
+    Nvml,
+    Hwmon,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuUtilSource {
+    Nvml,
+    PdhMatched,
+    Drm,
+    #[default]
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RawSensorTick {
@@ -871,12 +912,20 @@ pub struct RawSensorTick {
     pub cpu_sensor_real: bool,
     pub cpu_util_pct: f64,
     pub cpu_temp_c: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_source: Option<CpuTempSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_age_ms: Option<i64>,
     pub gpu_watts: f64,
     pub gpu_sensor_real: bool,
     pub gpu_util_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_source: Option<GpuUtilSource>,
     pub gpu_video_encode_pct: f64,
     pub gpu_video_decode_pct: f64,
     pub gpu_temp_c: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_source: Option<GpuTempSource>,
     pub ram_watts: f64,
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
@@ -917,10 +966,18 @@ pub struct LiveSnapshot {
     pub cpu_sensor_real: bool,
     pub cpu_util_pct: f64,
     pub cpu_temp_c: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_source: Option<CpuTempSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_age_ms: Option<i64>,
     pub gpu_watts: f64,
     pub gpu_sensor_real: bool,
     pub gpu_util_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_source: Option<GpuUtilSource>,
     pub gpu_temp_c: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_source: Option<GpuTempSource>,
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
     pub disk_pct: f64,
@@ -1087,4 +1144,49 @@ pub struct InitialStatePayload {
     pub settings: AppSettings,
     pub snapshot: Option<LiveSnapshot>,
     pub history: HistoryPayload,
+}
+
+#[cfg(test)]
+mod provenance_serde_tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_source_enums_match_typescript_kebab_case_contract() {
+        let cpu_cases = [
+            (CpuTempSource::IntelMsr, "\"intel-msr\"", true),
+            (CpuTempSource::AmdSmn, "\"amd-smn\"", true),
+            (CpuTempSource::ShmIntelMsr, "\"shm-intel-msr\"", true),
+            (CpuTempSource::ShmAmdSmn, "\"shm-amd-smn\"", true),
+            (CpuTempSource::AcpiZone, "\"acpi-zone\"", false),
+            (CpuTempSource::Hwmon, "\"hwmon\"", true),
+            (CpuTempSource::None, "\"none\"", false),
+        ];
+        for (variant, expected_json, is_pkg) in cpu_cases {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(serde_json::from_str::<CpuTempSource>(expected_json).unwrap(), variant);
+            assert_eq!(variant.is_package(), is_pkg);
+        }
+
+        let gpu_temp_cases = [
+            (GpuTempSource::Nvml, "\"nvml\""),
+            (GpuTempSource::Hwmon, "\"hwmon\""),
+            (GpuTempSource::None, "\"none\""),
+        ];
+        for (variant, expected_json) in gpu_temp_cases {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(serde_json::from_str::<GpuTempSource>(expected_json).unwrap(), variant);
+        }
+
+        let gpu_util_cases = [
+            (GpuUtilSource::Nvml, "\"nvml\""),
+            (GpuUtilSource::PdhMatched, "\"pdh-matched\""),
+            (GpuUtilSource::Drm, "\"drm\""),
+            (GpuUtilSource::Unavailable, "\"unavailable\""),
+        ];
+        for (variant, expected_json) in gpu_util_cases {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(serde_json::from_str::<GpuUtilSource>(expected_json).unwrap(), variant);
+        }
+        assert_eq!(GpuUtilSource::default(), GpuUtilSource::Unavailable);
+    }
 }

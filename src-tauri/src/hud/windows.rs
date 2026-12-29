@@ -34,6 +34,7 @@ use super::scene::{
     HudBannerNotice, HudSceneKind,
 };
 use super::{HudEvent, HudRenderData};
+use crate::types::{CpuTempSource, GpuTempSource, GpuUtilSource};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -1553,6 +1554,117 @@ unsafe fn render_compact_body(
     draw_text(g, &value, font, pal.green, rect(left, y3, width, 18.0), true);
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct WorkloadTileMetric {
+    label: &'static str,
+    util_text: String,
+    meter_ratio: f32,
+    temp_text: String,
+    temp_color: u32,
+}
+
+const HUD_SHM_AGING_MS: i64 = crate::thermal::SHM_WARN_AGE_MS;
+
+fn format_hud_temp_display(
+    temp_c: f64,
+    is_cpu: bool,
+    cpu_temp_source: CpuTempSource,
+    cpu_temp_age_ms: Option<i64>,
+    _gpu_temp_source: GpuTempSource,
+    tile_width: f32,
+    light: bool,
+    muted_color: u32,
+) -> (String, u32) {
+    if !temp_c.is_finite() || temp_c <= 1.0 {
+        return ("—".into(), thermal_color_argb(0.0, light));
+    }
+    if is_cpu {
+        if cpu_temp_source == CpuTempSource::AcpiZone {
+            // Require tile_width >= 132 DIP so the temp rect (tile_width - 54 >= 78 DIP)
+            // fits "ACPI 100°C" without ellipsis truncation.
+            let text = if tile_width >= 132.0 {
+                format!("ACPI {:.0}°C", temp_c)
+            } else {
+                format!("~{:.0}°C", temp_c)
+            };
+            return (text, muted_color);
+        }
+        if matches!(
+            cpu_temp_source,
+            CpuTempSource::ShmIntelMsr | CpuTempSource::ShmAmdSmn
+        ) && cpu_temp_age_ms
+            .map(|age| age >= HUD_SHM_AGING_MS)
+            .unwrap_or(false)
+        {
+            return (format!("{:.0}°C", temp_c), muted_color);
+        }
+    }
+    (format!("{:.0}°C", temp_c), thermal_color_argb(temp_c, light))
+}
+
+fn build_workload_tile_metrics(
+    data: &HudRenderData,
+    tile_width: f32,
+    light: bool,
+    muted_color: u32,
+) -> [WorkloadTileMetric; 2] {
+    let format_util_watts = |util_pct: Option<f64>, watts: f64| -> String {
+        match util_pct {
+            Some(u) if tile_width >= 108.0 => format!("{:.0}% · {}", u, fmt_watts_int_vi(watts)),
+            Some(u) => format!("{:.0}% {}", u, fmt_watts_int_vi(watts).replace(' ', "")),
+            None if tile_width >= 108.0 => format!("— · {}", fmt_watts_int_vi(watts)),
+            None => format!("— {}", fmt_watts_int_vi(watts).replace(' ', "")),
+        }
+    };
+
+    let (cpu_temp_text, cpu_temp_color) = format_hud_temp_display(
+        data.cpu_temp_c,
+        true,
+        data.cpu_temp_source,
+        data.cpu_temp_age_ms,
+        data.gpu_temp_source,
+        tile_width,
+        light,
+        muted_color,
+    );
+    let cpu = WorkloadTileMetric {
+        label: "CPU",
+        util_text: format_util_watts(Some(data.cpu_util_pct), data.cpu_watts),
+        meter_ratio: (data.cpu_util_pct / 100.0) as f32,
+        temp_text: cpu_temp_text,
+        temp_color: cpu_temp_color,
+    };
+
+    let (gpu_temp_text, gpu_temp_color) = format_hud_temp_display(
+        data.gpu_temp_c,
+        false,
+        data.cpu_temp_source,
+        data.cpu_temp_age_ms,
+        data.gpu_temp_source,
+        tile_width,
+        light,
+        muted_color,
+    );
+    let gpu_util_opt = if data.gpu_util_source == GpuUtilSource::Unavailable {
+        None
+    } else {
+        Some(data.gpu_util_pct)
+    };
+    let gpu = WorkloadTileMetric {
+        label: "GPU",
+        util_text: format_util_watts(gpu_util_opt, data.gpu_watts),
+        meter_ratio: gpu_util_opt.map(|u| (u / 100.0) as f32).unwrap_or(0.0),
+        temp_text: gpu_temp_text,
+        temp_color: gpu_temp_color,
+    };
+
+    if data.scene == HudSceneKind::Game {
+        [gpu, cpu]
+    } else {
+        [cpu, gpu]
+    }
+}
+
 unsafe fn render_workload_body(
     g: *mut GpGraphics,
     st: &mut HudWndState,
@@ -1620,34 +1732,26 @@ unsafe fn render_workload_body(
     let tile_y = y + 37.0;
     let tile_h = if game { 54.0 } else { 56.0 };
     let tw = (w - 38.0) / 3.0;
-    let cpu = ("CPU", data.cpu_util_pct, data.cpu_watts, data.cpu_temp_c);
-    let gpu = ("GPU", data.gpu_util_pct, data.gpu_watts, data.gpu_temp_c);
-    let metrics = if game { [gpu, cpu] } else { [cpu, gpu] };
-    for (i, (name, utilization, watts, temp)) in metrics.into_iter().enumerate() {
+    let metrics = build_workload_tile_metrics(data, tw, pal.light, pal.text_sec);
+    for (i, metric) in metrics.into_iter().enumerate() {
         let left = (13.0 + i as f32 * (tw + 6.0)).round();
         let right = (13.0 + i as f32 * (tw + 6.0) + tw).round();
         let width = right - left;
         let color = if i == 0 { pal.accent } else { pal.energy };
         fill_plate(g, rect(left, tile_y, width, tile_h), pal.tile_bg);
         fill_rects(g, &[rect(left + 8.0, tile_y + 12.0, 4.0, 4.0)], color);
-        let temp_text = if temp > 1.0 { format!("{:.0}°C", temp) } else { "—".into() };
-        draw_text(g, name, fonts.badge, pal.text_sec, rect(left + 16.0, tile_y + 5.0, 34.0, 17.0), false);
+        draw_text(g, metric.label, fonts.badge, pal.text_sec, rect(left + 16.0, tile_y + 5.0, 30.0, 17.0), false);
         draw_text(
             g,
-            &temp_text,
+            &metric.temp_text,
             fonts.badge,
-            thermal_color_argb(temp, pal.light),
-            rect(right - 48.0, tile_y + 5.0, 40.0, 17.0),
+            metric.temp_color,
+            rect(left + 46.0, tile_y + 5.0, (right - 8.0) - (left + 46.0), 17.0),
             true,
         );
-        let value = if width >= 108.0 {
-            format!("{:.0}% · {}", utilization, fmt_watts_int_vi(watts))
-        } else {
-            format!("{:.0}% {}", utilization, fmt_watts_int_vi(watts).replace(' ', ""))
-        };
         draw_text(
             g,
-            &value,
+            &metric.util_text,
             fonts.tile_val,
             pal.text_primary,
             rect(left + 8.0, tile_y + 21.0, width - 16.0, 19.0),
@@ -1656,7 +1760,7 @@ unsafe fn render_workload_body(
         draw_meter(
             g,
             rect(left + 8.0, tile_y + tile_h - 11.0, width - 16.0, 4.0),
-            (utilization / 100.0) as f32,
+            metric.meter_ratio,
             color,
             pal.divider,
             false,
@@ -2136,10 +2240,13 @@ mod tests {
                         cat_system: 55.6,
                         cpu_watts: 72.0,
                         cpu_temp_c: 65.0,
+                        cpu_temp_source: CpuTempSource::ShmIntelMsr,
                         cpu_util_pct: 76.0,
                         gpu_watts: 98.0,
                         gpu_temp_c: 71.0,
+                        gpu_temp_source: GpuTempSource::Nvml,
                         gpu_util_pct: 84.0,
+                        gpu_util_source: GpuUtilSource::Nvml,
                         gpu_encode_pct: 54.0,
                         ram_used_gb: 14.5,
                         ram_total_gb: 32.0,
@@ -2287,5 +2394,138 @@ mod tests {
         assert_eq!(fmt_watts_int_vi(999.6), "1 kW");
         assert_eq!(fmt_watts_int_vi(1000.0), "1 kW");
         assert_eq!(fmt_watts_int_vi(1250.0), "1,25 kW");
+    }
+
+    #[test]
+    fn workload_tiles_preserve_order_raw_temp_steps_and_gpu_util_availability() {
+        let muted = 0xFFB6C6D9;
+
+        // Game Mode: GPU first, CPU second; raw round-only temperatures with no smoothing
+        let mut data = HudRenderData {
+            scene: HudSceneKind::Game,
+            cpu_util_pct: 48.0,
+            cpu_watts: 65.0,
+            cpu_temp_c: 81.0,
+            cpu_temp_source: CpuTempSource::ShmIntelMsr,
+            cpu_temp_age_ms: Some(1_200),
+            gpu_util_pct: 0.0,
+            gpu_util_source: GpuUtilSource::Nvml,
+            gpu_watts: 15.0,
+            gpu_temp_c: 75.71,
+            gpu_temp_source: GpuTempSource::Nvml,
+            ..Default::default()
+        };
+        let t1 = build_workload_tile_metrics(&data, 124.0, false, muted);
+        assert_eq!(t1[0].label, "GPU");
+        assert_eq!(t1[1].label, "CPU");
+        assert_eq!(t1[0].util_text, "0% · 15 W");
+        assert_eq!(t1[0].temp_text, "76°C");
+        assert_eq!(t1[1].temp_text, "81°C");
+        assert_eq!(t1[1].temp_color, thermal_color_argb(81.0, false));
+
+        // Raw step drops pass through immediately without EMA or clamping (81->67, 76->64, 61.08->61°C)
+        data.cpu_temp_c = 67.0;
+        data.gpu_temp_c = 64.0;
+        let t2 = build_workload_tile_metrics(&data, 124.0, false, muted);
+        assert_eq!(t2[0].temp_text, "64°C");
+        assert_eq!(t2[1].temp_text, "67°C");
+
+        data.cpu_temp_c = 61.08;
+        let t3 = build_workload_tile_metrics(&data, 124.0, false, muted);
+        assert_eq!(t3[1].temp_text, "61°C");
+
+        // Render Mode: CPU first, GPU second; Unavailable GPU util formats "—" (never "0%")
+        data.scene = HudSceneKind::Render;
+        data.gpu_util_source = GpuUtilSource::Unavailable;
+        data.gpu_watts = 50.0;
+        let t4 = build_workload_tile_metrics(&data, 124.0, false, muted);
+        assert_eq!(t4[0].label, "CPU");
+        assert_eq!(t4[1].label, "GPU");
+        assert_eq!(t4[1].util_text, "— · 50 W");
+        assert_eq!(t4[1].meter_ratio, 0.0);
+
+        // Pre-tick default HudRenderData defaults gpu_util_source to Unavailable (never claiming Nvml 0%)
+        let pre_tick = HudRenderData {
+            scene: HudSceneKind::Game,
+            ..Default::default()
+        };
+        assert_eq!(pre_tick.gpu_util_source, GpuUtilSource::Unavailable);
+        let t5 = build_workload_tile_metrics(&pre_tick, 124.0, false, muted);
+        assert_eq!(t5[0].util_text, "— · 0 W");
+
+        // DRM GPU utilization renders real percentage (including genuine 0% idle), never "—"
+        let drm_idle = HudRenderData {
+            scene: HudSceneKind::Game,
+            gpu_util_pct: 0.0,
+            gpu_util_source: GpuUtilSource::Drm,
+            gpu_watts: 12.0,
+            gpu_temp_c: 45.0,
+            gpu_temp_source: GpuTempSource::Hwmon,
+            ..Default::default()
+        };
+        let t6 = build_workload_tile_metrics(&drm_idle, 124.0, false, muted);
+        assert_eq!(t6[0].util_text, "0% · 12 W");
+        assert_eq!(t6[0].temp_text, "45°C");
+    }
+
+    #[test]
+    fn hud_cpu_temp_distinguishes_acpi_fallback_and_aging_shm() {
+        let muted = 0xFFB6C6D9;
+
+        // ACPI fallback is NEVER rendered as plain package temp; requires >= 132 DIP for "ACPI ..."
+        let (acpi_wide, color_wide) = format_hud_temp_display(
+            48.0,
+            true,
+            CpuTempSource::AcpiZone,
+            None,
+            GpuTempSource::None,
+            132.0,
+            false,
+            muted,
+        );
+        assert_eq!(acpi_wide, "ACPI 48°C");
+        assert_eq!(color_wide, muted);
+
+        // At default 412 DIP HUD width (tw ~124.7 DIP), compact "~48°C" avoids ellipsis truncation
+        let (acpi_default, color_default) = format_hud_temp_display(
+            48.0,
+            true,
+            CpuTempSource::AcpiZone,
+            None,
+            GpuTempSource::None,
+            124.0,
+            false,
+            muted,
+        );
+        assert_eq!(acpi_default, "~48°C");
+        assert_eq!(color_default, muted);
+
+        // Aging SHM (>= 4000ms, aligned with thermal::SHM_WARN_AGE_MS) keeps exact {:.0}°C with muted color
+        let (aging_text, aging_color) = format_hud_temp_display(
+            72.0,
+            true,
+            CpuTempSource::ShmIntelMsr,
+            Some(4_000),
+            GpuTempSource::None,
+            124.0,
+            false,
+            muted,
+        );
+        assert_eq!(aging_text, "72°C");
+        assert_eq!(aging_color, muted);
+
+        // Fresh SHM (< 4000ms, including observed 3360ms EcoQoS delay) uses normal thermal color
+        let (fresh_text, fresh_color) = format_hud_temp_display(
+            72.0,
+            true,
+            CpuTempSource::ShmIntelMsr,
+            Some(3_360),
+            GpuTempSource::None,
+            124.0,
+            false,
+            muted,
+        );
+        assert_eq!(fresh_text, "72°C");
+        assert_eq!(fresh_color, thermal_color_argb(72.0, false));
     }
 }
