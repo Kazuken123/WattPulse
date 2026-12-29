@@ -103,9 +103,17 @@ jobs:
       - name: Run Linux Secret Service integration test in ephemeral D-Bus session
         if: matrix.os == 'ubuntu-22.04'
         run: |
+          XDG_DATA_HOME="$RUNNER_TEMP/wp-ci-xdg"
+          mkdir -p "$XDG_DATA_HOME/keyrings"
+          printf 'Default_keyring\n' > "$XDG_DATA_HOME/keyrings/default"
+          printf '[keyring]\ndisplay-name=Default keyring\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n' > "$XDG_DATA_HOME/keyrings/Default_keyring.keyring"
+          chmod 700 "$XDG_DATA_HOME/keyrings"
+          chmod 600 "$XDG_DATA_HOME/keyrings/Default_keyring.keyring"
+          export XDG_DATA_HOME
           dbus-run-session -- bash -c '
-            eval $(printf "wp-ci-keyring-pw\n" | gnome-keyring-daemon --start --components=secrets --unlock)
+            eval "$(gnome-keyring-daemon --start --components=secrets)"
             export GNOME_KEYRING_CONTROL
+            gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets/aliases/default --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Label
             cargo test --manifest-path src-tauri/Cargo.toml real_os_credential_store_round_trip_and_delete -- --ignored --nocapture
           '
 
