@@ -52,6 +52,7 @@ interface SettingsViewProps {
   onUnenrollEnterprise?: (
     req: EnterpriseUnenrollRequest,
   ) => Promise<{ ok: boolean; error?: string; requiresTotp?: boolean }>;
+  onLocalEnterpriseOptOut?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 const PSU_PRESETS = [
@@ -155,6 +156,7 @@ export function SettingsView({
   onOpenModeSelector,
   onSyncEnterpriseNow,
   onUnenrollEnterprise,
+  onLocalEnterpriseOptOut,
 }: SettingsViewProps) {
   const [resetOpen, setResetOpen] = useState(false);
   const [unenrollOpen, setUnenrollOpen] = useState(false);
@@ -303,11 +305,36 @@ export function SettingsView({
   const cycle = getCurrentBillingCycle(new Date(), settings.billingStartDay);
   const hasTiers = settings.tariffMode !== 'fixed';
   const genericPlug = smartPlug.provider === 'generic-http';
+  const hasPlugCreds = Boolean(
+    smartPlug.username?.trim() || smartPlug.password?.trim() || smartPlug.hasPassword,
+  );
+  const plugHostTrimmed = smartPlug.host.trim();
+  const plugInsecureWithCreds =
+    hasPlugCreds && Boolean(plugHostTrimmed) && !/^https:\/\//i.test(plugHostTrimmed);
   const enterprise = settings.enterprise;
   const isEnterpriseEmployee = enterprise?.appMode === 'enterprise_employee';
+  const enterpriseInsecureHttp = Boolean(
+    enterprise?.serverUrl && /^http:\/\//i.test(enterprise.serverUrl.trim()),
+  );
   const tariffLocked = isEmployeeTariffLocked(enterprise);
   const privacyInfo = describePrivacyTier(enterprise?.policy?.privacyTier);
   const showSmartPlugForm = smartPlug.enabled || plugConfigOpen;
+
+  const handleLocalEnterpriseOptOut = async () => {
+    if (!onLocalEnterpriseOptOut) return;
+    setEntSyncBusy(true);
+    setEntSyncMsg('');
+    try {
+      const res = await onLocalEnterpriseOptOut();
+      setEntSyncMsg(
+        res.ok
+          ? 'Đã ngừng đồng bộ và xóa token Enterprise trên máy này (lịch sử đo được giữ nguyên).'
+          : res.error || 'Không thể xóa cấu hình Enterprise cục bộ.',
+      );
+    } finally {
+      setEntSyncBusy(false);
+    }
+  };
 
   const handleEnterpriseSync = async () => {
     if (!onSyncEnterpriseNow) return;
@@ -692,12 +719,43 @@ export function SettingsView({
                   />
                 </div>
               </div>
+              {plugInsecureWithCreds && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--ui-radius-sm)] border border-[var(--accent-warn)]/40 bg-[var(--bg-subtle)] p-3 text-[12px] text-[var(--accent-warn)]">
+                  <span>
+                    Ổ cắm đang có tài khoản/mật khẩu nhưng địa chỉ chưa dùng <code>https://</code>. WattPulse sẽ không gửi thông tin xác thực qua HTTP; hãy đổi sang <code>https://</code> hoặc xóa mật khẩu để dùng LAN không xác thực.
+                  </span>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => updateSmartPlug({ username: '', password: '' })}
+                  >
+                    Xóa thông tin xác thực
+                  </Button>
+                </div>
+              )}
               <div className="flex flex-wrap items-end justify-between gap-3">
                 <label className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
-                  {genericPlug ? 'Bearer token của Home Assistant (tùy chọn)' : 'Mã xác thực (tùy chọn)'}
-                  <TextInput type="password" autoComplete="off" {...plugField('password')} />
+                  {genericPlug
+                    ? 'Bearer token của Home Assistant (tùy chọn, yêu cầu https://)'
+                    : 'Mã xác thực (tùy chọn, yêu cầu https://)'}
+                  <TextInput
+                    type="password"
+                    autoComplete="off"
+                    placeholder={smartPlug.hasPassword ? 'Đã lưu bảo mật (nhập mới để thay thế)' : undefined}
+                    {...plugField('password')}
+                  />
                 </label>
-                <Button variant="secondary" size="md" leadingIcon="sync" disabled={plugTesting || !smartPlug.host.trim()} onClick={handleTestSmartPlug}>
+                {smartPlug.hasPassword && (
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    disabled={plugTesting}
+                    onClick={() => updateSmartPlug({ username: '', password: '' })}
+                  >
+                    Xóa mật khẩu đã lưu
+                  </Button>
+                )}
+                <Button variant="secondary" size="md" leadingIcon="sync" disabled={plugTesting || !smartPlug.host.trim() || plugInsecureWithCreds} onClick={handleTestSmartPlug}>
                   {plugTesting ? 'Đang kiểm tra…' : 'Kiểm tra kết nối'}
                 </Button>
               </div>
@@ -970,6 +1028,16 @@ export function SettingsView({
               >
                 Rời Doanh nghiệp (Yêu cầu Admin)
               </Button>
+              {onLocalEnterpriseOptOut && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={entSyncBusy}
+                  onClick={handleLocalEnterpriseOptOut}
+                >
+                  Ngừng đồng bộ & xóa cấu hình cục bộ
+                </Button>
+              )}
             </div>
           ) : (
             onOpenModeSelector && (
@@ -1006,6 +1074,14 @@ export function SettingsView({
               {enterprise?.lastSyncError && (
                 <div className="text-[var(--accent-danger)]">{enterprise.lastSyncError}</div>
               )}
+              {enterpriseInsecureHttp && (
+                <div className="text-[var(--accent-warn)]">
+                  Máy chủ Enterprise đang dùng <code>http://</code> cũ nên đồng bộ đã tạm chặn. Hãy cấu hình lại <code>https://</code> hoặc chọn Ngừng đồng bộ &amp; xóa cấu hình cục bộ.
+                </div>
+              )}
+              <div className="text-[var(--text-secondary)]">
+                Nếu bạn ngừng đồng bộ cục bộ, mọi lượt đồng bộ mới sẽ bị chặn ngay lập tức và lịch sử đo trên máy vẫn được giữ nguyên (nếu có một yêu cầu đã kịp gửi lên mạng ngay trước lúc bấm ngừng, phản hồi trả về sẽ bị hủy và không khôi phục kết nối); bản ghi thiết bị đã gửi trước đó trên máy chủ tổ chức vẫn tồn tại cho tới khi quản trị viên gỡ phía server.
+              </div>
             </div>
 
             <div className="rounded-xl bg-[var(--bg-subtle)] p-3.5 space-y-1.5 text-[12px]">

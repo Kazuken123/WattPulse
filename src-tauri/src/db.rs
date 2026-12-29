@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::app_catalog::canonicalize_app_identity;
 use crate::savings::TickSavingsEvaluation;
+use crate::secret_store::{is_sealed_blob, OsSecretBackend, SecretBackend};
 use crate::sleep::{
     active_avg_watts, active_kwh_of, compute_live_tick_encroachment,
     reconcile_hour_bucket_sleep_and_active, reconcile_smart_plug_sleep_gap,
@@ -136,6 +137,9 @@ pub struct EnergyStore {
     dirty_icons: HashMap<String, bool>,
     dirty_meta: bool,
     sent_icon_keys: HashSet<String>,
+    enterprise_generation: u64,
+    smart_plug_secret_error: Option<String>,
+    legacy_unmigrated_plug_pw: Option<String>,
 }
 
 impl EnergyStore {
@@ -191,9 +195,13 @@ impl EnergyStore {
             dirty_icons: HashMap::new(),
             dirty_meta: false,
             sent_icon_keys: HashSet::new(),
+            enterprise_generation: 0,
+            smart_plug_secret_error: None,
+            legacy_unmigrated_plug_pw: None,
         };
 
         store.load_or_migrate()?;
+        let _ = store.migrate_legacy_secrets_with_backend(&OsSecretBackend);
         Ok(store)
     }
 
@@ -204,10 +212,70 @@ impl EnergyStore {
     }
 
     fn write_meta(&self, key: &str, val: &str) {
-        let _ = self.conn.execute(
-            "INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            params![key, val],
-        );
+        let _ = self.write_meta_checked(key, val);
+    }
+
+    fn write_meta_checked(&self, key: &str, val: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![key, val],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("SQLite write_meta({key}) thất bại: {e}"))
+    }
+
+    fn delete_meta_checked(&self, key: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM meta WHERE k = ?1", params![key])
+            .map(|_| ())
+            .map_err(|e| format!("SQLite delete_meta({key}) thất bại: {e}"))
+    }
+
+    fn with_savepoint<T, F>(&self, name: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        self.conn
+            .execute_batch(&format!("SAVEPOINT {name};"))
+            .map_err(|e| format!("SQLite SAVEPOINT {name} thất bại: {e}"))?;
+        match f() {
+            Ok(v) => {
+                self.conn
+                    .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                    .map_err(|e| format!("SQLite RELEASE {name} thất bại: {e}"))?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"));
+                Err(err)
+            }
+        }
+    }
+
+    fn with_savepoint_mut<T, F>(&mut self, name: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Self) -> Result<T, String>,
+    {
+        self.conn
+            .execute_batch(&format!("SAVEPOINT {name};"))
+            .map_err(|e| format!("SQLite SAVEPOINT {name} thất bại: {e}"))?;
+        match f(self) {
+            Ok(v) => {
+                self.conn
+                    .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                    .map_err(|e| format!("SQLite RELEASE {name} thất bại: {e}"))?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"));
+                Err(err)
+            }
+        }
     }
 
     fn load_or_migrate(&mut self) -> Result<(), String> {
@@ -489,9 +557,51 @@ impl EnergyStore {
         }
     }
 
-    pub fn update_settings_from_value(&mut self, mut patch: serde_json::Value) -> AppSettings {
+    pub fn enterprise_generation(&self) -> u64 {
+        self.enterprise_generation
+    }
+
+    pub fn bump_enterprise_generation(&mut self) -> u64 {
+        self.enterprise_generation = self.enterprise_generation.saturating_add(1);
+        self.enterprise_generation
+    }
+
+    pub fn has_smart_plug_secret(&self) -> bool {
+        self.settings
+            .smart_plug
+            .password
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+            || self.legacy_unmigrated_plug_pw.is_some()
+            || self
+                .read_meta("smart_plug_secret")
+                .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    pub fn smart_plug_secret_error(&self) -> Option<&str> {
+        self.smart_plug_secret_error.as_deref()
+    }
+
+    pub fn update_settings_from_value(&mut self, patch: serde_json::Value) -> AppSettings {
+        self.update_settings_from_value_checked(patch)
+            .unwrap_or_else(|_| self.settings.clone())
+    }
+
+    pub fn update_settings_from_value_checked(
+        &mut self,
+        mut patch: serde_json::Value,
+    ) -> Result<AppSettings, String> {
+        self.update_settings_from_value_with_backend(&OsSecretBackend, &mut patch)
+    }
+
+    pub fn update_settings_from_value_with_backend(
+        &mut self,
+        backend: &dyn SecretBackend,
+        patch: &mut serde_json::Value,
+    ) -> Result<AppSettings, String> {
         // Security invariant: generic `update_settings` IPC can NEVER overwrite `enterprise` mode/policy,
         // and cannot tamper with company-managed electricity pricing while locked in Employee mode.
+        let mut plug_password_action: Option<Option<String>> = None;
         if let Some(obj) = patch.as_object_mut() {
             obj.remove("enterprise");
             if self.settings.enterprise.app_mode == "enterprise_employee"
@@ -502,40 +612,361 @@ impl EnergyStore {
                 obj.remove("vatPercent");
                 obj.remove("billingStartDay");
             }
-        }
-
-        if let Ok(mut cur_val) = serde_json::to_value(&self.settings) {
-            merge_json(&mut cur_val, patch);
-            if let Ok(updated) = serde_json::from_value::<AppSettings>(cur_val) {
-                self.settings = updated;
+            if let Some(sp) = obj.get_mut("smartPlug").and_then(|v| v.as_object_mut()) {
+                sp.remove("hasPassword");
+                if let Some(pw_val) = sp.remove("password") {
+                    if let Some(s) = pw_val.as_str() {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            plug_password_action = Some(None);
+                        } else {
+                            plug_password_action = Some(Some(t.to_string()));
+                        }
+                    } else if pw_val.is_null() {
+                        plug_password_action = Some(None);
+                    }
+                }
             }
         }
-        if let Ok(s) = serde_json::to_string(&self.settings) {
-            self.write_meta("settings", &s);
+
+        let prev_settings = self.settings.clone();
+        let prev_err = self.smart_plug_secret_error.clone();
+        let prev_legacy_pw = self.legacy_unmigrated_plug_pw.clone();
+
+        let preserved_pw = self.settings.smart_plug.password.clone();
+        let mut cur_val =
+            serde_json::to_value(&self.settings).map_err(|e| format!("Serialize settings: {e}"))?;
+        merge_json(&mut cur_val, patch.clone());
+        let mut candidate: AppSettings =
+            serde_json::from_value(cur_val).map_err(|e| format!("Invalid settings patch: {e}"))?;
+
+        if plug_password_action.is_none() && self.has_smart_plug_secret() {
+            let candidate_target =
+                crate::smart_plug::canonical_smart_plug_target(&candidate.smart_plug);
+            let bound_target = self
+                .read_smart_plug_secret_target()
+                .unwrap_or_else(|| crate::smart_plug::canonical_smart_plug_target(&prev_settings.smart_plug));
+            if candidate_target != bound_target {
+                return Err(
+                    "Bạn đã thay đổi địa chỉ, cổng, đường dẫn hoặc tài khoản ổ cắm đang lưu mật khẩu. Hãy nhập lại mật khẩu/token cho đích mới hoặc xóa thông tin xác thực trước."
+                        .into(),
+                );
+            }
+            candidate.smart_plug.password = preserved_pw;
+        } else {
+            candidate.smart_plug.password = None;
         }
-        self.settings.clone()
+
+        let res = self.with_savepoint_mut("wp_update_settings", |this| {
+            this.settings = candidate;
+            match plug_password_action {
+                Some(Some(new_pw)) => {
+                    this.set_smart_plug_secret_with_backend(backend, &new_pw)?;
+                }
+                Some(None) => {
+                    this.clear_smart_plug_secret_with_backend(backend)?;
+                }
+                None => {
+                    this.save_settings_checked()?;
+                }
+            }
+            Ok(this.settings.clone())
+        });
+
+        if res.is_err() {
+            // Roll back in-memory state cleanly so failed replacement never reactivates stale secret
+            self.settings = prev_settings;
+            self.smart_plug_secret_error = prev_err;
+            self.legacy_unmigrated_plug_pw = prev_legacy_pw;
+        }
+        res
     }
 
     pub fn enterprise_device_token(&self) -> Option<String> {
-        self.read_meta("enterprise_device_token")
-            .map(|s| s.trim().to_string())
+        self.enterprise_device_token_with_backend(&OsSecretBackend)
+    }
+
+    pub fn enterprise_device_token_with_backend(&self, backend: &dyn SecretBackend) -> Option<String> {
+        let raw = self.read_meta("enterprise_device_token")?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if is_sealed_blob(trimmed) {
+            backend
+                .unseal("enterprise_device_token", trimmed)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            // Legacy plaintext token: migrate to OS secret store on read, or fail closed if keyring fails.
+            let sealed = backend.seal("enterprise_device_token", trimmed).ok()?;
+            self.write_meta_checked("enterprise_device_token", &sealed).ok()?;
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub fn set_enterprise_device_token(&self, token: &str) -> Result<(), String> {
+        self.set_enterprise_device_token_with_backend(&OsSecretBackend, token)
+    }
+
+    pub fn set_enterprise_device_token_with_backend(
+        &self,
+        backend: &dyn SecretBackend,
+        token: &str,
+    ) -> Result<(), String> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err("Token thiết bị trống.".into());
+        }
+        let sealed = backend.seal("enterprise_device_token", trimmed)?;
+        self.with_savepoint("wp_set_ent_tok", || {
+            self.write_meta_checked("enterprise_device_token", &sealed)
+        })
+    }
+
+    pub fn clear_enterprise_device_token_checked(&self) -> Result<(), String> {
+        self.clear_enterprise_device_token_with_backend(&OsSecretBackend)
+    }
+
+    pub fn clear_enterprise_device_token_with_backend(
+        &self,
+        backend: &dyn SecretBackend,
+    ) -> Result<(), String> {
+        self.with_savepoint("wp_clear_ent_tok", || {
+            self.delete_meta_checked("enterprise_device_token")?;
+            backend.delete("enterprise_device_token")
+        })
+    }
+
+    pub fn enterprise_local_opt_out_checked(&mut self) -> Result<AppSettings, String> {
+        self.enterprise_local_opt_out_with_backend(&OsSecretBackend)
+    }
+
+    pub fn enterprise_local_opt_out_with_backend(
+        &mut self,
+        backend: &dyn SecretBackend,
+    ) -> Result<AppSettings, String> {
+        let prev_settings = self.settings.clone();
+        let res = self.with_savepoint_mut("wp_ent_opt_out", |this| {
+            this.delete_meta_checked("enterprise_device_token")?;
+            backend.delete("enterprise_device_token")?;
+            this.settings.enterprise = crate::types::EnterpriseSettings::default();
+            this.settings.enterprise.app_mode = "personal".into();
+            this.save_settings_checked()?;
+            this.enterprise_generation = this.enterprise_generation.saturating_add(1);
+            Ok(this.settings.clone())
+        });
+        if res.is_err() {
+            self.settings = prev_settings;
+        }
+        res
+    }
+
+    fn read_smart_plug_secret_target(&self) -> Option<(String, String, u16, String, String)> {
+        let raw = self.read_meta("smart_plug_secret_target")?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn commit_enterprise_enrollment_checked<F>(
+        &mut self,
+        token: &str,
+        update_fn: F,
+    ) -> Result<AppSettings, String>
+    where
+        F: FnOnce(&mut AppSettings),
+    {
+        self.commit_enterprise_enrollment_with_backend(&OsSecretBackend, token, update_fn)
+    }
+
+    pub fn commit_enterprise_enrollment_with_backend<F>(
+        &mut self,
+        backend: &dyn SecretBackend,
+        token: &str,
+        update_fn: F,
+    ) -> Result<AppSettings, String>
+    where
+        F: FnOnce(&mut AppSettings),
+    {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err("Token thiết bị trống.".into());
+        }
+        let sealed = backend.seal("enterprise_device_token", trimmed)?;
+        let prev_settings = self.settings.clone();
+        let res = self.with_savepoint_mut("wp_commit_enroll", |this| {
+            this.write_meta_checked("enterprise_device_token", &sealed)?;
+            update_fn(&mut this.settings);
+            this.save_settings_checked()?;
+            this.enterprise_generation = this.enterprise_generation.saturating_add(1);
+            Ok(this.settings.clone())
+        });
+        if res.is_err() {
+            self.settings = prev_settings;
+        }
+        res
+    }
+
+    pub fn set_smart_plug_secret_with_backend(
+        &mut self,
+        backend: &dyn SecretBackend,
+        password: &str,
+    ) -> Result<(), String> {
+        let trimmed = password.trim();
+        if trimmed.is_empty() {
+            return self.clear_smart_plug_secret_with_backend(backend);
+        }
+        let sealed = backend.seal("smart_plug_secret", trimmed)?;
+        let target_json = serde_json::to_string(
+            &crate::smart_plug::canonical_smart_plug_target(&self.settings.smart_plug),
+        )
+        .map_err(|e| format!("Serialize smart_plug_secret_target: {e}"))?;
+        self.with_savepoint_mut("wp_set_plug_secret", |this| {
+            this.write_meta_checked("smart_plug_secret", &sealed)?;
+            this.write_meta_checked("smart_plug_secret_target", &target_json)?;
+            this.settings.smart_plug.password = Some(trimmed.to_string());
+            this.legacy_unmigrated_plug_pw = None;
+            this.smart_plug_secret_error = None;
+            this.save_settings_checked()
+        })
+    }
+
+    pub fn clear_smart_plug_secret_with_backend(
+        &mut self,
+        backend: &dyn SecretBackend,
+    ) -> Result<(), String> {
+        self.with_savepoint_mut("wp_clear_plug_secret", |this| {
+            this.delete_meta_checked("smart_plug_secret")?;
+            this.delete_meta_checked("smart_plug_secret_target")?;
+            backend.delete("smart_plug_secret")?;
+            this.settings.smart_plug.username = None;
+            this.settings.smart_plug.password = None;
+            this.legacy_unmigrated_plug_pw = None;
+            this.smart_plug_secret_error = None;
+            this.save_settings_checked()
+        })
+    }
+
+    /// Migrates legacy plaintext `enterprise_device_token` and `settings.smart_plug.password`
+    /// into the OS credential store, failing closed if the keyring is unavailable while
+    /// preserving legacy on-disk settings intact (never silently dropping or downgrading).
+    pub fn migrate_legacy_secrets_with_backend(
+        &mut self,
+        backend: &dyn SecretBackend,
+    ) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+
+        if let Some(raw_tok) = self.read_meta("enterprise_device_token") {
+            let t = raw_tok.trim();
+            if !t.is_empty() && !is_sealed_blob(t) {
+                match backend.seal("enterprise_device_token", t) {
+                    Ok(sealed) => {
+                        if let Err(e) = self.write_meta_checked("enterprise_device_token", &sealed) {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        if let Some(legacy_pw) = self
+            .settings
+            .smart_plug
+            .password
+            .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-    }
+            .map(str::to_string)
+        {
+            match backend.seal("smart_plug_secret", &legacy_pw) {
+                Ok(sealed) => {
+                    let target_json = serde_json::to_string(
+                        &crate::smart_plug::canonical_smart_plug_target(&self.settings.smart_plug),
+                    )
+                    .map_err(|e| format!("Serialize smart_plug_secret_target: {e}"))?;
+                    let res = self.with_savepoint_mut("wp_mig_plug_secret", |this| {
+                        this.write_meta_checked("smart_plug_secret", &sealed)?;
+                        this.write_meta_checked("smart_plug_secret_target", &target_json)?;
+                        this.legacy_unmigrated_plug_pw = None;
+                        this.smart_plug_secret_error = None;
+                        this.save_settings_checked()
+                    });
+                    if let Err(e) = res {
+                        self.settings.smart_plug.password = None;
+                        self.legacy_unmigrated_plug_pw = Some(legacy_pw);
+                        self.smart_plug_secret_error = Some(e.clone());
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Fail closed: keep password inactive in RAM, block unauth downgrade,
+                    // and preserve legacy plaintext on disk so unrelated save_settings never drops it.
+                    self.settings.smart_plug.password = None;
+                    self.legacy_unmigrated_plug_pw = Some(legacy_pw);
+                    self.smart_plug_secret_error = Some(e.clone());
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        } else if let Some(sealed_pw) = self.read_meta("smart_plug_secret") {
+            if is_sealed_blob(&sealed_pw) {
+                let current_target =
+                    crate::smart_plug::canonical_smart_plug_target(&self.settings.smart_plug);
+                if let Some(bound_target) = self.read_smart_plug_secret_target() {
+                    if bound_target != current_target {
+                        self.settings.smart_plug.password = None;
+                        self.smart_plug_secret_error = Some(
+                            "Đích ổ cắm không khớp với bí mật đã lưu; từ chối dùng lại mật khẩu cũ."
+                                .into(),
+                        );
+                        return Err(self.smart_plug_secret_error.clone().unwrap());
+                    }
+                }
+                match backend.unseal("smart_plug_secret", &sealed_pw) {
+                    Ok(plain) if !plain.trim().is_empty() => {
+                        self.settings.smart_plug.password = Some(plain.trim().to_string());
+                        self.smart_plug_secret_error = None;
+                    }
+                    Ok(_) => {
+                        self.settings.smart_plug.password = None;
+                    }
+                    Err(e) => {
+                        self.settings.smart_plug.password = None;
+                        self.smart_plug_secret_error = Some(e.clone());
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
 
-    pub fn set_enterprise_device_token(&self, token: &str) {
-        self.write_meta("enterprise_device_token", token.trim());
-    }
-
-    pub fn clear_enterprise_device_token(&self) {
-        let _ = self
-            .conn
-            .execute("DELETE FROM meta WHERE k = 'enterprise_device_token'", []);
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn save_settings(&self) {
-        if let Ok(s) = serde_json::to_string(&self.settings) {
-            self.write_meta("settings", &s);
-        }
+        let _ = self.save_settings_checked();
+    }
+
+    pub fn save_settings_checked(&self) -> Result<(), String> {
+        let mut persisted = self.settings.clone();
+        // Never persist smart plug password in plaintext unless legacy migration failed
+        // and the unmigrated secret must be preserved without activating it.
+        persisted.smart_plug.password = self.legacy_unmigrated_plug_pw.clone();
+        persisted.smart_plug.has_password = None;
+        let s = serde_json::to_string(&persisted)
+            .map_err(|e| format!("Serialize settings thất bại: {e}"))?;
+        self.write_meta_checked("settings", &s)
     }
 
     pub fn settings_mut(&mut self) -> &mut AppSettings {
@@ -2724,7 +3155,7 @@ mod tests {
         store.settings_mut().tariff_mode = "fixed".into();
         store.settings_mut().fixed_rate_vnd = 4000.0;
         store.settings_mut().vat_percent = 10.0;
-        store.set_enterprise_device_token("wp_dev_secret_token");
+        store.set_enterprise_device_token("wp_dev_secret_token").expect("set token");
         store.save_settings();
 
         // Attempt to tamper via generic update_settings IPC patch
@@ -2999,6 +3430,154 @@ mod tests {
         );
         assert!(!updated_again);
         assert!((store.days.get("2026-12-22").unwrap().kwh - 0.010).abs() < 1e-9);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_plaintext_secrets_migrate_to_os_store_and_fail_closed_when_keyring_fails() {
+        struct MockSealBackend;
+        impl SecretBackend for MockSealBackend {
+            fn seal(&self, _account: &str, plaintext: &str) -> Result<String, String> {
+                Ok(format!("dpapi:v1:{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, plaintext.as_bytes())))
+            }
+            fn unseal(&self, _account: &str, stored: &str) -> Result<String, String> {
+                let b64 = stored.strip_prefix("dpapi:v1:").ok_or_else(|| "bad".to_string())?;
+                let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).map_err(|e| e.to_string())?;
+                String::from_utf8(bytes).map_err(|e| e.to_string())
+            }
+            fn delete(&self, _account: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct FailingKeyring;
+        impl SecretBackend for FailingKeyring {
+            fn seal(&self, _account: &str, _plaintext: &str) -> Result<String, String> {
+                Err("keyring unavailable".into())
+            }
+            fn unseal(&self, _account: &str, _stored: &str) -> Result<String, String> {
+                Err("keyring unavailable".into())
+            }
+            fn delete(&self, _account: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp = std::env::temp_dir().join("wattpulse_test_secret_migration");
+        let _ = fs::remove_dir_all(&tmp);
+        let mut store = EnergyStore::open(&tmp).expect("open temp store");
+
+        // Seed legacy plaintext token & plaintext smart_plug.password in settings JSON
+        store.write_meta("enterprise_device_token", "wp_dev_legacy_plain");
+        store.settings.smart_plug.password = Some("plug_legacy_pw".into());
+        let raw_settings_json = serde_json::to_string(&store.settings).unwrap();
+        store.write_meta("settings", &raw_settings_json);
+
+        // Failing keyring MUST fail closed: does not return plaintext token or keep plaintext password active
+        assert!(store.migrate_legacy_secrets_with_backend(&FailingKeyring).is_err());
+        assert!(store.enterprise_device_token_with_backend(&FailingKeyring).is_none());
+        assert!(store.settings.smart_plug.password.is_none());
+        assert!(store.smart_plug_secret_error().is_some());
+        assert!(store.has_smart_plug_secret());
+
+        // Unrelated save_settings after failed migration MUST NOT drop legacy plaintext on disk
+        store.settings.theme = "light".into();
+        store.save_settings_checked().expect("unrelated save");
+        let after_unrelated = store.read_meta("settings").unwrap();
+        assert!(after_unrelated.contains("plug_legacy_pw"));
+
+        // Simulated restart with real OS backend (EnergyStore::open runs OsSecretBackend migration automatically)
+        drop(store);
+        let mut restarted = EnergyStore::open(&tmp).expect("reopen");
+        assert_eq!(
+            restarted.enterprise_device_token().as_deref(),
+            Some("wp_dev_legacy_plain")
+        );
+        let persisted_tok = restarted.read_meta("enterprise_device_token").unwrap();
+        assert!(is_sealed_blob(&persisted_tok));
+        assert!(!persisted_tok.contains("wp_dev_legacy_plain"));
+
+        let persisted_settings = restarted.read_meta("settings").unwrap();
+        assert!(!persisted_settings.contains("plug_legacy_pw"));
+        assert_eq!(restarted.settings.smart_plug.password.as_deref(), Some("plug_legacy_pw"));
+
+        // Failed replacement MUST roll back and NOT overwrite old secret or reactivate stale secret
+        let mut fail_patch = serde_json::json!({
+            "smartPlug": { "host": "https://other.local", "password": "new_pw_should_fail" }
+        });
+        assert!(restarted
+            .update_settings_from_value_with_backend(&FailingKeyring, &mut fail_patch)
+            .is_err());
+        assert_eq!(restarted.settings.smart_plug.password.as_deref(), Some("plug_legacy_pw"));
+        assert_ne!(restarted.settings.smart_plug.host, "https://other.local");
+
+        // Endpoint-changing patch (host, path case, username case, port) WITHOUT new password MUST fail closed
+        // Set up a valid bound endpoint first
+        let mut setup_ep = serde_json::json!({
+            "smartPlug": {
+                "enabled": true,
+                "provider": "generic-http",
+                "host": "https://plug1.local/Api/Power",
+                "port": 443,
+                "username": "Admin",
+                "password": "bound_pw"
+            }
+        });
+        restarted
+            .update_settings_from_value_with_backend(&MockSealBackend, &mut setup_ep)
+            .expect("setup bound endpoint");
+        for bad_ep in [
+            serde_json::json!({ "smartPlug": { "host": "https://plug2.local/Api/Power" } }),
+            serde_json::json!({ "smartPlug": { "host": "https://plug1.local/api/power" } }),
+            serde_json::json!({ "smartPlug": { "username": "admin" } }),
+            serde_json::json!({ "smartPlug": { "port": 8443 } }),
+            serde_json::json!({ "smartPlug": { "provider": "shelly" } }),
+        ] {
+            let mut p = bad_ep;
+            assert!(restarted
+                .update_settings_from_value_with_backend(&MockSealBackend, &mut p)
+                .is_err());
+            assert_eq!(restarted.settings.smart_plug.host, "https://plug1.local/Api/Power");
+            assert_eq!(restarted.settings.smart_plug.username.as_deref(), Some("Admin"));
+            assert_eq!(restarted.settings.smart_plug.password.as_deref(), Some("bound_pw"));
+        }
+
+        // Atomic enrollment rollback if settings write fails
+        restarted
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER block_settings_upd BEFORE UPDATE ON meta WHEN NEW.k = 'settings' BEGIN SELECT RAISE(ABORT, 'settings_write_fail'); END;",
+            )
+            .unwrap();
+        assert!(restarted
+            .commit_enterprise_enrollment_with_backend(&MockSealBackend, "wp_dev_atomic", |s| {
+                s.enterprise.app_mode = "enterprise_employee".into();
+            })
+            .is_err());
+        restarted.conn.execute_batch("DROP TRIGGER block_settings_upd;").unwrap();
+        assert_ne!(restarted.settings.enterprise.app_mode, "enterprise_employee");
+
+        // SQLite write error (locked/trigger fail) MUST fail closed & leave old state intact
+        restarted
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER block_meta_del BEFORE DELETE ON meta BEGIN SELECT RAISE(ABORT, 'locked'); END;",
+            )
+            .unwrap();
+        assert!(restarted
+            .enterprise_local_opt_out_with_backend(&MockSealBackend)
+            .is_err());
+        restarted.conn.execute_batch("DROP TRIGGER block_meta_del;").unwrap();
+
+        // Successful local opt-out bumps enterprise_generation and clears token
+        let gen_before = restarted.enterprise_generation();
+        restarted.settings.enterprise.app_mode = "enterprise_employee".into();
+        restarted
+            .enterprise_local_opt_out_with_backend(&MockSealBackend)
+            .expect("opt-out succeeds");
+        assert_eq!(restarted.settings.enterprise.app_mode, "personal");
+        assert!(restarted.enterprise_device_token_with_backend(&MockSealBackend).is_none());
+        assert!(restarted.enterprise_generation() > gen_before);
 
         let _ = fs::remove_dir_all(&tmp);
     }

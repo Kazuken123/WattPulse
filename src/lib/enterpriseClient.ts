@@ -38,12 +38,23 @@ export class EnterpriseApiError extends Error {
 export function normalizeEnterpriseUrl(raw: string): string {
   const clean = raw.trim().replace(/\/+$/, '');
   if (!clean) throw new EnterpriseApiError('Vui lòng nhập địa chỉ Enterprise Server.', 0, 'INVALID_URL');
-  if (!/^https?:\/\//i.test(clean)) {
+  if (/^http:\/\//i.test(clean)) {
     throw new EnterpriseApiError(
-      'Địa chỉ máy chủ phải bắt đầu bằng http:// hoặc https://.',
+      'Kết nối Enterprise bắt buộc sử dụng https:// để bảo vệ token và thông tin xác thực.',
+      0,
+      'INSECURE_URL',
+    );
+  }
+  if (!/^https:\/\//i.test(clean)) {
+    throw new EnterpriseApiError(
+      'Địa chỉ máy chủ phải bắt đầu bằng https://.',
       0,
       'INVALID_URL',
     );
+  }
+  const authority = clean.slice(8).split(/[/?#]/)[0] ?? '';
+  if (!authority || authority.includes('@')) {
+    throw new EnterpriseApiError('Địa chỉ Enterprise Server không hợp lệ.', 0, 'INVALID_URL');
   }
   return clean;
 }
@@ -192,6 +203,7 @@ async function requestJson<T>(
     resp = await fetcher(`${base}${path}`, {
       method: options.method ?? 'GET',
       headers,
+      redirect: 'error',
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
   } catch {

@@ -9,6 +9,7 @@ mod hud;
 mod idle_policy;
 mod media_activity;
 mod savings;
+mod secret_store;
 mod sensors;
 mod sleep;
 mod smart_plug;
@@ -102,7 +103,7 @@ impl AppCore {
         );
         self.store.save_settings();
         let saved = self.store.settings().clone();
-        let _ = app.emit("wattpulse:settings", &saved);
+        emit_settings(&app, &saved);
         self.publish_idle_status(app, now_ms);
         saved
     }
@@ -152,8 +153,59 @@ impl AppCore {
     }
 }
 
+struct EnterpriseGateState {
+    active: bool,
+    generation: u64,
+}
+
+struct EnterpriseNetGate {
+    // Lock ordering invariant: ALWAYS acquire `core` BEFORE `state` (never `core` inside `state`).
+    // `send_lock` serializes outbound Enterprise request admission so opt-out prevents any queued
+    // request from starting after opt-out commits, without blocking `opt_out` on network I/O.
+    state: Mutex<EnterpriseGateState>,
+    send_lock: Mutex<()>,
+}
+
+impl EnterpriseNetGate {
+    fn new(active: bool, generation: u64) -> Self {
+        Self {
+            state: Mutex::new(EnterpriseGateState { active, generation }),
+            send_lock: Mutex::new(()),
+        }
+    }
+
+    fn set_state(&self, active: bool, generation: u64) {
+        if let Ok(mut g) = self.state.lock() {
+            g.active = active;
+            g.generation = generation;
+        }
+    }
+
+    fn is_admitted(&self, expected_gen: u64) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.active && g.generation == expected_gen)
+            .unwrap_or(false)
+    }
+
+    fn admit_and_send<T, F>(&self, expected_gen: u64, f: F) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        let _send_guard = self
+            .send_lock
+            .lock()
+            .map_err(|_| "Enterprise send gate poisoned".to_string())?;
+        if !self.is_admitted(expected_gen) {
+            return Err("Yêu cầu Enterprise đã bị hủy do người dùng đã ngừng kết nối cục bộ.".into());
+        }
+        f()
+    }
+}
+
 struct SharedState {
     core: Arc<Mutex<AppCore>>,
+    ent_gate: Arc<EnterpriseNetGate>,
     hud: Arc<NativeHudHandle>,
     quitting: Arc<AtomicBool>,
     dashboard_open: Arc<AtomicBool>,
@@ -533,7 +585,7 @@ fn handle_protocol_args(app: &AppHandle, args: &[String]) {
                         None
                     };
                     if let Some(s) = saved {
-                        let _ = app.emit("wattpulse:settings", &s);
+                        emit_settings(&app, &s);
                     }
                 }
             } else if trimmed.eq_ignore_ascii_case("cancel-power") {
@@ -579,6 +631,29 @@ fn url_decode_simple(s: &str) -> String {
 // Tauri v2 Commands (1:1 parity with src/lib/bridge.ts)
 // ============================================================================
 
+fn redact_settings_for_ui(settings: &AppSettings) -> AppSettings {
+    let mut out = settings.clone();
+    let has_secret = out
+        .smart_plug
+        .password
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+        || out.smart_plug.has_password == Some(true);
+    out.smart_plug.password = None;
+    out.smart_plug.has_password = Some(has_secret);
+    out
+}
+
+fn redact_settings_from_store(store: &EnergyStore) -> AppSettings {
+    let mut out = redact_settings_for_ui(store.settings());
+    out.smart_plug.has_password = Some(store.has_smart_plug_secret());
+    out
+}
+
+fn emit_settings(app: &AppHandle, settings: &AppSettings) {
+    let _ = app.emit("wattpulse:settings", &redact_settings_for_ui(settings));
+}
+
 #[tauri::command]
 fn get_initial_state(state: tauri::State<'_, SharedState>) -> Result<InitialStatePayload, String> {
     let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
@@ -588,7 +663,7 @@ fn get_initial_state(state: tauri::State<'_, SharedState>) -> Result<InitialStat
         core.store.strip_sent_icons_from_snapshot(snap);
     }
     Ok(InitialStatePayload {
-        settings: core.store.settings().clone(),
+        settings: redact_settings_from_store(&core.store),
         snapshot,
         history,
     })
@@ -603,25 +678,37 @@ fn update_settings(
     let startup_changed = patch.get("launchAtStartup").is_some();
     let (saved, hud_data) = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-        let saved = merge_dashboard_settings(&mut core.store, patch);
+        let saved = merge_dashboard_settings_checked(&mut core.store, patch)?;
         let hud_data = core.build_hud();
-        let _ = app.emit("wattpulse:settings", &saved);
+        let ui_snap = redact_settings_from_store(&core.store);
+        let _ = app.emit("wattpulse:settings", &ui_snap);
         (saved, hud_data)
     };
     if startup_changed {
         sync_startup(saved.launch_at_startup);
     }
     state.hud.update(hud_data);
-    Ok(saved)
+    Ok(redact_settings_for_ui(&saved))
 }
 
-fn merge_dashboard_settings(store: &mut EnergyStore, mut patch: serde_json::Value) -> AppSettings {
+fn merge_dashboard_settings_checked(
+    store: &mut EnergyStore,
+    mut patch: serde_json::Value,
+) -> Result<AppSettings, String> {
     // Only the dedicated timer command and tray own the current one-shot deadline.
-    if let Some(idle) = patch.pointer_mut("/powerAutomation/idlePolicy").and_then(|value| value.as_object_mut()) {
+    if let Some(idle) = patch
+        .pointer_mut("/powerAutomation/idlePolicy")
+        .and_then(|value| value.as_object_mut())
+    {
         idle.remove("oneShotUntilMs");
         idle.remove("oneShotLabel");
     }
-    store.update_settings_from_value(patch)
+    store.update_settings_from_value_checked(patch)
+}
+
+#[cfg(test)]
+fn merge_dashboard_settings(store: &mut EnergyStore, patch: serde_json::Value) -> AppSettings {
+    merge_dashboard_settings_checked(store, patch).unwrap_or_else(|_| store.settings().clone())
 }
 
 #[derive(Serialize)]
@@ -642,7 +729,7 @@ fn apply_power_mode(
         core.apply_user_power_mode(&mode)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     if let Some(s) = snap_emit {
         let _ = app.emit("wattpulse:tick", &s);
     }
@@ -729,8 +816,9 @@ fn toggle_protect_app(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
-    Ok(saved)
+    let snap = redact_settings_for_ui(&saved);
+    emit_settings(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -751,12 +839,49 @@ fn toggle_boost_app(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
-    Ok(saved)
+    let snap = redact_settings_for_ui(&saved);
+    emit_settings(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn test_smart_plug(cfg: SmartPlugSettings) -> SmartPlugTestResult {
+fn test_smart_plug(state: tauri::State<'_, SharedState>, mut cfg: SmartPlugSettings) -> SmartPlugTestResult {
+    let caller_pw_empty = cfg.password.as_deref().unwrap_or("").trim().is_empty();
+    if let Ok(core) = state.core.lock() {
+        if let Some(err) = core.store.smart_plug_secret_error() {
+            return SmartPlugTestResult {
+                ok: false,
+                watts: None,
+                voltage_v: None,
+                current_a: None,
+                energy_kwh: None,
+                energy_counter_kind: None,
+                month_energy_kwh: None,
+                provider_label: None,
+                error: Some(format!("Kho bí mật ổ cắm đang bị khóa/lỗi ({err}); hãy nhập lại hoặc xóa thông tin xác thực.")),
+            };
+        }
+        if caller_pw_empty && (cfg.has_password == Some(true) || core.store.has_smart_plug_secret()) {
+            let saved = &core.store.settings().smart_plug;
+            if smart_plug::canonical_smart_plug_target(&cfg)
+                == smart_plug::canonical_smart_plug_target(saved)
+            {
+                cfg.password = saved.password.clone();
+            } else if cfg.has_password == Some(true) {
+                return SmartPlugTestResult {
+                    ok: false,
+                    watts: None,
+                    voltage_v: None,
+                    current_a: None,
+                    energy_kwh: None,
+                    energy_counter_kind: None,
+                    month_energy_kwh: None,
+                    provider_label: None,
+                    error: Some("Bạn đã thay đổi địa chỉ/cổng/tài khoản ổ cắm. Hãy nhập lại mật khẩu/token cho điểm đích mới.".into()),
+                };
+            }
+        }
+    }
     poll_smart_plug(&cfg)
 }
 
@@ -813,7 +938,8 @@ fn set_keep_awake_oneshot(
     label: Option<String>,
 ) -> Result<AppSettings, String> {
     let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-    Ok(core.update_keep_awake_oneshot(&app, Local::now().timestamp_millis(), duration_min, until_ms, label))
+    let saved = core.update_keep_awake_oneshot(&app, Local::now().timestamp_millis(), duration_min, until_ms, label);
+    Ok(redact_settings_for_ui(&saved))
 }
 
 #[tauri::command]
@@ -1010,8 +1136,9 @@ fn dismiss_alert(
         }
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
-    Ok(saved)
+    let snap = redact_settings_for_ui(&saved);
+    emit_settings(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1026,8 +1153,9 @@ fn restore_dismissed_alerts(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
-    Ok(saved)
+    let snap = redact_settings_for_ui(&saved);
+    emit_settings(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1146,7 +1274,7 @@ fn toggle_hud(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(saved.hud_visible)
 }
 
@@ -1162,7 +1290,7 @@ fn snap_hud_top_right(app: AppHandle, state: tauri::State<'_, SharedState>) -> R
     };
     state.hud.update(hud_data);
     state.hud.snap_top_right();
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(())
 }
 
@@ -1198,7 +1326,7 @@ fn hud_drag_end(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(Some(pos))
 }
 
@@ -1218,7 +1346,7 @@ fn set_hud_width(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(clamped)
 }
 
@@ -1237,7 +1365,7 @@ fn set_hud_click_through(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(())
 }
 
@@ -1256,7 +1384,7 @@ fn set_hud_expanded(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(())
 }
 
@@ -1348,7 +1476,7 @@ fn set_app_mode_personal(
         {
             return Ok(EnterpriseActionResult {
                 ok: false,
-                settings: Some(core.store.settings().clone()),
+                settings: Some(redact_settings_from_store(&core.store)),
                 error: Some(
                     "Máy đang thuộc quản lý Doanh nghiệp. Cần xác thực Quản trị viên hoặc Mã gỡ (Unenroll OTP) để đổi chế độ."
                         .into(),
@@ -1357,10 +1485,12 @@ fn set_app_mode_personal(
             });
         }
         core.store.settings_mut().enterprise.app_mode = "personal".into();
-        core.store.save_settings();
-        core.store.settings().clone()
+        let gen = core.store.bump_enterprise_generation();
+        core.store.save_settings_checked()?;
+        state.ent_gate.set_state(false, gen);
+        redact_settings_from_store(&core.store)
     };
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(EnterpriseActionResult {
         ok: true,
         settings: Some(saved),
@@ -1381,7 +1511,7 @@ fn open_mode_selector(
         {
             return Ok(EnterpriseActionResult {
                 ok: false,
-                settings: Some(core.store.settings().clone()),
+                settings: Some(redact_settings_from_store(&core.store)),
                 error: Some(
                     "Chế độ Nhân viên đang được khóa bởi chính sách công ty. Hãy dùng mục Rời khỏi Doanh nghiệp với mã xác thực của Admin."
                         .into(),
@@ -1390,10 +1520,12 @@ fn open_mode_selector(
             });
         }
         core.store.settings_mut().enterprise.app_mode = "unset".into();
-        core.store.save_settings();
-        core.store.settings().clone()
+        let gen = core.store.bump_enterprise_generation();
+        core.store.save_settings_checked()?;
+        state.ent_gate.set_state(false, gen);
+        redact_settings_from_store(&core.store)
     };
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(EnterpriseActionResult {
         ok: true,
         settings: Some(saved),
@@ -1415,7 +1547,7 @@ fn set_app_mode_admin_portal(
         {
             return Ok(EnterpriseActionResult {
                 ok: false,
-                settings: Some(core.store.settings().clone()),
+                settings: Some(redact_settings_from_store(&core.store)),
                 error: Some(
                     "Máy nhân viên đang bị khóa không thể chuyển sang cổng Quản trị."
                         .into(),
@@ -1429,10 +1561,12 @@ fn set_app_mode_admin_portal(
             }
         }
         core.store.settings_mut().enterprise.app_mode = "enterprise_admin".into();
-        core.store.save_settings();
-        core.store.settings().clone()
+        let gen = core.store.bump_enterprise_generation();
+        core.store.save_settings_checked()?;
+        state.ent_gate.set_state(false, gen);
+        redact_settings_from_store(&core.store)
     };
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(EnterpriseActionResult {
         ok: true,
         settings: Some(saved),
@@ -1448,17 +1582,19 @@ async fn enterprise_enroll(
     req: EnrollRequest,
 ) -> Result<EnterpriseActionResult, String> {
     let core_arc = state.core.clone();
+    let ent_gate = state.ent_gate.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snap_opt = core_arc
+        let (snap_opt, start_gen) = core_arc
             .lock()
             .ok()
-            .and_then(|c| c.latest_snapshot.clone());
+            .map(|c| (c.latest_snapshot.clone(), c.store.enterprise_generation()))
+            .unwrap_or((None, 0));
 
         match enroll_with_server(&req, snap_opt.as_ref()) {
             Ok((base_url, resp)) => {
                 let now_ms = Local::now().timestamp_millis();
-                let (saved, hb_payload_opt) = {
+                let (saved, hb_payload_opt, enroll_gen) = {
                     let mut core = match core_arc.lock() {
                         Ok(g) => g,
                         Err(_) => {
@@ -1470,39 +1606,59 @@ async fn enterprise_enroll(
                             }
                         }
                     };
-                    core.store.set_enterprise_device_token(&resp.device_token);
-                    {
-                        let s = core.store.settings_mut();
-                        s.enterprise.app_mode = "enterprise_employee".into();
-                        s.enterprise.server_url = base_url.clone();
-                        s.enterprise.org_id = resp.org_id.clone();
-                        s.enterprise.org_name = resp.org_name.clone();
-                        s.enterprise.department = resp.department.clone();
-                        s.enterprise.device_id = resp.device_id.clone();
-                        s.enterprise.device_name = if req.display_name.trim().is_empty() {
-                            enterprise::detect_hostname()
-                        } else {
-                            req.display_name.trim().to_string()
+                    if core.store.enterprise_generation() != start_gen {
+                        return EnterpriseActionResult {
+                            ok: false,
+                            settings: Some(redact_settings_from_store(&core.store)),
+                            error: Some("Yêu cầu kích hoạt đã bị hủy do thay đổi chế độ cục bộ.".into()),
+                            requires_totp: None,
                         };
-                        s.enterprise.enrolled_at = Some(now_ms);
-                        s.enterprise.last_sync_ts = Some(now_ms);
-                        s.enterprise.last_sync_error = None;
-                        apply_policy_to_settings(s, &resp.policy);
                     }
-                    core.store.save_settings();
-                    let s_clone = core.store.settings().clone();
+                    let display_name = if req.display_name.trim().is_empty() {
+                        enterprise::detect_hostname()
+                    } else {
+                        req.display_name.trim().to_string()
+                    };
+                    if let Err(err) = core.store.commit_enterprise_enrollment_checked(
+                        &resp.device_token,
+                        |s| {
+                            s.enterprise.app_mode = "enterprise_employee".into();
+                            s.enterprise.server_url = base_url.clone();
+                            s.enterprise.org_id = resp.org_id.clone();
+                            s.enterprise.org_name = resp.org_name.clone();
+                            s.enterprise.department = resp.department.clone();
+                            s.enterprise.device_id = resp.device_id.clone();
+                            s.enterprise.device_name = display_name.clone();
+                            s.enterprise.enrolled_at = Some(now_ms);
+                            s.enterprise.last_sync_ts = Some(now_ms);
+                            s.enterprise.last_sync_error = None;
+                            apply_policy_to_settings(s, &resp.policy);
+                        },
+                    ) {
+                        return EnterpriseActionResult {
+                            ok: false,
+                            settings: None,
+                            error: Some(err),
+                            requires_totp: None,
+                        };
+                    }
+                    let new_gen = core.store.enterprise_generation();
+                    ent_gate.set_state(true, new_gen);
+                    let s_clone = redact_settings_from_store(&core.store);
                     let hb = core
                         .latest_snapshot
                         .as_ref()
-                        .map(|snap| build_heartbeat_payload(snap, &s_clone));
-                    (s_clone, hb)
+                        .map(|snap| build_heartbeat_payload(snap, core.store.settings()));
+                    emit_settings(&app_clone, &s_clone);
+                    (s_clone, hb, new_gen)
                 };
 
                 if let Some(hb) = hb_payload_opt {
-                    let _ = send_heartbeat(&base_url, &resp.device_token, &hb);
+                    let _ = ent_gate.admit_and_send(enroll_gen, || {
+                        send_heartbeat(&base_url, &resp.device_token, &hb)
+                    });
                 }
 
-                let _ = app_clone.emit("wattpulse:settings", &saved);
                 EnterpriseActionResult {
                     ok: true,
                     settings: Some(saved),
@@ -1529,6 +1685,7 @@ async fn enterprise_unenroll(
     req: UnenrollRequest,
 ) -> Result<EnterpriseActionResult, String> {
     let core_arc = state.core.clone();
+    let ent_gate = state.ent_gate.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (server_url, token_opt) = {
@@ -1572,12 +1729,23 @@ async fn enterprise_unenroll(
                             }
                         }
                     };
-                    core.store.clear_enterprise_device_token();
-                    core.store.settings_mut().enterprise = crate::types::EnterpriseSettings::default();
-                    core.store.save_settings();
-                    core.store.settings().clone()
+                    match core.store.enterprise_local_opt_out_checked() {
+                        Ok(_) => {
+                            ent_gate.set_state(false, core.store.enterprise_generation());
+                            let snap = redact_settings_from_store(&core.store);
+                            emit_settings(&app_clone, &snap);
+                            snap
+                        }
+                        Err(err) => {
+                            return EnterpriseActionResult {
+                                ok: false,
+                                settings: None,
+                                error: Some(err),
+                                requires_totp: None,
+                            }
+                        }
+                    }
                 };
-                let _ = app_clone.emit("wattpulse:settings", &saved);
                 EnterpriseActionResult {
                     ok: true,
                     settings: Some(saved),
@@ -1598,11 +1766,42 @@ async fn enterprise_unenroll(
 }
 
 #[tauri::command]
+fn enterprise_local_opt_out(
+    app: AppHandle,
+    state: tauri::State<'_, SharedState>,
+) -> Result<EnterpriseActionResult, String> {
+    let saved = {
+        let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+        if let Err(err) = core.store.enterprise_local_opt_out_checked() {
+            return Ok(EnterpriseActionResult {
+                ok: false,
+                settings: Some(redact_settings_from_store(&core.store)),
+                error: Some(err),
+                requires_totp: None,
+            });
+        }
+        state
+            .ent_gate
+            .set_state(false, core.store.enterprise_generation());
+        let snap = redact_settings_from_store(&core.store);
+        emit_settings(&app, &snap);
+        snap
+    };
+    Ok(EnterpriseActionResult {
+        ok: true,
+        settings: Some(saved),
+        error: None,
+        requires_totp: None,
+    })
+}
+
+#[tauri::command]
 async fn enterprise_sync_now(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
 ) -> Result<EnterpriseActionResult, String> {
     let core_arc = state.core.clone();
+    let ent_gate = state.ent_gate.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let work = core_arc.lock().ok().and_then(|core| {
@@ -1613,10 +1812,11 @@ async fn enterprise_sync_now(
             let snap = core.latest_snapshot.clone()?;
             let url = core.store.settings().enterprise.server_url.clone();
             let payload = build_heartbeat_payload(&snap, core.store.settings());
-            Some((url, token, payload))
+            let gen = core.store.enterprise_generation();
+            Some((url, token, payload, gen))
         });
 
-        let Some((url, token, payload)) = work else {
+        let Some((url, token, payload, start_gen)) = work else {
             return EnterpriseActionResult {
                 ok: false,
                 settings: None,
@@ -1626,10 +1826,20 @@ async fn enterprise_sync_now(
         };
 
         let now_ms = Local::now().timestamp_millis();
-        match send_heartbeat(&url, &token, &payload) {
+        match ent_gate.admit_and_send(start_gen, || send_heartbeat(&url, &token, &payload)) {
             Ok(resp) => {
                 let saved = {
                     let mut core = core_arc.lock().unwrap();
+                    if core.store.enterprise_generation() != start_gen
+                        || core.store.settings().enterprise.app_mode != "enterprise_employee"
+                    {
+                        return EnterpriseActionResult {
+                            ok: false,
+                            settings: Some(redact_settings_from_store(&core.store)),
+                            error: Some("Đồng bộ đã bị hủy do người dùng đã ngừng kết nối Enterprise.".into()),
+                            requires_totp: None,
+                        };
+                    }
                     let s = core.store.settings_mut();
                     s.enterprise.last_sync_ts = Some(now_ms);
                     s.enterprise.last_sync_error = None;
@@ -1637,9 +1847,10 @@ async fn enterprise_sync_now(
                         apply_policy_to_settings(s, &pol);
                     }
                     core.store.save_settings();
-                    core.store.settings().clone()
+                    let snap = redact_settings_from_store(&core.store);
+                    emit_settings(&app_clone, &snap);
+                    snap
                 };
-                let _ = app_clone.emit("wattpulse:settings", &saved);
                 EnterpriseActionResult {
                     ok: true,
                     settings: Some(saved),
@@ -1650,11 +1861,22 @@ async fn enterprise_sync_now(
             Err(err) => {
                 let saved = {
                     let mut core = core_arc.lock().unwrap();
+                    if core.store.enterprise_generation() != start_gen
+                        || core.store.settings().enterprise.app_mode != "enterprise_employee"
+                    {
+                        return EnterpriseActionResult {
+                            ok: false,
+                            settings: Some(redact_settings_from_store(&core.store)),
+                            error: Some(err),
+                            requires_totp: None,
+                        };
+                    }
                     core.store.settings_mut().enterprise.last_sync_error = Some(err.clone());
                     core.store.save_settings();
-                    core.store.settings().clone()
+                    let snap = redact_settings_from_store(&core.store);
+                    emit_settings(&app_clone, &snap);
+                    snap
                 };
-                let _ = app_clone.emit("wattpulse:settings", &saved);
                 EnterpriseActionResult {
                     ok: false,
                     settings: Some(saved),
@@ -1760,7 +1982,7 @@ fn main() {
                             c.store.settings_mut().hud_position = Some(HudPosition { x, y });
                             c.store.save_settings();
                             let s = c.store.settings().clone();
-                            let _ = app_hud_cb.emit("wattpulse:settings", &s);
+                            emit_settings(&app_hud_cb, &s);
                         }
                     }
                     HudEvent::WidthChanged(w) => {
@@ -1768,7 +1990,7 @@ fn main() {
                             c.store.settings_mut().hud_width = w;
                             c.store.save_settings();
                             let s = c.store.settings().clone();
-                            let _ = app_hud_cb.emit("wattpulse:settings", &s);
+                            emit_settings(&app_hud_cb, &s);
                         }
                     }
                     HudEvent::ToggleExpanded(exp) => {
@@ -1781,7 +2003,7 @@ fn main() {
                             if let Some(st) = app_hud_cb.try_state::<SharedState>() {
                                 st.hud.update(hd);
                             }
-                            let _ = app_hud_cb.emit("wattpulse:settings", &s);
+                            emit_settings(&app_hud_cb, &s);
                         }
                     }
                     HudEvent::ToggleVisibleHotkey => {
@@ -1795,15 +2017,21 @@ fn main() {
                             if let Some(st) = app_hud_cb.try_state::<SharedState>() {
                                 st.hud.update(hd);
                             }
-                            let _ = app_hud_cb.emit("wattpulse:settings", &s);
+                            emit_settings(&app_hud_cb, &s);
                         }
                     }
                 }
             }));
             hud_handle.attach_app(app_handle.clone());
 
+            let ent_gate = Arc::new(EnterpriseNetGate::new(
+                init_settings.enterprise.app_mode == "enterprise_employee",
+                0,
+            ));
+
             app.manage(SharedState {
                 core: core_for_setup.clone(),
+                ent_gate: ent_gate.clone(),
                 hud: hud_handle.clone(),
                 quitting: quitting_for_setup.clone(),
                 dashboard_open: dash_for_setup.clone(),
@@ -1848,7 +2076,7 @@ fn main() {
                                 c.apply_user_power_mode(&mode)
                             };
                             st.hud.update(hd);
-                            let _ = app.emit("wattpulse:settings", &saved);
+                            emit_settings(&app, &saved);
                             if let Some(s) = snap_emit {
                                 let _ = app.emit("wattpulse:tick", &s);
                             }
@@ -1866,7 +2094,7 @@ fn main() {
                                 (sc, hd)
                             };
                             st.hud.update(hd);
-                            let _ = app.emit("wattpulse:settings", &saved);
+                            emit_settings(&app, &saved);
                         }
                     }
                     "snap_hud" => {
@@ -1881,7 +2109,7 @@ fn main() {
                             };
                             st.hud.update(hd);
                             st.hud.snap_top_right();
-                            let _ = app.emit("wattpulse:settings", &saved);
+                            emit_settings(&app, &saved);
                         }
                     }
                     "keep_awake_30m" | "keep_awake_60m" | "keep_awake_off" => {
@@ -1933,13 +2161,32 @@ fn main() {
                 let quit_sp = quitting_for_setup.clone();
                 thread::spawn(move || {
                     while !quit_sp.load(Ordering::Relaxed) {
-                        let cfg = core_sp
+                        let (cfg, secret_err) = core_sp
                             .lock()
                             .ok()
-                            .map(|c| c.store.settings().smart_plug.clone())
+                            .map(|c| {
+                                (
+                                    c.store.settings().smart_plug.clone(),
+                                    c.store.smart_plug_secret_error().map(str::to_string),
+                                )
+                            })
                             .unwrap_or_default();
                         if cfg.enabled && !cfg.host.trim().is_empty() {
-                            let res = poll_smart_plug(&cfg);
+                            let res = if let Some(err) = secret_err {
+                                SmartPlugTestResult {
+                                    ok: false,
+                                    watts: None,
+                                    voltage_v: None,
+                                    current_a: None,
+                                    energy_kwh: None,
+                                    energy_counter_kind: None,
+                                    month_energy_kwh: None,
+                                    provider_label: None,
+                                    error: Some(format!("Kho bí mật ổ cắm bị lỗi ({err}); tạm dừng đọc.")),
+                                }
+                            } else {
+                                poll_smart_plug(&cfg)
+                            };
                             let live = to_live_status(&cfg, &res, Local::now().timestamp_millis());
                             if let Ok(mut c) = core_sp.lock() {
                                 c.latest_smart_plug = Some(live);
@@ -1958,6 +2205,7 @@ fn main() {
             // 3b. Dedicated Enterprise Employee Telemetry Heartbeat Thread (Zero UI blocking!)
             {
                 let core_ent = core_for_setup.clone();
+                let ent_gate_hb = ent_gate.clone();
                 let quit_ent = quitting_for_setup.clone();
                 let app_ent = app_handle.clone();
                 thread::spawn(move || {
@@ -1971,32 +2219,45 @@ fn main() {
                             let snap = c.latest_snapshot.as_ref()?;
                             let payload = build_heartbeat_payload(snap, c.store.settings());
                             let interval = ent.policy.telemetry_interval_sec.clamp(15, 600) as u64;
-                            Some((ent.server_url.clone(), token, payload, interval))
+                            let gen = c.store.enterprise_generation();
+                            Some((ent.server_url.clone(), token, payload, interval, gen))
                         });
 
-                        if let Some((url, token, payload, interval_sec)) = work {
+                        if let Some((url, token, payload, interval_sec, start_gen)) = work {
                             let now_ms = Local::now().timestamp_millis();
-                            match send_heartbeat(&url, &token, &payload) {
+                            match ent_gate_hb
+                                .admit_and_send(start_gen, || send_heartbeat(&url, &token, &payload))
+                            {
                                 Ok(resp) => {
                                     if let Ok(mut c) = core_ent.lock() {
-                                        let s = c.store.settings_mut();
-                                        s.enterprise.last_sync_ts = Some(now_ms);
-                                        s.enterprise.last_sync_error = None;
-                                        if let Some(pol) = resp.policy {
-                                            apply_policy_to_settings(s, &pol);
+                                        if c.store.enterprise_generation() == start_gen
+                                            && c.store.settings().enterprise.app_mode
+                                                == "enterprise_employee"
+                                        {
+                                            let s = c.store.settings_mut();
+                                            s.enterprise.last_sync_ts = Some(now_ms);
+                                            s.enterprise.last_sync_error = None;
+                                            if let Some(pol) = resp.policy {
+                                                apply_policy_to_settings(s, &pol);
+                                            }
+                                            c.store.save_settings();
+                                            let sc = redact_settings_from_store(&c.store);
+                                            emit_settings(&app_ent, &sc);
                                         }
-                                        c.store.save_settings();
-                                        let sc = c.store.settings().clone();
-                                        let _ = app_ent.emit("wattpulse:settings", &sc);
                                     }
                                 }
                                 Err(err) => {
                                     if let Ok(mut c) = core_ent.lock() {
-                                        c.store.settings_mut().enterprise.last_sync_error =
-                                            Some(err);
-                                        c.store.save_settings();
-                                        let sc = c.store.settings().clone();
-                                        let _ = app_ent.emit("wattpulse:settings", &sc);
+                                        if c.store.enterprise_generation() == start_gen
+                                            && c.store.settings().enterprise.app_mode
+                                                == "enterprise_employee"
+                                        {
+                                            c.store.settings_mut().enterprise.last_sync_error =
+                                                Some(err);
+                                            c.store.save_settings();
+                                            let sc = redact_settings_from_store(&c.store);
+                                            emit_settings(&app_ent, &sc);
+                                        }
                                     }
                                 }
                             }
@@ -2207,7 +2468,7 @@ fn main() {
                                     let _ = app_t.emit("wattpulse:history", &history);
                                 }
                                 if let Some(settings) = settings_emit {
-                                    let _ = app_t.emit("wattpulse:settings", &settings);
+                                    emit_settings(&app_t, &settings);
                                 }
                             }
                             (hd, backfill_meta, wake_ctx)
@@ -2273,7 +2534,7 @@ fn main() {
                                         let _ = app_wk.emit("wattpulse:history", &h);
                                         if settings_changed {
                                             let sc = c.store.settings().clone();
-                                            let _ = app_wk.emit("wattpulse:settings", &sc);
+                                            emit_settings(&app_wk, &sc);
                                         }
                                     }
                                 }
@@ -2335,6 +2596,7 @@ fn main() {
             set_app_mode_admin_portal,
             enterprise_enroll,
             enterprise_unenroll,
+            enterprise_local_opt_out,
             enterprise_sync_now,
         ])
         .build(tauri::generate_context!())
@@ -2517,5 +2779,101 @@ mod tests {
                 else { vec![IdleAction::TriggerMonitorOff] };
             assert_eq!(executed, expected, "{response}");
         }
+    }
+
+    #[test]
+    fn ui_redaction_clears_secret_sets_has_password_and_endpoint_change_blocks_forwarding() {
+        let mut raw = crate::types::AppSettings::default();
+        raw.smart_plug.enabled = true;
+        raw.smart_plug.provider = "shelly".into();
+        raw.smart_plug.host = "https://plug1.local".into();
+        raw.smart_plug.port = Some(443);
+        raw.smart_plug.password = Some("super-secret-token".into());
+
+        let sanitized = super::redact_settings_for_ui(&raw);
+        assert!(sanitized.smart_plug.password.is_none());
+        assert_eq!(sanitized.smart_plug.has_password, Some(true));
+        let json = serde_json::to_string(&sanitized).unwrap();
+        assert!(!json.contains("super-secret-token"));
+        assert!(!json.contains("[REDACTED]"));
+
+        // Different host/port must NOT match saved canonical target for stored-secret reuse
+        let mut changed_host = sanitized.smart_plug.clone();
+        changed_host.host = "https://attacker.local".into();
+        assert_ne!(
+            super::smart_plug::canonical_smart_plug_target(&changed_host),
+            super::smart_plug::canonical_smart_plug_target(&raw.smart_plug)
+        );
+
+        let same_target = sanitized.smart_plug.clone();
+        assert_eq!(
+            super::smart_plug::canonical_smart_plug_target(&same_target),
+            super::smart_plug::canonical_smart_plug_target(&raw.smart_plug)
+        );
+    }
+
+    #[test]
+    fn enterprise_opt_out_gate_blocks_queued_send_and_discards_inflight_completion() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Barrier,
+        };
+
+        let gate = Arc::new(super::EnterpriseNetGate::new(true, 1));
+        let send_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1) Deterministic barrier interleaving: worker snapshots gen=1, waits at barrier while
+        // opt_out commits (setting active=false, gen=2), then worker attempts admit_and_send.
+        let b_snap = Arc::new(Barrier::new(2));
+        let b_opt = Arc::new(Barrier::new(2));
+        let g1 = gate.clone();
+        let c1 = send_calls.clone();
+        let bs = b_snap.clone();
+        let bo = b_opt.clone();
+
+        let queued_worker = std::thread::spawn(move || {
+            let snap_gen = 1;
+            bs.wait(); // snapshot taken before opt-out
+            bo.wait(); // wait for opt-out to commit
+            g1.admit_and_send(snap_gen, || {
+                c1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+
+        b_snap.wait();
+        gate.set_state(false, 2);
+        b_opt.wait();
+
+        let queued_res = queued_worker.join().unwrap();
+        assert!(queued_res.is_err());
+        assert_eq!(send_calls.load(Ordering::SeqCst), 0);
+
+        // 2) Already-in-flight request finishes after opt-out: gate.is_admitted(1) is false so
+        // response commit MUST be discarded.
+        let gate2 = Arc::new(super::EnterpriseNetGate::new(true, 1));
+        let b_inflight_start = Arc::new(Barrier::new(2));
+        let b_inflight_end = Arc::new(Barrier::new(2));
+        let g2 = gate2.clone();
+        let bis = b_inflight_start.clone();
+        let bie = b_inflight_end.clone();
+
+        let inflight_worker = std::thread::spawn(move || {
+            let snap_gen = 1;
+            let res = g2.admit_and_send(snap_gen, || {
+                bis.wait(); // now inside in-flight network call
+                bie.wait(); // wait until opt-out happens mid-flight
+                Ok("ok-from-server")
+            });
+            // Caller checks admission/generation before committing state
+            res.is_ok() && g2.is_admitted(snap_gen)
+        });
+
+        b_inflight_start.wait();
+        gate2.set_state(false, 2);
+        b_inflight_end.wait();
+
+        let should_commit = inflight_worker.join().unwrap();
+        assert!(!should_commit);
     }
 }

@@ -517,6 +517,7 @@ fn native_notification_dry_run() {
     ));
     let state = SharedState {
         core,
+        ent_gate: Arc::new(crate::EnterpriseNetGate::new(false, 0)),
         hud: hud.clone(),
         quitting: Default::default(),
         dashboard_open: Default::default(),

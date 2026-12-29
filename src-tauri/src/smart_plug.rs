@@ -50,8 +50,160 @@ fn normalize_http_base(host: &str, port: Option<u16>) -> String {
     }
 }
 
+fn is_lan_or_local_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") || h.to_ascii_lowercase().ends_with(".local") {
+        return !h.is_empty();
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+/// Parses scheme/host/port/path_and_query for canonical endpoint binding.
+/// Scheme and host are lowercased (RFC 3986), default port is resolved (443 for https, 80 for http),
+/// and path/query + username remain strictly case-sensitive.
+pub fn canonical_smart_plug_target(cfg: &SmartPlugSettings) -> (String, String, u16, String, String) {
+    let raw = cfg.host.trim();
+    let lower = raw.to_ascii_lowercase();
+    let (scheme, after_scheme) = if lower.starts_with("https://") {
+        ("https".to_string(), &raw[8..])
+    } else if lower.starts_with("http://") {
+        ("http".to_string(), &raw[7..])
+    } else {
+        (String::new(), raw)
+    };
+
+    let split_idx = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..split_idx];
+    let path_and_query = after_scheme[split_idx..].trim_end_matches('/').to_string();
+
+    let (host_part, explicit_port) = if authority.starts_with('[') {
+        if let Some(end) = authority.find(']') {
+            let h = authority[1..end].to_ascii_lowercase();
+            let rest = &authority[end + 1..];
+            let p = rest.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+            (h, p)
+        } else {
+            (authority.to_ascii_lowercase(), None)
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if let Ok(p) = p_str.parse::<u16>() {
+            (h.to_ascii_lowercase(), Some(p))
+        } else {
+            (authority.to_ascii_lowercase(), None)
+        }
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let effective_port = explicit_port
+        .or_else(|| cfg.port.filter(|&p| p != 0))
+        .unwrap_or(default_port);
+
+    (
+        cfg.provider.trim().to_ascii_lowercase(),
+        format!("{scheme}://{host_part}:{effective_port}"),
+        effective_port,
+        path_and_query,
+        cfg.username.as_deref().unwrap_or("").trim().to_string(),
+    )
+}
+
+/// Validates Smart Plug transport security:
+/// - Rejects embedded URL userinfo (`user:pass@`) and query/fragment auth tokens.
+/// - Requires explicit `https://` whenever `username` or `password`/token is configured
+///   (blocks `http://` and implicit scheme-less hosts).
+/// - Permits unauthenticated polling only on private/local LAN hosts.
+pub fn validate_smart_plug_request(cfg: &SmartPlugSettings) -> Result<(), String> {
+    let host = cfg.host.trim();
+    if host.is_empty() {
+        return Err("Chưa nhập địa chỉ IP hoặc URL ổ cắm.".into());
+    }
+    let lower = host.to_ascii_lowercase();
+    let has_https = lower.starts_with("https://");
+    let has_http = lower.starts_with("http://");
+    let after_scheme = if has_https {
+        &host[8..]
+    } else if has_http {
+        &host[7..]
+    } else if host.contains("://") {
+        return Err("Địa chỉ ổ cắm chỉ hỗ trợ http:// hoặc https://.".into());
+    } else {
+        host
+    };
+
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Không cho phép nhúng tên đăng nhập/mật khẩu trong URL ổ cắm.".into());
+    }
+
+    if let Some(q_idx) = lower.find(['?', '#']) {
+        let query_frag = &lower[q_idx..];
+        const TOKEN_KEYS: &[&str] = &[
+            "token=",
+            "auth=",
+            "password=",
+            "pass=",
+            "passwd=",
+            "secret=",
+            "key=",
+            "api_key=",
+            "apikey=",
+            "access_token=",
+            "bearer=",
+        ];
+        if TOKEN_KEYS.iter().any(|k| query_frag.contains(k)) {
+            return Err("Không cho phép nhúng mã xác thực/token trong URL ổ cắm.".into());
+        }
+    }
+
+    let has_user = !cfg.username.as_deref().unwrap_or("").trim().is_empty();
+    let has_pass = !cfg.password.as_deref().unwrap_or("").trim().is_empty();
+    if has_user || has_pass {
+        if !has_https {
+            return Err(
+                "Ổ cắm có mật khẩu/token bắt buộc dùng https:// (không gửi thông tin xác thực qua HTTP hoặc host chưa có https://). Hãy đổi sang https:// hoặc xóa thông tin xác thực để dùng LAN không mật khẩu."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+
+    // Unauthenticated mode: allow explicit private/local LAN hosts only
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if !has_https && !is_lan_or_local_host(host_only) {
+        return Err(
+            "Ổ cắm không xác thực qua HTTP chỉ hỗ trợ địa chỉ LAN nội bộ (192.168.x.x, 10.x.x.x, localhost hoặc .local)."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn http_get_json(url: &str, bearer_or_pass: Option<&str>) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_millis(1800))
         .timeout_read(Duration::from_millis(2200))
         .timeout(Duration::from_millis(3200))
@@ -195,8 +347,7 @@ pub fn parse_tapo_json(v: &Value) -> Option<(f64, Option<f64>, Option<f64>)> {
 }
 
 pub fn poll_smart_plug(cfg: &SmartPlugSettings) -> SmartPlugTestResult {
-    let host = cfg.host.trim();
-    if host.is_empty() {
+    if let Err(msg) = validate_smart_plug_request(cfg) {
         return SmartPlugTestResult {
             ok: false,
             watts: None,
@@ -206,9 +357,11 @@ pub fn poll_smart_plug(cfg: &SmartPlugSettings) -> SmartPlugTestResult {
             energy_counter_kind: None,
             month_energy_kwh: None,
             provider_label: None,
-            error: Some("Chưa nhập địa chỉ IP hoặc URL ổ cắm.".into()),
+            error: Some(msg),
         };
     }
+
+    let host = cfg.host.trim();
 
     match cfg.provider.as_str() {
         "shelly" => {
@@ -457,5 +610,111 @@ mod tests {
         let ha = json!({ "entity_id": "sensor.pc_power", "state": "139.2" });
         let w_ha = extract_json_number_by_path(&ha, "state").unwrap();
         assert!((w_ha - 139.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn smart_plug_enforces_https_for_credentials_blocks_redirects_and_allows_unauth_lan() {
+        let mut cfg = SmartPlugSettings {
+            enabled: true,
+            provider: "shelly".into(),
+            host: "192.168.1.50".into(),
+            port: Some(80),
+            ..SmartPlugSettings::default()
+        };
+        assert!(validate_smart_plug_request(&cfg).is_ok());
+
+        // Implicit host + credential MUST be rejected (never defaults to http:// with auth)
+        cfg.password = Some("ha_secret_token".into());
+        assert!(validate_smart_plug_request(&cfg).is_err());
+
+        // Explicit http:// + credential MUST be rejected
+        cfg.host = "http://192.168.1.50".into();
+        assert!(validate_smart_plug_request(&cfg).is_err());
+
+        // Explicit https:// + credential is allowed
+        cfg.host = "https://plug.corp.local".into();
+        assert!(validate_smart_plug_request(&cfg).is_ok());
+
+        // Embedded userinfo & query token rejected even over https://
+        cfg.host = "https://user:pass@192.168.1.50".into();
+        assert!(validate_smart_plug_request(&cfg).is_err());
+        cfg.password = None;
+        cfg.host = "http://192.168.1.50/rpc?token=abc".into();
+        assert!(validate_smart_plug_request(&cfg).is_err());
+
+        // Bare hostname without .local or IP MUST be rejected on HTTP unauthenticated mode
+        cfg.password = None;
+        cfg.host = "intranet-server".into();
+        assert!(validate_smart_plug_request(&cfg).is_err());
+
+        // Case-sensitive path & username must be distinguished by canonical_smart_plug_target
+        let a = SmartPlugSettings {
+            provider: "generic-http".into(),
+            host: "HTTPS://Plug.Local/Api/Power".into(),
+            port: Some(443),
+            username: Some("Admin".into()),
+            ..SmartPlugSettings::default()
+        };
+        let b_same = SmartPlugSettings {
+            provider: "generic-http".into(),
+            host: "https://plug.local:443/Api/Power".into(),
+            port: Some(80), // explicit port in URL (443) takes precedence
+            username: Some("Admin".into()),
+            ..SmartPlugSettings::default()
+        };
+        assert_eq!(canonical_smart_plug_target(&a), canonical_smart_plug_target(&b_same));
+
+        let c_diff_path_case = SmartPlugSettings {
+            host: "https://plug.local/api/power".into(),
+            ..a.clone()
+        };
+        assert_ne!(
+            canonical_smart_plug_target(&a),
+            canonical_smart_plug_target(&c_diff_path_case)
+        );
+
+        let d_diff_user_case = SmartPlugSettings {
+            username: Some("admin".into()),
+            ..a.clone()
+        };
+        assert_ne!(
+            canonical_smart_plug_target(&a),
+            canonical_smart_plug_target(&d_diff_user_case)
+        );
+
+        // Mock loopback proves poll_smart_plug never sends credentials over HTTP
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let mut bad_cfg = SmartPlugSettings {
+            enabled: true,
+            provider: "shelly".into(),
+            host: format!("http://{addr}"),
+            password: Some("secret-bearer".into()),
+            ..SmartPlugSettings::default()
+        };
+        let res = poll_smart_plug(&bad_cfg);
+        assert!(!res.ok);
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+
+        // Also test implicit host without scheme + credential against loopback port
+        bad_cfg.host = addr.to_string();
+        assert!(!poll_smart_plug(&bad_cfg).ok);
+        assert!(listener.accept().is_err());
+
+        // HTTP 302 redirect on unauthenticated local LAN must NOT be followed
+        let r_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind redirect");
+        let r_addr = r_listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = r_listener.accept() {
+                use std::io::Write;
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/steal\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+        let redir_res = http_get_json(&format!("http://{r_addr}/status"), None);
+        assert!(redir_res.is_err());
+        let _ = h.join();
     }
 }

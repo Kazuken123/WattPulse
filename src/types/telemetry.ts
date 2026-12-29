@@ -69,6 +69,7 @@ export interface SmartPlugSettings {
   port?: number;
   username?: string;
   password?: string;
+  hasPassword?: boolean;
   jsonPowerPath?: string;
   jsonEnergyPath?: string;
   pollIntervalSec: number;
@@ -738,6 +739,7 @@ export interface WattPulseBridge {
   setAppModeAdminPortal?: (serverUrl?: string) => Promise<EnterpriseActionResult<AppSettings>>;
   enterpriseEnroll?: (req: EnterpriseEnrollRequest) => Promise<EnterpriseActionResult<AppSettings>>;
   enterpriseUnenroll?: (req: EnterpriseUnenrollRequest) => Promise<EnterpriseActionResult<AppSettings>>;
+  enterpriseLocalOptOut?: () => Promise<EnterpriseActionResult<AppSettings>>;
   enterpriseSyncNow?: () => Promise<EnterpriseActionResult<AppSettings>>;
 }
 

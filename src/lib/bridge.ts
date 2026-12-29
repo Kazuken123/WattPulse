@@ -119,6 +119,8 @@ export function createTauriBridge(): WattPulseBridge {
       invoke<EnterpriseActionResult<AppSettings>>('enterprise_enroll', { req }),
     enterpriseUnenroll: (req: EnterpriseUnenrollRequest) =>
       invoke<EnterpriseActionResult<AppSettings>>('enterprise_unenroll', { req }),
+    enterpriseLocalOptOut: () =>
+      invoke<EnterpriseActionResult<AppSettings>>('enterprise_local_opt_out'),
     enterpriseSyncNow: () => invoke<EnterpriseActionResult<AppSettings>>('enterprise_sync_now'),
   };
 }

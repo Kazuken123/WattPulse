@@ -91,10 +91,17 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
         return Err("Vui lòng nhập địa chỉ Enterprise Server.".into());
     }
     let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err("Địa chỉ máy chủ phải bắt đầu bằng http:// hoặc https://.".into());
+    if lower.starts_with("http://") {
+        return Err(
+            "Kết nối Enterprise bắt buộc sử dụng https:// để bảo vệ token và thông tin xác thực."
+                .into(),
+        );
     }
-    if trimmed.len() < 10 {
+    let Some(rest) = lower.strip_prefix("https://") else {
+        return Err("Địa chỉ Enterprise Server phải bắt đầu bằng https://.".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || trimmed.len() < 11 {
         return Err("Địa chỉ Enterprise Server không hợp lệ.".into());
     }
     Ok(trimmed.to_string())
@@ -216,6 +223,7 @@ pub fn enroll_with_server(
     });
 
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build();
@@ -240,6 +248,7 @@ pub fn send_heartbeat(
 ) -> Result<HeartbeatServerResponse, String> {
     let base = normalize_server_url(server_url)?;
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(4))
         .timeout(Duration::from_secs(8))
         .build();
@@ -262,6 +271,7 @@ pub fn unenroll_with_server(
 ) -> Result<(), (String, bool)> {
     let base = normalize_server_url(server_url).map_err(|e| (e, false))?;
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build();
@@ -289,13 +299,70 @@ mod tests {
     use crate::types::BatteryTelemetry;
 
     #[test]
-    fn normalize_server_url_rejects_non_http_and_trims_slashes() {
+    fn normalize_server_url_requires_https_and_rejects_http_or_userinfo() {
         assert_eq!(
-            normalize_server_url("  http://192.168.1.50:4780/// ").unwrap(),
-            "http://192.168.1.50:4780"
+            normalize_server_url("  https://energy.corp.local:4780/// ").unwrap(),
+            "https://energy.corp.local:4780"
         );
+        assert!(normalize_server_url("http://192.168.1.50:4780").is_err());
+        assert!(normalize_server_url("https://user:pass@energy.corp.local").is_err());
         assert!(normalize_server_url("ftp://bad.host").is_err());
         assert!(normalize_server_url("").is_err());
+    }
+
+    #[test]
+    fn enterprise_calls_fail_closed_before_sending_to_legacy_http_loopback() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+
+        let enroll_res = enroll_with_server(
+            &EnrollRequest {
+                server_url: url.clone(),
+                enrollment_key: "KEY-123".into(),
+                display_name: "PC-1".into(),
+                department: "Eng".into(),
+            },
+            None,
+        );
+        assert!(enroll_res.is_err());
+
+        let hb_res = send_heartbeat(
+            &url,
+            "wp_dev_secret",
+            &HeartbeatPayload {
+                ts: 1,
+                wall_watts: 50.0,
+                cpu_watts: 20.0,
+                gpu_watts: 10.0,
+                today_kwh: 0.1,
+                month_kwh: 1.0,
+                active_sec: 10.0,
+                power_mode: "balanced".into(),
+                on_battery: false,
+                battery_pct: None,
+                os_platform: "windows".into(),
+                form_factor: "desktop".into(),
+                app_version: "2.2.0".into(),
+            },
+        );
+        assert!(hb_res.is_err());
+
+        let unenroll_res = unenroll_with_server(
+            &url,
+            "wp_dev_secret",
+            &UnenrollRequest {
+                unenroll_otp: "123456".into(),
+                admin_email: "".into(),
+                admin_password: "".into(),
+                totp_code: "".into(),
+            },
+        );
+        assert!(unenroll_res.is_err());
+
+        // Listener must never receive a single connection attempt
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
     }
 
     #[test]

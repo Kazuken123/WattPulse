@@ -127,6 +127,8 @@ pub struct SmartPlugSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_password: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub json_power_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json_energy_path: Option<String>,
@@ -142,6 +144,7 @@ impl Default for SmartPlugSettings {
             port: Some(80),
             username: Some(String::new()),
             password: Some(String::new()),
+            has_password: None,
             json_power_path: Some("apower".into()),
             json_energy_path: None,
             poll_interval_sec: 2,

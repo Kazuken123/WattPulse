@@ -315,6 +315,24 @@ export function App() {
     return { ok: true };
   }, []);
 
+  const handleLocalEnterpriseOptOut = useCallback(async () => {
+    setAdminSession(null);
+    if (window.wattpulse?.enterpriseLocalOptOut) {
+      const res = await window.wattpulse.enterpriseLocalOptOut();
+      if (res.ok && res.settings) {
+        confirmedSettings.current = res.settings;
+        setSettings(res.settings);
+      }
+      return { ok: res.ok, error: res.error };
+    }
+    previewDeviceTokenRef.current = null;
+    setSettings((prev) => ({
+      ...prev,
+      enterprise: DEFAULT_ENTERPRISE_SETTINGS,
+    }));
+    return { ok: true };
+  }, []);
+
   const handleAdminAuthenticated = useCallback(async (session: AdminSessionState) => {
     setAdminSession(session);
     if (window.wattpulse?.setAppModeAdminPortal) {
@@ -576,6 +594,7 @@ export function App() {
                     onOpenModeSelector={handleOpenModeSelector}
                     onSyncEnterpriseNow={handleSyncEnterpriseNow}
                     onUnenrollEnterprise={handleUnenrollEnterprise}
+                    onLocalEnterpriseOptOut={handleLocalEnterpriseOptOut}
                   />
                 )}
             </PageTransition>
