@@ -144,6 +144,13 @@ pub struct EnergyStore {
 
 impl EnergyStore {
     pub fn open(base_dir: &Path) -> Result<Self, String> {
+        Self::open_with_backend(base_dir, &OsSecretBackend)
+    }
+
+    pub(crate) fn open_with_backend(
+        base_dir: &Path,
+        backend: &dyn SecretBackend,
+    ) -> Result<Self, String> {
         fs::create_dir_all(base_dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let db_path = base_dir.join("wattpulse.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("sqlite open failed: {e}"))?;
@@ -201,7 +208,7 @@ impl EnergyStore {
         };
 
         store.load_or_migrate()?;
-        let _ = store.migrate_legacy_secrets_with_backend(&OsSecretBackend);
+        let _ = store.migrate_legacy_secrets_with_backend(backend);
         Ok(store)
     }
 
@@ -3199,11 +3206,38 @@ mod tests {
 
     #[test]
     fn fresh_install_starts_unset_and_employee_mode_blocks_ipc_tariff_and_mode_tampering() {
+        struct MockTokenBackend;
+        impl SecretBackend for MockTokenBackend {
+            fn seal(&self, _account: &str, plaintext: &str) -> Result<String, String> {
+                Ok(format!(
+                    "dpapi:v1:{}",
+                    base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        plaintext.as_bytes()
+                    )
+                ))
+            }
+            fn unseal(&self, _account: &str, stored: &str) -> Result<String, String> {
+                let b64 = stored
+                    .strip_prefix("dpapi:v1:")
+                    .ok_or_else(|| "bad".to_string())?;
+                let bytes = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b64,
+                )
+                .map_err(|e| e.to_string())?;
+                String::from_utf8(bytes).map_err(|e| e.to_string())
+            }
+            fn delete_ref(&self, _stored_ref: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
         let tmp = std::env::temp_dir().join(format!(
             "wattpulse-ent-lock-test-{}",
             Local::now().timestamp_nanos_opt().unwrap_or(0)
         ));
-        let mut store = EnergyStore::open(&tmp).unwrap();
+        let mut store = EnergyStore::open_with_backend(&tmp, &MockTokenBackend).unwrap();
         assert_eq!(store.settings().enterprise.app_mode, "unset");
 
         // Enroll into locked enterprise_employee mode
@@ -3213,7 +3247,9 @@ mod tests {
         store.settings_mut().tariff_mode = "fixed".into();
         store.settings_mut().fixed_rate_vnd = 4000.0;
         store.settings_mut().vat_percent = 10.0;
-        store.set_enterprise_device_token("wp_dev_secret_token").expect("set token");
+        store
+            .set_enterprise_device_token_with_backend(&MockTokenBackend, "wp_dev_secret_token")
+            .expect("set token");
         store.save_settings();
 
         // Attempt to tamper via generic update_settings IPC patch
@@ -3239,7 +3275,7 @@ mod tests {
         let serialized_settings = serde_json::to_string(&after).unwrap();
         assert!(!serialized_settings.contains("wp_dev_secret_token"));
         assert_eq!(
-            store.enterprise_device_token().as_deref(),
+            store.enterprise_device_token_with_backend(&MockTokenBackend).as_deref(),
             Some("wp_dev_secret_token")
         );
 
@@ -3544,11 +3580,13 @@ mod tests {
         let after_unrelated = store.read_meta("settings").unwrap();
         assert!(after_unrelated.contains("plug_legacy_pw"));
 
-        // Simulated restart with real OS backend (EnergyStore::open runs OsSecretBackend migration automatically)
+        // Simulated restart with deterministic backend (open_with_backend runs migration automatically)
         drop(store);
-        let mut restarted = EnergyStore::open(&tmp).expect("reopen");
+        let mut restarted = EnergyStore::open_with_backend(&tmp, &MockSealBackend).expect("reopen");
         assert_eq!(
-            restarted.enterprise_device_token().as_deref(),
+            restarted
+                .enterprise_device_token_with_backend(&MockSealBackend)
+                .as_deref(),
             Some("wp_dev_legacy_plain")
         );
         let persisted_tok = restarted.read_meta("enterprise_device_token").unwrap();

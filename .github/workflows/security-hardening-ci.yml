@@ -13,6 +13,8 @@ jobs:
   frontend:
     name: Frontend, Math Proofs & Enterprise Server
     runs-on: ubuntu-latest
+    env:
+      TAURI_APT_PACKAGES: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev libssl-dev
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,6 +24,15 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             enterprise/server/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: rust-security-hardening
+          workspaces: './src-tauri -> target'
+      - name: Install Linux Tauri dependencies for verify:math Layer 3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $TAURI_APT_PACKAGES
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm run verify:math
