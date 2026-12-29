@@ -27,7 +27,7 @@ Theo dõi công suất PC và laptop, ước tính tiền điện theo biểu gi
 | macOS · Beta | [Universal (.dmg) cho Apple Silicon và Intel](https://github.com/Kazuken123/WattPulse/releases/download/v2.2.0/WattPulse_2.2.0_universal.dmg) |
 | Linux x64 · Beta | [Debian và Ubuntu (.deb)](https://github.com/Kazuken123/WattPulse/releases/download/v2.2.0/WattPulse_2.2.0_amd64.deb) · [AppImage](https://github.com/Kazuken123/WattPulse/releases/download/v2.2.0/WattPulse_2.2.0_amd64.AppImage) |
 
-Các tệp Windows chưa được ký số. Bạn có thể đối chiếu tệp tải về với [mã SHA-256 của cả 5 gói](https://github.com/Kazuken123/WattPulse/releases/download/v2.2.0/SHA256SUMS.txt).
+Các tệp Windows `v2.2.0` hiện **chưa được ký số**. Bạn có thể đối chiếu mã băm toàn vẹn tệp trong [SHA256SUMS.txt](https://github.com/Kazuken123/WattPulse/releases/download/v2.2.0/SHA256SUMS.txt) (đây là mã kiểm tra toàn vẹn, không phải chữ ký số). Dự án đang chuẩn bị hồ sơ đề nghị ký số mã nguồn mở miễn phí qua SignPath Foundation (chưa nộp hoặc được duyệt; chưa được cấp chứng thư). Xem thêm [Chính sách ký số (dự thảo chờ duyệt)](docs/code-signing-policy.md) và [Chính sách quyền riêng tư](docs/privacy.md).
 
 [Ghi chú v2.2.0](https://github.com/Kazuken123/WattPulse/releases/tag/v2.2.0) · [Bản trước v2.1.0](https://github.com/Kazuken123/WattPulse/releases/tag/v2.1.0) · [Tất cả bản phát hành](https://github.com/Kazuken123/WattPulse/releases) · [Nhật ký thay đổi](CHANGELOG.md)
 
@@ -85,7 +85,7 @@ npm run tauri:build
 
 WattPulse estimates PC and laptop power use in watts, tracks energy in kWh and forecasts electricity costs in Vietnamese đồng. Hardware sensors vary by device. A compatible smart plug can provide readings at the wall.
 
-1. [Download WattPulse](#tải-về-và-bắt-đầu) for Windows x64, macOS (beta) or Linux x64 (beta). The Windows files are unsigned. The app interface is in Vietnamese.
+1. [Download WattPulse](#tải-về-và-bắt-đầu) for Windows x64, macOS (beta) or Linux x64 (beta). The `v2.2.0` Windows binaries are currently unsigned (free open-source signing via SignPath Foundation is planned; not yet approved). See [Privacy Policy](docs/privacy.md) and [Code Signing Policy](docs/code-signing-policy.md). The app interface is in Vietnamese.
 2. Open **Cài đặt → Giá điện** (Settings → Electricity rates). Choose a tiered EVN tariff or **Giá cố định** for a flat rate in ₫/kWh.
 3. Check **Tổng quan** (Overview) for daily energy use and **Ứng dụng** (Apps) for estimated usage by app.
 4. Open **Cài đặt → HUD** to enable the floating monitor. Each preview lasts 10 seconds, then the pixel mascot resumes the animation for your current activity. On Windows, **Ctrl + Shift + W** toggles the HUD.
