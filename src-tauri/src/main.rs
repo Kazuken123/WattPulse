@@ -201,6 +201,48 @@ impl EnterpriseNetGate {
         }
         f()
     }
+
+    fn admit_pre_enroll<T, F>(&self, expected_gen: u64, f: F) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        let _send_guard = self
+            .send_lock
+            .lock()
+            .map_err(|_| "Enterprise send gate poisoned".to_string())?;
+        let valid = self
+            .state
+            .lock()
+            .map(|g| !g.active && g.generation == expected_gen)
+            .unwrap_or(false);
+        if !valid {
+            return Err("Yêu cầu kích hoạt Enterprise đã bị hủy do trạng thái cục bộ đã thay đổi.".into());
+        }
+        f()
+    }
+}
+
+fn finalize_post_enroll_result(store: &EnergyStore, enroll_gen: u64) -> EnterpriseActionResult {
+    let current = redact_settings_from_store(store);
+    if store.enterprise_generation() != enroll_gen
+        || store.settings().enterprise.app_mode != "enterprise_employee"
+    {
+        return EnterpriseActionResult {
+            ok: false,
+            settings: Some(current),
+            error: Some(
+                "Kích hoạt đã bị hủy bởi thao tác ngừng kết nối hoặc đổi chế độ cục bộ."
+                    .into(),
+            ),
+            requires_totp: None,
+        };
+    }
+    EnterpriseActionResult {
+        ok: true,
+        settings: Some(current),
+        error: None,
+        requires_totp: None,
+    }
 }
 
 struct SharedState {
@@ -1591,10 +1633,10 @@ async fn enterprise_enroll(
             .map(|c| (c.latest_snapshot.clone(), c.store.enterprise_generation()))
             .unwrap_or((None, 0));
 
-        match enroll_with_server(&req, snap_opt.as_ref()) {
+        match ent_gate.admit_pre_enroll(start_gen, || enroll_with_server(&req, snap_opt.as_ref())) {
             Ok((base_url, resp)) => {
                 let now_ms = Local::now().timestamp_millis();
-                let (saved, hb_payload_opt, enroll_gen) = {
+                let (hb_payload_opt, enroll_gen) = {
                     let mut core = match core_arc.lock() {
                         Ok(g) => g,
                         Err(_) => {
@@ -1650,7 +1692,7 @@ async fn enterprise_enroll(
                         .as_ref()
                         .map(|snap| build_heartbeat_payload(snap, core.store.settings()));
                     emit_settings(&app_clone, &s_clone);
-                    (s_clone, hb, new_gen)
+                    (hb, new_gen)
                 };
 
                 if let Some(hb) = hb_payload_opt {
@@ -1659,11 +1701,14 @@ async fn enterprise_enroll(
                     });
                 }
 
-                EnterpriseActionResult {
-                    ok: true,
-                    settings: Some(saved),
-                    error: None,
-                    requires_totp: None,
+                match core_arc.lock() {
+                    Ok(core) => finalize_post_enroll_result(&core.store, enroll_gen),
+                    Err(_) => EnterpriseActionResult {
+                        ok: false,
+                        settings: None,
+                        error: Some("Lock error".into()),
+                        requires_totp: None,
+                    },
                 }
             }
             Err(err) => EnterpriseActionResult {
@@ -1688,7 +1733,7 @@ async fn enterprise_unenroll(
     let ent_gate = state.ent_gate.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (server_url, token_opt) = {
+        let (server_url, token_opt, start_gen) = {
             let core = match core_arc.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -1703,6 +1748,7 @@ async fn enterprise_unenroll(
             (
                 core.store.settings().enterprise.server_url.clone(),
                 core.store.enterprise_device_token(),
+                core.store.enterprise_generation(),
             )
         };
 
@@ -1715,7 +1761,17 @@ async fn enterprise_unenroll(
             };
         };
 
-        match unenroll_with_server(&server_url, &device_token, &req) {
+        let unenroll_res = ent_gate.admit_and_send(start_gen, || {
+            unenroll_with_server(&server_url, &device_token, &req).map_err(|(m, totp)| {
+                if totp {
+                    format!("TOTP:{m}")
+                } else {
+                    m
+                }
+            })
+        });
+
+        match unenroll_res {
             Ok(()) => {
                 let saved = {
                     let mut core = match core_arc.lock() {
@@ -1729,6 +1785,14 @@ async fn enterprise_unenroll(
                             }
                         }
                     };
+                    if core.store.enterprise_generation() != start_gen {
+                        return EnterpriseActionResult {
+                            ok: core.store.settings().enterprise.app_mode != "enterprise_employee",
+                            settings: Some(redact_settings_from_store(&core.store)),
+                            error: None,
+                            requires_totp: None,
+                        };
+                    }
                     match core.store.enterprise_local_opt_out_checked() {
                         Ok(_) => {
                             ent_gate.set_state(false, core.store.enterprise_generation());
@@ -1753,12 +1817,26 @@ async fn enterprise_unenroll(
                     requires_totp: None,
                 }
             }
-            Err((msg, req_totp)) => EnterpriseActionResult {
-                ok: false,
-                settings: None,
-                error: Some(msg),
-                requires_totp: if req_totp { Some(true) } else { None },
-            },
+            Err(raw_msg) => {
+                let (req_totp, msg) = if let Some(rest) = raw_msg.strip_prefix("TOTP:") {
+                    (true, rest.to_string())
+                } else {
+                    (false, raw_msg)
+                };
+                let cur_snap = core_arc.lock().ok().and_then(|core| {
+                    if core.store.enterprise_generation() != start_gen {
+                        Some(redact_settings_from_store(&core.store))
+                    } else {
+                        None
+                    }
+                });
+                EnterpriseActionResult {
+                    ok: false,
+                    settings: cur_snap,
+                    error: Some(msg),
+                    requires_totp: if req_totp { Some(true) } else { None },
+                }
+            }
         }
     })
     .await
@@ -2875,5 +2953,26 @@ mod tests {
 
         let should_commit = inflight_worker.join().unwrap();
         assert!(!should_commit);
+
+        // 3) Pre-enrollment admission rejects stale generation, and post-enroll result helper
+        // returns ok:false + current personal settings when local opt-out occurred during initial heartbeat
+        let pre_gate = Arc::new(super::EnterpriseNetGate::new(false, 5));
+        assert!(pre_gate.admit_pre_enroll(4, || Ok(())).is_err());
+        assert!(pre_gate.admit_pre_enroll(5, || Ok(())).is_ok());
+
+        let tmp = std::env::temp_dir().join("wattpulse_test_post_enroll_race");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut store = super::EnergyStore::open(&tmp).expect("open store");
+        store.settings_mut().enterprise.app_mode = "enterprise_employee".into();
+        let enroll_gen = store.bump_enterprise_generation();
+        // Simulate local opt-out happening while initial heartbeat is in flight
+        store.enterprise_local_opt_out_checked().expect("opt out");
+        let res = super::finalize_post_enroll_result(&store, enroll_gen);
+        assert!(!res.ok);
+        assert_eq!(
+            res.settings.as_ref().map(|s| s.enterprise.app_mode.as_str()),
+            Some("personal")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
