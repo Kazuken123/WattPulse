@@ -1300,6 +1300,7 @@ impl EnergyStore {
             cpu_sensor_real: raw.cpu_sensor_real,
             cpu_util_pct: r1(raw.cpu_util_pct),
             cpu_temp_c: r1(raw.cpu_temp_c),
+            thermal_history: Default::default(),
             cpu_temp_source: raw.cpu_temp_source,
             cpu_temp_age_ms: raw.cpu_temp_age_ms,
             gpu_watts: r1(sanitize_comp_w(raw.gpu_watts)),

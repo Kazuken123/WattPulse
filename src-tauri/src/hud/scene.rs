@@ -14,6 +14,8 @@ pub enum HudSceneKind {
     Video,
 }
 
+pub const GAME_CHART_DIP: i32 = 42;
+
 impl HudSceneKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -61,8 +63,8 @@ impl HudSceneKind {
         match (self, expanded) {
             (Self::Standard, false) => 124,
             (Self::Standard, true) => 220,
-            (Self::Game, false) => 152,
-            (Self::Game, true) => 248,
+            (Self::Game, false) => 152 + GAME_CHART_DIP,
+            (Self::Game, true) => 248 + GAME_CHART_DIP,
             (Self::Render, false) => 154,
             (Self::Render, true) => 250,
             (Self::Video, false) => 122,

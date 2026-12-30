@@ -7,6 +7,13 @@ mod enterprise;
 mod hud;
 #[allow(dead_code)]
 mod idle_policy;
+mod system_keep_awake;
+#[cfg(windows)]
+mod orca_power;
+#[cfg(windows)]
+mod windows_idle_timers;
+#[cfg(windows)]
+mod system_power_request;
 mod media_activity;
 mod savings;
 mod sensors;
@@ -16,6 +23,7 @@ mod srum;
 mod tariff;
 #[cfg(target_os = "windows")]
 mod thermal;
+mod thermal_history;
 mod types;
 
 #[cfg(target_os = "windows")]
@@ -397,6 +405,9 @@ fn build_hud_render_data(
     };
 
     if let Some(s) = snap {
+        if scene == hud::HudSceneKind::Game {
+            d.thermal_history = Arc::new(s.thermal_history.clone());
+        }
         d.wall_watts = s.wall_watts;
         d.cpu_watts = s.cpu_watts;
         d.cpu_util_pct = s.cpu_util_pct;
@@ -599,6 +610,22 @@ fn get_initial_state(state: tauri::State<'_, SharedState>) -> Result<InitialStat
 }
 
 #[tauri::command]
+async fn read_windows_idle_timers() -> Option<types::WindowsIdleTimers> {
+    #[cfg(windows)]
+    { windows_idle_timers::read() }
+    #[cfg(not(windows))]
+    { None }
+}
+
+#[tauri::command]
+fn open_windows_power_settings() -> bool {
+    #[cfg(windows)]
+    { windows_idle_timers::open_settings() }
+    #[cfg(not(windows))]
+    { false }
+}
+
+#[tauri::command]
 fn update_settings(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
@@ -608,6 +635,16 @@ fn update_settings(
     let (saved, hud_data) = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         let saved = merge_dashboard_settings(&mut core.store, patch);
+        core.automation.configure_orca_power(&saved.power_automation.idle_policy);
+        if !system_keep_awake::policy_enabled(&saved.power_automation.idle_policy) {
+            core.automation.release_system_keep_awake();
+            if let Some(idle_status) = core.latest_snapshot.as_mut()
+                .and_then(|snap| snap.automation.as_mut())
+                .and_then(|automation| automation.idle_status.as_mut())
+            {
+                idle_status.system_keep_awake_active = false;
+            }
+        }
         let hud_data = core.build_hud();
         let _ = app.emit("wattpulse:settings", &saved);
         (saved, hud_data)
@@ -1330,6 +1367,13 @@ fn reset_history(app: AppHandle, state: tauri::State<'_, SharedState>) -> Result
     let hist = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         core.store.reset_history();
+        if let Some(snap) = &mut core.latest_snapshot {
+            snap.thermal_history = Default::default();
+            let mut update = snap.clone();
+            core.store.strip_sent_icons_from_snapshot(&mut update);
+            let _ = app.emit("wattpulse:tick", &update);
+            state.hud.update(core.build_hud());
+        }
         core.store.build_incremental_history_payload()
     };
     let _ = app.emit("wattpulse:history", &hist);
@@ -1709,6 +1753,7 @@ fn main() {
     #[cfg(windows)]
     let notices = controller.notices.clone();
     let automation = PowerAutomationEngine::new(Box::new(controller));
+    automation.configure_orca_power(&init_settings.power_automation.idle_policy);
     let core = Arc::new(Mutex::new(AppCore {
         store,
         automation,
@@ -2035,12 +2080,15 @@ fn main() {
 
                     while !quit_t.load(Ordering::Relaxed) {
                         #[cfg(windows)]
-                        let unsaved_keys = match core_t.lock() {
-                            Ok(core) => core.store.settings().power_automation.idle_policy.unsaved_work_app_keys.clone(),
+                        let (unsaved_keys, sample_compute) = match core_t.lock() {
+                            Ok(core) => {
+                                let policy = &core.store.settings().power_automation.idle_policy;
+                                (policy.unsaved_work_app_keys.clone(), system_keep_awake::policy_enabled(policy))
+                            }
                             Err(_) => break,
                         };
                         #[cfg(windows)]
-                        let raw = collector.collect_tick(&unsaved_keys);
+                        let raw = collector.collect_tick(&unsaved_keys, sample_compute);
                         #[cfg(not(windows))]
                         let raw = collector.collect_tick();
                         let loop_wall_ms = if raw.ts > 0 {
@@ -2062,6 +2110,9 @@ fn main() {
                                 Ok(g) => g,
                                 Err(_) => break,
                             };
+                            if quit_t.load(Ordering::SeqCst) {
+                                break;
+                            }
                             #[cfg(windows)]
                             if core.store.settings().power_automation.idle_policy.unsaved_work_app_keys != unsaved_keys {
                                 // Sample again before evaluating power rules against newly protected apps.
@@ -2103,6 +2154,11 @@ fn main() {
                                 && automation.is_monitor_off_for_idle(raw.idle_sec);
                             let mut snap =
                                 store.record_tick_with_options(&raw, sp_fresh, mon_off_for_idle);
+                            // Advance once per collected tick, never on IPC re-emits or HUD paints.
+                            if let Some(previous) = latest_snapshot {
+                                snap.thermal_history = std::mem::take(&mut previous.thermal_history);
+                            }
+                            snap.thermal_history.observe(&raw);
                             let auto_out = {
                                 let (settings_ref, icons_ref, bp_mut) = store.automation_inputs_mut();
                                 automation.process_tick(&raw, &snap, settings_ref, icons_ref, bp_mut)
@@ -2313,6 +2369,8 @@ fn main() {
             cancel_power_countdown,
             snooze_power_countdown,
             run_idle_rule_diagnostic,
+            read_windows_idle_timers,
+            open_windows_power_settings,
             run_baseline_calibration,
             send_test_notification,
             dismiss_alert,
@@ -2345,6 +2403,13 @@ fn main() {
         .expect("Failed to build WattPulse Tauri application");
 
     app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<SharedState>() {
+                if let Ok(mut core) = state.core.lock() {
+                    core.automation.release_keep_awake_on_exit();
+                }
+            }
+        }
         if let RunEvent::ExitRequested { api, .. } = event {
             let is_quitting = app_handle
                 .try_state::<SharedState>()
@@ -2420,6 +2485,7 @@ mod tests {
         {
             let mut store = super::EnergyStore::open(&path).unwrap();
             let mut stale = serde_json::to_value(store.settings().power_automation.idle_policy.clone()).unwrap();
+            stale.as_object_mut().unwrap().remove("keepSystemAwakeForOrca");
             let now = 1_700_000_000_000;
             super::apply_keep_awake_oneshot_mutation(
                 &mut store.settings_mut().power_automation.idle_policy,
@@ -2435,13 +2501,22 @@ mod tests {
             assert_eq!(idle.one_shot_until_ms, Some(now + 30 * 60_000));
             assert_eq!(idle.one_shot_label.as_deref(), Some("Khay hệ thống"));
             assert!(idle.dry_run);
+            assert!(!idle.keep_system_awake_for_orca);
 
             let saved = super::merge_dashboard_settings(&mut store, serde_json::json!({
-                "powerAutomation": { "idlePolicy": { "protectUnsavedWork": false } }
+                "powerAutomation": { "idlePolicy": {
+                    "protectUnsavedWork": false, "keepSystemAwakeForOrca": true
+                } }
             }));
             assert!(saved.power_automation.idle_policy.dry_run);
             assert!(!saved.power_automation.idle_policy.protect_unsaved_work);
             assert_eq!(saved.power_automation.idle_policy.one_shot_until_ms, idle.one_shot_until_ms);
+        }
+        {
+            let reopened = super::EnergyStore::open(&path).unwrap();
+            let idle = &reopened.settings().power_automation.idle_policy;
+            assert!(idle.keep_system_awake_for_orca && idle.dry_run);
+            assert_eq!(idle.one_shot_label.as_deref(), Some("Khay hệ thống"));
         }
         let resolved = path.canonicalize().unwrap();
         assert_eq!(resolved.parent(), Some(temp.canonicalize().unwrap().as_path()));

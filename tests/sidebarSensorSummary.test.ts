@@ -1,5 +1,10 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { buildComputeMetricBlocks } from '../src/components/SidebarSensorSummary';
+import {
+  buildComputeMetricBlocks,
+  SidebarSensorSummary,
+} from '../src/components/SidebarSensorSummary';
 import type { LiveSnapshot } from '../src/types/telemetry';
 
 function makeSnapshot(overrides: Partial<LiveSnapshot> = {}): LiveSnapshot {
@@ -204,5 +209,45 @@ describe('SidebarSensorSummary compute metric blocks', () => {
     expect(gpuPdhMatched.tempText).toBe('—');
     expect(gpuPdhMatched.hasTemp).toBe(false);
     expect(gpuPdhMatched.loadText).toBe('44%');
+  });
+
+  it('retains compact sidebar UI hooks alongside thermal provenance, staleness, and unavailable GPU load markup', () => {
+    const acpiHtml = renderToStaticMarkup(
+      createElement(SidebarSensorSummary, {
+        snapshot: makeSnapshot({
+          cpuTempC: 45.6,
+          cpuTempSource: 'acpi-zone',
+          gpuTempC: 66.6,
+          gpuTempSource: 'nvml',
+          gpuUtilPct: 0,
+          gpuUtilSource: 'unavailable',
+        }),
+      })
+    );
+
+    expect(acpiHtml).toContain('sidebar-sensor-watts');
+    expect(acpiHtml).toContain('sidebar-sensor-compute');
+    expect(acpiHtml).toContain('sidebar-compute-card');
+    expect(acpiHtml).toContain('sidebar-sensor-secondary');
+    expect(acpiHtml).toContain('sidebar-sensor-tariff');
+    expect(acpiHtml).toContain('mt-0.5 font-semibold');
+    expect(acpiHtml).toContain('·ACPI');
+    expect(acpiHtml).toContain('Nhiệt độ vùng ACPI (dự phòng, không phải gói CPU): 46°C');
+    expect(acpiHtml).toContain('text-[var(--text-secondary)]');
+    expect(acpiHtml).toContain('Nhiệt độ GPU (NVML): 67°C');
+    expect(acpiHtml).toContain('>—</dd>');
+
+    const staleHtml = renderToStaticMarkup(
+      createElement(SidebarSensorSummary, {
+        snapshot: makeSnapshot({
+          cpuTempC: 63.4,
+          cpuTempSource: 'shm-intel-msr',
+          cpuTempAgeMs: 6200,
+        }),
+      })
+    );
+    expect(staleHtml).toContain('·6s');
+    expect(staleHtml).toContain('Nhiệt độ gói CPU (mẫu cách đây 6 giây): 63°C');
+    expect(staleHtml).toContain('mt-0.5 font-semibold');
   });
 });

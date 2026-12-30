@@ -140,17 +140,17 @@ export function SidebarSensorSummary({ snapshot }: SidebarSensorSummaryProps) {
 
       {snapshot && computeBlocks && secondaryRows && (
         <>
-          <div className="px-1.5 min-[1120px]:px-2 mt-1 mb-3 text-2xl font-semibold tracking-tight">
+          <div className="sidebar-sensor-watts px-1.5 min-[1120px]:px-2 mt-0.5 mb-2 text-[22px] leading-7 font-semibold tracking-tight whitespace-nowrap">
             <AnimatedNumber value={snapshot.wallWatts} formatter={(v) => formatWatts(v)} />
           </div>
 
-          <div className="space-y-2">
+          <div className="sidebar-sensor-compute space-y-1.5">
             {computeBlocks.map((block) => (
               <div
                 key={block.id}
-                className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-2 min-[1120px]:px-2"
+                className="sidebar-compute-card rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-1.5 min-[1120px]:px-2"
               >
-                <div className="mb-1.5 flex items-center gap-1.5">
+                <div className="mb-1 flex items-center gap-1.5">
                   <span
                     className="size-1.5 rounded-full"
                     style={{
@@ -166,7 +166,7 @@ export function SidebarSensorSummary({ snapshot }: SidebarSensorSummaryProps) {
                 <dl className="grid grid-cols-3 divide-x divide-[var(--border-hairline)]">
                   <div className="min-w-0 pr-1 min-[1120px]:pr-1.5">
                     <dt className="text-[10px] leading-none text-[var(--text-tertiary)]">Tải</dt>
-                    <dd className="mt-1 font-semibold text-[10.5px] min-[1120px]:text-[11.5px] leading-tight text-[var(--text-primary)] whitespace-nowrap">
+                    <dd className="mt-0.5 font-semibold text-[10.5px] min-[1120px]:text-[11.5px] leading-tight text-[var(--text-primary)] whitespace-nowrap">
                       {block.loadText}
                     </dd>
                   </div>
@@ -184,7 +184,7 @@ export function SidebarSensorSummary({ snapshot }: SidebarSensorSummaryProps) {
                     </dt>
                     <dd
                       title={block.tempTitle}
-                      className={`mt-1 font-semibold text-[10.5px] min-[1120px]:text-[11.5px] leading-tight whitespace-nowrap ${
+                      className={`mt-0.5 font-semibold text-[10.5px] min-[1120px]:text-[11.5px] leading-tight whitespace-nowrap ${
                         !block.hasTemp
                           ? 'text-[var(--text-tertiary)]'
                           : block.tempMuted
@@ -197,7 +197,7 @@ export function SidebarSensorSummary({ snapshot }: SidebarSensorSummaryProps) {
                   </div>
                   <div className="min-w-0 pl-1 min-[1120px]:pl-1.5 text-right">
                     <dt className="text-[10px] leading-none text-[var(--text-tertiary)]">Điện</dt>
-                    <dd className="mt-1 font-semibold text-[10.5px] min-[1120px]:text-[11.5px] leading-tight text-[var(--text-primary)] whitespace-nowrap">
+                    <dd className="mt-0.5 font-semibold text-[10.5px] min-[1120px]:text-[11.5px] leading-tight text-[var(--text-primary)] whitespace-nowrap">
                       {block.wattsText}
                     </dd>
                   </div>
@@ -206,18 +206,18 @@ export function SidebarSensorSummary({ snapshot }: SidebarSensorSummaryProps) {
             ))}
           </div>
 
-          <dl className="mt-2.5 space-y-1.5 px-1.5 min-[1120px]:px-2">
+          <dl className="sidebar-sensor-secondary mt-2 space-y-1 px-1.5 min-[1120px]:px-2">
             {secondaryRows.map(([name, watts, hint]) => (
               <div key={name} className="flex items-center justify-between" title={hint}>
                 <dt className="text-[var(--text-secondary)]">{name}</dt>
-                <dd className="font-medium text-[var(--text-primary)]">{formatWatts(watts)}</dd>
+                <dd className="font-medium text-[var(--text-primary)] whitespace-nowrap">{formatWatts(watts)}</dd>
               </div>
             ))}
           </dl>
 
-          <div className="mx-1.5 min-[1120px]:mx-2 mt-3 border-t border-[var(--border-hairline)] pt-2.5 text-[var(--text-secondary)]">
+          <div className="sidebar-sensor-tariff mx-1.5 min-[1120px]:mx-2 mt-2.5 border-t border-[var(--border-hairline)] pt-2 text-[var(--text-secondary)]">
             Đơn giá hiện tại
-            <div className="mt-1 font-semibold text-[var(--accent-cost)]">
+            <div className="mt-0.5 font-semibold text-[var(--accent-cost)] whitespace-nowrap">
               {formatVnd(snapshot.currentRateVndPerKwh)}/kWh
             </div>
           </div>

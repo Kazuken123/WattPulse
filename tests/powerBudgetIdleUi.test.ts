@@ -14,6 +14,7 @@ import { DEFAULT_SETTINGS } from '../src/lib/tariff';
 import type {
   AppMediaActivitySample,
   IdleAutomationLiveStatus,
+  OrcaPowerStatus,
   KeepAwakeSchedule,
   LiveSnapshot,
   StageProfileConfig,
@@ -114,8 +115,9 @@ describe('Idle policy presentation', () => {
 
 function renderView(action?: 'sleep' | 'shutdown', editor?: {
   profile: StageProfileConfig; supported: boolean; custom?: boolean;
-}) {
-  const idlePolicy = normalizeIdlePolicy({ useCustomPolicy: editor?.custom ?? Boolean(action), dryRun: true });
+}, orcaPowerStatus?: OrcaPowerStatus) {
+  const idlePolicy = normalizeIdlePolicy({ useCustomPolicy: editor?.custom ?? Boolean(action), dryRun: !orcaPowerStatus,
+    keepSystemAwakeForOrca: Boolean(orcaPowerStatus) });
   if (editor) idlePolicy.profiles.game = editor.profile;
   const seconds = action === 'sleep' ? 60 : 120;
   const idleStatus: IdleAutomationLiveStatus = {
@@ -125,13 +127,14 @@ function renderView(action?: 'sleep' | 'shutdown', editor?: {
     displayBlockers: [], systemBlockers: [], observedMediaApps: [], statusHeadlineVi: '',
     sleepToShutdownCapability: {
       ...DEFAULT_SLEEP_TO_SHUTDOWN_CAPABILITY, supported: editor?.supported ?? false,
-    }, dryRunActive: true,
+    }, dryRunActive: true, systemKeepAwakeActive: false,
+    orcaPowerStatus,
     pendingCountdown: action ? {
       action, totalSec: seconds, remainingSec: seconds, canCancel: true, canSnooze: true,
       commandPreview: action === 'shutdown' ? NONFORCED_SHUTDOWN_COMMAND_PREVIEW : '',
     } : null,
   };
-  const snapshot: LiveSnapshot | null = action || editor ? {
+  const snapshot: LiveSnapshot | null = action || editor || orcaPowerStatus ? {
     automation: {
       idleStatus, recentLogs: [], activeMode: 'balanced', effectiveMode: 'balanced', gameBoostActive: false,
       activePowerPlan: 'balanced', currentRefreshHz: 60, supportedRefreshRates: [], throttledAppKeys: [],
@@ -159,7 +162,19 @@ describe('PowerBudgetView idle section', () => {
     expect(html).toContain('Mặc định · 15 phút');
     expect(html).toContain('Đang chờ dữ liệu…');
     expect(html).toContain('bộ đếm sẽ bắt đầu lại từ đầu');
+    const switches = html.match(/<button[^>]*role="switch"[^>]*>[\s\S]*?<\/button>/g) ?? [];
+    const computeSwitch = switches.find(button => button.includes('Giữ máy thức khi xử lý cục bộ'));
+    expect(computeSwitch).toContain('aria-checked="false"');
+    expect(html).not.toContain('Giữ máy thức khi Orca đang chạy tác vụ');
     expect(html).not.toContain('Hoãn 15 phút');
+  });
+
+  it('shows native Orca protection and the direct Windows sleep settings entry point', () => {
+    const html = renderView(undefined, undefined, 'holding');
+    expect(html).toContain('Giữ máy thức khi Orca đang chạy tác vụ');
+    expect(html).toContain('Windows đã nhận yêu cầu giữ máy thức');
+    expect(html).toContain('Mở cài đặt nguồn Windows');
+    expect(html).toContain('WattPulse tạm dừng các bước Ngủ và Tắt máy');
   });
 
   it.each(['sleep', 'shutdown'] as const)('shows a %s warning and both actions before the mode grid', (action) => {

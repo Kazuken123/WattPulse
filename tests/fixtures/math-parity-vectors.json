@@ -1,4 +1,73 @@
 {
+  "thermalChartVectors": [
+    {"ageMs":60000,"c":60,"limits":[20,100],"x":0,"y":0.5},
+    {"ageMs":250,"c":78,"limits":[20,100],"x":0.9958333333333333,"y":0.275},
+    {"ageMs":0,"c":64,"limits":[20,100],"x":1,"y":0.45},
+    {"ageMs":15000,"c":10,"limits":[0,100],"x":0.75,"y":0.9},
+    {"ageMs":30000,"c":105,"limits":[20,120],"x":0.5,"y":0.15},
+    {"ageMs":45000,"c":130,"limits":[20,140],"x":0.25,"y":0.08333333333333333}
+  ],
+  "systemKeepAwakeVectors": [
+    {
+      "name": "same PID and executable need the same verified creation FILETIME",
+      "ticks": [
+        {"ms":0,"optIn":true,"samples":[{"pid":77,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","gpuComputePct":40}],"leaseMs":0},
+        {"ms":1500,"optIn":true,"samples":[{"pid":77,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc002","gpuComputePct":40}],"leaseMs":0},
+        {"ms":3000,"optIn":true,"samples":[{"pid":77,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc002","gpuComputePct":40}],"leaseMs":5000},
+        {"ms":8000,"optIn":true,"samples":[{"pid":77,"exeName":"ollama.exe","gpuComputePct":40}],"leaseMs":5000},
+        {"ms":12500,"optIn":true,"samples":[{"pid":77,"exeName":"ollama.exe","gpuComputePct":40}],"leaseMs":500},
+        {"ms":13500,"optIn":true,"samples":[{"pid":77,"exeName":"ollama.exe","creationFiletime":"0000000000000000","gpuComputePct":40}],"leaseMs":0},
+        {"ms":15000,"optIn":true,"samples":[{"pid":77,"exeName":"ollama.exe","creationFiletime":"0000000000000000","gpuComputePct":40}],"leaseMs":0}
+      ]
+    },
+    {
+      "name": "legacy default and disabled or dry-run discard prior evidence",
+      "ticks": [
+        {"ms":0,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":0},
+        {"ms":1500,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":0},
+        {"ms":3000,"optIn":true,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":0},
+        {"ms":4500,"optIn":true,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":5000},
+        {"ms":6000,"optIn":true,"enabled":false,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":0},
+        {"ms":7500,"optIn":true,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":0},
+        {"ms":9000,"optIn":true,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":5000},
+        {"ms":10500,"optIn":true,"dryRun":true,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":0},
+        {"ms":12000,"optIn":true,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":99}],"leaseMs":0}
+      ]
+    },
+    {
+      "name": "same process at CPU threshold, grace through one millisecond before expiry",
+      "ticks": [
+        {"ms":0,"optIn":true,"samples":[{"pid":2,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":8}],"leaseMs":0},
+        {"ms":1000,"optIn":true,"samples":[{"pid":3,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":8}],"leaseMs":0},
+        {"ms":2000,"optIn":true,"samples":[{"pid":3,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":8}],"leaseMs":5000},
+        {"ms":7000,"optIn":true,"leaseMs":5000},
+        {"ms":10999,"optIn":true,"leaseMs":1001},
+        {"ms":11999,"optIn":true,"leaseMs":1}
+      ]
+    },
+    {
+      "name": "grace expiry, real render evidence, wake gap and rollback",
+      "ticks": [
+        {"ms":0,"optIn":true,"samples":[{"pid":2,"exeName":"blender.exe","creationFiletime":"01dc7c304d7cc001","gpuComputePct":8}],"leaseMs":0},
+        {"ms":1500,"optIn":true,"samples":[{"pid":2,"exeName":"blender.exe","creationFiletime":"01dc7c304d7cc001","gpuComputePct":9}],"leaseMs":5000},
+        {"ms":6500,"optIn":true,"leaseMs":5000},
+        {"ms":10500,"optIn":true,"leaseMs":1000},
+        {"ms":11500,"optIn":true,"leaseMs":0},
+        {"ms":13000,"optIn":true,"samples":[{"pid":3,"exeName":"ffmpeg.exe","creationFiletime":"01dc7c304d7cc001","gpuEncodePct":8}],"leaseMs":0},
+        {"ms":14500,"optIn":true,"samples":[{"pid":3,"exeName":"ffmpeg.exe","creationFiletime":"01dc7c304d7cc001","gpuEncodePct":8}],"leaseMs":5000},
+        {"ms":19501,"optIn":true,"samples":[{"pid":3,"exeName":"ffmpeg.exe","creationFiletime":"01dc7c304d7cc001","gpuEncodePct":8}],"leaseMs":0},
+        {"ms":21001,"optIn":true,"samples":[{"pid":3,"exeName":"ffmpeg.exe","creationFiletime":"01dc7c304d7cc001","gpuEncodePct":8}],"leaseMs":5000},
+        {"ms":20500,"optIn":true,"samples":[{"pid":3,"exeName":"ffmpeg.exe","creationFiletime":"01dc7c304d7cc001","gpuEncodePct":8}],"leaseMs":0}
+      ]
+    },
+    {
+      "name": "idle apps, unsaved-work candidates, RAM and generic decode cannot renew a lease",
+      "ticks": [
+        {"ms":2000,"optIn":true,"samples":[{"pid":1,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":7.99},{"pid":2,"exeName":"lm studio.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":85},{"pid":3,"exeName":"python.exe","creationFiletime":"01dc7c304d7cc001","ramMb":8000},{"pid":4,"exeName":"blender.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":2},{"pid":5,"exeName":"ffmpeg.exe","creationFiletime":"01dc7c304d7cc001","gpuDecodePct":100},{"pid":6,"exeName":"code.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":75}],"leaseMs":0},
+        {"ms":3500,"optIn":true,"samples":[{"pid":1,"exeName":"ollama.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":7.99},{"pid":2,"exeName":"lm studio.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":85},{"pid":3,"exeName":"python.exe","creationFiletime":"01dc7c304d7cc001","ramMb":8000},{"pid":4,"exeName":"blender.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":2},{"pid":5,"exeName":"ffmpeg.exe","creationFiletime":"01dc7c304d7cc001","gpuDecodePct":100},{"pid":6,"exeName":"code.exe","creationFiletime":"01dc7c304d7cc001","cpuPct":75}],"leaseMs":0}
+      ]
+    }
+  ],
   "tariffVectors": [
     {
       "name": "evn-5-tier zero kWh at baseline 0",

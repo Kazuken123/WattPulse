@@ -27,6 +27,7 @@ use std::time::Instant;
 
 mod mascot;
 mod notice;
+mod temperature;
 pub use notice::Notifications;
 
 use super::scene::{
@@ -1737,7 +1738,9 @@ unsafe fn render_workload_body(
         let left = (13.0 + i as f32 * (tw + 6.0)).round();
         let right = (13.0 + i as f32 * (tw + 6.0) + tw).round();
         let width = right - left;
-        let color = if i == 0 { pal.accent } else { pal.energy };
+        let color = if game {
+            temperature::colors(pal.light)[i]
+        } else if i == 0 { pal.accent } else { pal.energy };
         fill_plate(g, rect(left, tile_y, width, tile_h), pal.tile_bg);
         fill_rects(g, &[rect(left + 8.0, tile_y + 12.0, 4.0, 4.0)], color);
         draw_text(g, metric.label, fonts.badge, pal.text_sec, rect(left + 16.0, tile_y + 5.0, 30.0, 17.0), false);
@@ -1823,7 +1826,11 @@ unsafe fn render_workload_body(
         );
     }
 
-    let footer = tile_y + tile_h + 5.0;
+    let mut footer = tile_y + tile_h + 5.0;
+    if game {
+        temperature::draw(g, data, pal, fonts, w, footer);
+        footer += super::scene::GAME_CHART_DIP as f32;
+    }
     fill_rects(g, &[rect(14.0, footer - 2.0, w - 28.0, 1.0)], pal.divider);
     let today = format!("Hôm nay {} · {}", fmt_kwh_vi(data.today_kwh, false), fmt_vnd_vi(data.today_vnd));
     let month = format!(
@@ -2152,7 +2159,7 @@ unsafe fn paint_hud(st: &mut HudWndState, data: &HudRenderData, now: Instant) {
     if data.expanded {
         let exp_offset = match data.scene {
             HudSceneKind::Standard => 112.0,
-            HudSceneKind::Game => 142.0,
+            HudSceneKind::Game => 142.0 + super::scene::GAME_CHART_DIP as f32,
             HudSceneKind::Render => 144.0,
             HudSceneKind::Video => 108.0,
         };
@@ -2213,7 +2220,7 @@ mod tests {
                     (540, 1.0, true, false),
                     (540, 1.0, true, true),
                 ] {
-                    let data = HudRenderData {
+                    let mut data = HudRenderData {
                         scene,
                         scene_app_name: app.into(),
                         mascot: HudMascot::for_scene(scene, mode, app),
@@ -2254,6 +2261,9 @@ mod tests {
                         auto_boost_active: scene != HudSceneKind::Standard,
                         ..Default::default()
                     };
+                    if scene == HudSceneKind::Game {
+                        data.thermal_history = Arc::new(temperature::fixture());
+                    }
                     let shared = Arc::new(Mutex::new(data.clone()));
                     let mut st = HudWndState::new(shared, Arc::new(|_| {}), &data, scale, 0, 0);
                     let now = Instant::now();

@@ -201,6 +201,8 @@ export interface IdleAutomationPolicy {
   enabled: boolean;
   useCustomPolicy: boolean;
   dryRun: boolean;
+  keepSystemAwakeForCompute: boolean;
+  keepSystemAwakeForOrca: boolean;
   protectUnsavedWork: boolean;
   blockOnAmbiguousWorkload: boolean;
   oneShotUntilMs: number | null;
@@ -210,6 +212,16 @@ export interface IdleAutomationPolicy {
   profiles: IdleProfileSet;
   appOverrides: AppStageOverride[];
   unsavedWorkAppKeys: string[];
+}
+
+export interface ComputeProcessSample {
+  pid: number;
+  exeName: string;
+  /** Nonzero Windows creation FILETIME encoded as 16 lowercase hexadecimal digits. */
+  creationFiletime?: string | null;
+  cpuPct: number;
+  gpuComputePct: number;
+  gpuEncodePct: number;
 }
 
 export interface AppMediaActivitySample {
@@ -277,7 +289,25 @@ export interface IdleAutomationLiveStatus {
   statusHeadlineVi: string;
   observedMediaApps: AppMediaActivitySample[];
   dryRunActive: boolean;
+  systemKeepAwakeActive: boolean;
+  orcaPowerStatus?: OrcaPowerStatus;
   lastDryRunEventVi?: string | null;
+}
+
+export type OrcaPowerStatus = 'off' | 'starting' | 'idle' | 'holding' | 'battery' | 'unavailable' | 'requestFailed';
+
+interface WindowsIdleTimeouts {
+  displaySec: number | null;
+  normalSleepSec: number | null;
+  unattendedSleepSec: number | null;
+}
+
+export interface WindowsIdleTimers {
+  scheme: string | null;
+  pluggedIn: boolean | null;
+  ac: WindowsIdleTimeouts;
+  dc: WindowsIdleTimeouts;
+  acSystemRequired: boolean | null;
 }
 
 export interface PowerAutomationSettings {
@@ -445,6 +475,7 @@ export interface BudgetProgressSummary {
 }
 
 export interface RawSensorTick {
+  computeProcesses?: ComputeProcessSample[];
   ts: number;
   cpuWatts: number;
   cpuSensorReal: boolean;
@@ -495,7 +526,20 @@ export interface CategoryWatts {
   system: number;
 }
 
+export interface ThermalSample {
+  ts: number;
+  cpuC: number | null;
+  gpuC: number | null;
+}
+
+export interface ThermalHistory {
+  samples: ThermalSample[];
+  cpuSource: CpuTempSource;
+  gpuSource: GpuTempSource;
+}
+
 export interface LiveSnapshot {
+  thermalHistory?: ThermalHistory;
   ts: number;
   wallWatts: number;
   dcInternalWatts: number;
@@ -733,6 +777,8 @@ export interface WattPulseBridge {
   cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
   snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;
   runIdleRuleDiagnostic?: () => Promise<IdleAutomationLiveStatus>;
+  readWindowsIdleTimers?: () => Promise<WindowsIdleTimers | null>;
+  openWindowsPowerSettings?: () => Promise<boolean>;
   runBaselineCalibration: () => Promise<{ ok: boolean; record?: CalibrationRecord; error?: string }>;
   sendTestNotification: () => Promise<{ ok: boolean }>;
   dismissAlert: (alertId: string) => Promise<AppSettings>;

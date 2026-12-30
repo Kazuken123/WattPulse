@@ -87,6 +87,8 @@ export function createTauriBridge(): WattPulseBridge {
       invoke<{ ok: boolean }>('snooze_power_countdown', { minutes: minutes ?? 15 }),
     runIdleRuleDiagnostic: () =>
       invoke<IdleAutomationLiveStatus>('run_idle_rule_diagnostic'),
+    readWindowsIdleTimers: () => invoke('read_windows_idle_timers'),
+    openWindowsPowerSettings: () => invoke('open_windows_power_settings'),
     runBaselineCalibration: () =>
       invoke<{ ok: boolean; record?: CalibrationRecord; error?: string }>('run_baseline_calibration'),
     sendTestNotification: () => invoke<{ ok: boolean }>('send_test_notification'),

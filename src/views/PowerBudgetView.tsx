@@ -13,10 +13,12 @@ import type {
   KeepAwakeAppRule,
   KeepAwakeSchedule,
   LiveSnapshot,
+  OrcaPowerStatus,
   PowerAutomationSettings,
   PowerModeId,
   SleepToShutdownCapability,
   StageProfileConfig,
+  WindowsIdleTimers,
 } from '../types/telemetry';
 import { canonicalizeAppIdentity, type CanonicalAppIdentity } from '../lib/appCatalog';
 import {
@@ -1297,9 +1299,83 @@ function IdleDiagnostics({ policy, live, onPatch }: { policy: IdleAutomationPoli
   );
 }
 
+const orcaPowerLabels: Record<OrcaPowerStatus, string> = {
+  off: 'Đang tắt',
+  starting: 'Đang xác nhận hoạt động của Orca…',
+  idle: 'Chưa thấy lượt chạy đủ điều kiện',
+  holding: 'Windows đã nhận yêu cầu giữ máy thức',
+  battery: 'Tạm dừng khi dùng pin hoặc chưa xác nhận nguồn điện',
+  unavailable: 'Chưa đọc được Orca cục bộ. Windows tiếp tục dùng bộ hẹn giờ của gói điện.',
+  requestFailed: 'Windows chưa chấp nhận yêu cầu giữ máy thức',
+};
+
+function OrcaPowerSettings({ policy, live, onPatch, activePowerPlan }: {
+  policy: IdleAutomationPolicy; live: LiveIdle; onPatch: UpdateIdle; activePowerPlan?: string;
+}) {
+  const [timers, setTimers] = useState<WindowsIdleTimers | null>(null);
+  const [settingsError, setSettingsError] = useState(false);
+  const status = live?.orcaPowerStatus;
+  const enabled = policy.keepSystemAwakeForOrca;
+  const supported = status !== undefined;
+  useEffect(() => {
+    const read = window.wattpulse?.readWindowsIdleTimers;
+    if (!supported || !enabled || !read) return;
+    setTimers(null);
+    let cancelled = false;
+    let inFlight = false;
+    const refresh = async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      const next = await read().catch(() => null);
+      inFlight = false;
+      if (!cancelled) setTimers(next);
+    };
+    void refresh();
+    const interval = window.setInterval(refresh, 8_000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [supported, enabled, activePowerPlan]);
+  if (!supported) return null;
+  const timeout = (seconds: number | null) => seconds === null ? 'Không đọc được' : seconds === 0 ? 'Không bao giờ' : formatDurationVi(seconds);
+  const openSettings = async () => {
+    const opened = await window.wattpulse?.openWindowsPowerSettings?.().catch(() => false);
+    setSettingsError(!opened);
+  };
+  return (
+    <div className="space-y-1.5">
+      <Switch size="sm" className="min-h-10" label="Giữ máy thức khi Orca đang chạy tác vụ" labelPosition="right"
+        checked={enabled} onChange={(keepSystemAwakeForOrca) => onPatch({ keepSystemAwakeForOrca })} />
+      <p className={noteClass}>Khi cắm điện, bảo vệ lượt Codex và Antigravity trong Orca cục bộ, kể cả lúc chờ API. Màn hình vẫn có thể tắt. Lượt chạy cần cập nhật trạng thái trong vòng 15 phút.</p>
+      <p className={noteClass}>Khi bật, Windows quản lý việc tự ngủ. WattPulse tạm dừng các bước Ngủ và Tắt máy trong hồ sơ. Tắt tùy chọn này để dùng lại các bước đã lưu.</p>
+      {enabled && <>
+        <p role="status" className={noteClass}>{!policy.enabled || policy.dryRun ? 'Bật tự động nghỉ và thoát chế độ diễn tập để bảo vệ tác vụ.' : orcaPowerLabels[status]}</p>
+        {timers ? (
+          <div className={noteClass}>
+            <p>Gói điện đang dùng · {timers.scheme || 'Không đọc được'}</p>
+            <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1">
+              <dt>Tắt màn hình · Cắm điện</dt><dd>{timeout(timers.ac.displaySec)}</dd>
+              <dt>Ngủ thông thường · Cắm điện</dt><dd>{timeout(timers.ac.normalSleepSec)}</dd>
+              <dt>Ngủ lại sau lần đánh thức tự động · Cắm điện</dt><dd>{timeout(timers.ac.unattendedSleepSec)}</dd>
+            </dl>
+            {timers.ac.normalSleepSec === 0 && <p>Chọn thời gian ngủ khi cắm điện trong Windows để máy tự ngủ sau khi nghỉ. Gói điện này đang đặt Không bao giờ.</p>}
+            {timers.acSystemRequired === false && <p>Gói điện đang dùng có thể bỏ qua yêu cầu giữ máy thức.</p>}
+          </div>
+        ) : <p className={noteClass}>Chưa đọc được bộ hẹn giờ Windows.</p>}
+        <Button onClick={openSettings}>Mở cài đặt nguồn Windows</Button>
+        {settingsError && <p role="alert" className={errorClass}>Không mở được Cài đặt nguồn Windows.</p>}
+      </>}
+    </div>
+  );
+}
+
 function IdlePolicySection({
   policy,
   live,
+  activePowerPlan,
   capability,
   apps,
   icons,
@@ -1316,6 +1392,7 @@ function IdlePolicySection({
 }: AppSources & {
   policy: IdleAutomationPolicy;
   live: LiveIdle;
+  activePowerPlan?: string;
   capability: SleepToShutdownCapability;
   onPatch: UpdateIdle;
   saveError: string;
@@ -1339,7 +1416,8 @@ function IdlePolicySection({
     // Opening via the top rail also pins the editor while the active workload changes.
     if (editorOpen && !selected) setSelected(editing);
   }, [editorOpen, selected, editing]);
-  const unsupported = (config: StageProfileConfig) => !capability.supported && config.sleepEnabled && config.shutdownEnabled;
+  const windowsManagesSleep = policy.keepSystemAwakeForOrca && live?.orcaPowerStatus !== undefined;
+  const unsupported = (config: StageProfileConfig) => !windowsManagesSleep && !capability.supported && config.sleepEnabled && config.shutdownEnabled;
   const profileConflicts = profiles.filter(({ value }) => unsupported(policy.profiles[value])).map((p) => p.label);
   const overrideConflicts = policy.appOverrides.filter((o) => o.enabled && unsupported(o.profile)).map((o) => o.name);
   const conflicts = [...profileConflicts, ...overrideConflicts];
@@ -1376,6 +1454,15 @@ function IdlePolicySection({
             </span>
           </div>
           {!policy.enabled && <p className={noteClass}>Bật tự động nghỉ để dùng bộ đếm và các quy tắc giữ sáng.</p>}
+          <div>
+            <Switch size="sm" className="min-h-10" label="Giữ máy thức khi xử lý cục bộ" labelPosition="right"
+              checked={policy.keepSystemAwakeForCompute}
+              onChange={(keepSystemAwakeForCompute) => onPatch({ keepSystemAwakeForCompute })} />
+            <p className={noteClass}>Trên Windows, tính năng này trì hoãn chế độ ngủ do không thao tác khi phát hiện một số tác vụ AI hoặc render đang xử lý trên máy. Màn hình vẫn có thể tắt. Tính năng chỉ chạy khi bật tự động nghỉ và tắt chế độ diễn tập.</p>
+            {policy.enabled && !policy.dryRun && policy.keepSystemAwakeForCompute && live?.systemKeepAwakeActive &&
+              <p className={noteClass}>WattPulse đang yêu cầu Windows giữ máy thức.</p>}
+          </div>
+          <OrcaPowerSettings policy={policy} live={live} onPatch={onPatch} activePowerPlan={activePowerPlan} />
           {!!conflicts.length && <p role="status" className={errorClass}>
             Không thể kết hợp Ngủ và Tắt máy · {conflicts.join(', ')}. {capability.reasonVi}
           </p>}
@@ -1978,6 +2065,7 @@ export function PowerBudgetView({
       <IdlePolicySection
         policy={idlePolicy}
         live={liveIdle}
+        activePowerPlan={auto?.activePowerPlan}
         capability={capability}
         apps={snapshot?.apps ?? []}
         icons={history.appIcons}

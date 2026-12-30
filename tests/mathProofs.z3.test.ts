@@ -38,6 +38,80 @@ describe('Z3 SMT Formal Math Proofs — Universal Invariants', () => {
     return Z3.If(a.le(b), a, b);
   }
 
+  it('contains every thermal reading and preserves exact time and temperature deltas', async () => {
+    const a = Z3.Real.const('thermal_old_age');
+    const b = Z3.Real.const('thermal_new_age');
+    const cold = Z3.Real.const('thermal_min');
+    const hot = Z3.Real.const('thermal_max');
+    const low = Z3.If(cold.lt(20), Z3.Real.val(0), Z3.Real.val(20));
+    const high = Z3.If(hot.le(100), Z3.Real.val(100),
+      Z3.If(hot.le(120), Z3.Real.val(120), Z3.Real.val(140)));
+    const x = (age: Arith<'main'>) => Z3.Real.val(1).sub(age.div(60000));
+    const y = (c: Arith<'main'>) => high.sub(c).div(high.sub(low));
+    await proveTheorem([b.ge(0), a.ge(b), a.le(60000), cold.ge(1), hot.ge(cold), hot.le(130)],
+      Z3.And(high.sub(low).ge(80), low.le(cold), high.ge(hot),
+        x(a).ge(0), x(a).le(x(b)), x(b).le(1),
+        y(hot).ge(0), y(hot).le(y(cold)), y(cold).le(1),
+        x(b).sub(x(a)).mul(60000).eq(a.sub(b)),
+        y(cold).sub(y(hot)).mul(high.sub(low)).eq(hot.sub(cold))));
+  });
+
+  it('bounds unchanged Orca evidence by first-observed age and elapsed awake time', async () => {
+    const wallAge = Z3.Int.const('orca_first_wall_age_ms');
+    const elapsed = Z3.Int.const('orca_elapsed_awake_ms');
+    const earlierElapsed = Z3.Int.const('orca_previous_awake_ms');
+    const freshness = Z3.Int.val(900_000);
+    const remaining = (awake: Arith<'main'>) =>
+      z3Min(Z3.Int.val(15_000), z3Max(Z3.Int.val(0), freshness.sub(wallAge).sub(awake)));
+    await proveTheorem([wallAge.ge(0), elapsed.ge(earlierElapsed), earlierElapsed.ge(0)], Z3.And(
+      remaining(elapsed).ge(0), remaining(elapsed).le(15_000),
+      remaining(elapsed).le(remaining(earlierElapsed)),
+      Z3.Implies(wallAge.add(elapsed).ge(freshness), remaining(elapsed).eq(0)),
+    ));
+  });
+
+  it('requires continuity and sustained activity or unexpired grace for a system wake lease', async () => {
+    const gap = Z3.Int.const('compute_sample_gap_ms');
+    const age = Z3.Int.const('compute_confirmation_age_ms');
+    const enabled = Z3.Bool.const('compute_policy_enabled');
+    const previousConfirmation = Z3.Bool.const('compute_previous_confirmation');
+    const samePidAndExe = Z3.Bool.const('compute_same_active_pid_and_exe');
+    const previousCreation = Z3.Int.const('compute_previous_filetime');
+    const currentCreation = Z3.Int.const('compute_current_filetime');
+    const sameActiveProcess = Z3.And(samePidAndExe, previousCreation.gt(0), previousCreation.eq(currentCreation));
+    const continuous = Z3.And(gap.ge(1000), gap.le(5000));
+    const confirmed = Z3.And(continuous, sameActiveProcess);
+    const hasEvidence = Z3.Or(confirmed, Z3.And(continuous, previousConfirmation));
+    const elapsed = Z3.If(confirmed, Z3.Int.val(0), age);
+    const remaining = z3Min(Z3.Int.val(5000), z3Max(Z3.Int.val(0), Z3.Int.val(10000).sub(elapsed)));
+    const lease = Z3.If(Z3.And(enabled, hasEvidence), remaining, Z3.Int.val(0));
+    await proveTheorem([age.ge(0)], Z3.And(
+      lease.ge(0), lease.le(5000),
+      Z3.Implies(lease.gt(0), Z3.And(enabled, continuous, Z3.Or(
+        sameActiveProcess, Z3.And(previousConfirmation, age.lt(10000)),
+      ))),
+      Z3.Implies(Z3.And(enabled, continuous, sameActiveProcess), lease.eq(5000)),
+      Z3.Implies(Z3.And(lease.gt(0), Z3.Not(sameActiveProcess)), age.add(lease).le(10000)),
+      Z3.Implies(Z3.And(lease.gt(0), Z3.Not(previousConfirmation)),
+        Z3.And(currentCreation.gt(0), currentCreation.eq(previousCreation))),
+    ));
+  });
+
+  it('requires attributed GPU work to predate the PDH window even at the clock tolerance', async () => {
+    const creation = Z3.Int.const('gpu_process_creation');
+    const previousCreation = Z3.Int.const('gpu_previous_process_creation');
+    const start = Z3.Int.const('gpu_pdh_window_start');
+    const clockError = Z3.Int.const('gpu_pdh_clock_error');
+    const tolerance = Z3.Int.val(2_500_000);
+    const continuousWindow = Z3.Bool.const('gpu_pdh_continuous_window');
+    const attributed = Z3.And(
+      continuousWindow, creation.gt(0), creation.eq(previousCreation), creation.lt(start.sub(tolerance)),
+    );
+    await proveTheorem([clockError.ge(tolerance.neg()), clockError.le(tolerance)], Z3.Implies(
+      attributed, Z3.And(creation.eq(previousCreation), creation.lt(start.add(clockError))),
+    ));
+  });
+
   /** Symbolic progressive pre-VAT bill over real arithmetic ℝ for any tier table. */
   function symbolicProgressivePreVat(
     kwh: Arith<'main'>,

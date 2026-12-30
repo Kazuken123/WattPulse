@@ -16,7 +16,7 @@ use crate::tariff::{
 use crate::idle_policy::{IdleAction, IdlePolicyEngine, NONFORCED_SHUTDOWN_COMMAND_PREVIEW};
 use crate::types::{
     ActiveAlertItem, AppSettings, AutomationLiveState, AutomationLogItem, BaselineProfileState,
-    BudgetProgressSummary, CalibrationRecord, DetectedWasteApp, IdleAutomationLiveStatus,
+    BudgetProgressSummary, CalibrationRecord, DetectedWasteApp, IdleAutomationLiveStatus, IdleAutomationPolicy,
     LiveSnapshot, RawSensorTick,
 };
 
@@ -269,6 +269,12 @@ pub trait SystemController: Send + Sync {
     fn trigger_shutdown_nonforced(&self) -> bool;
     fn can_dispatch_idle_power(&self, _raw: &RawSensorTick) -> bool { true }
     fn set_display_keep_awake(&self, _required: bool) {}
+    fn update_system_keep_awake(&self, _deadline: Option<std::time::Instant>) -> bool { false }
+    fn system_keep_awake_active(&self) -> bool { false }
+    fn configure_orca_power(&self, _enabled: bool) {}
+    fn orca_power_status(&self) -> Option<crate::types::OrcaPowerStatus> { None }
+    fn compute_sample_age_ms(&self, _ts: i64) -> i64 { 0 }
+    fn compute_power_epoch(&self) -> Option<u64> { Some(0) }
     fn send_power_countdown_toast(&self, _action: &str, _remaining_sec: u64, _headline: &str) {}
     fn send_toast(&self, alert: &ActiveAlertItem, mode: &str);
     fn withdraw_toast(&self, _id: &str) {}
@@ -279,6 +285,10 @@ pub trait SystemController: Send + Sync {
 pub struct WindowsSystemController {
     #[cfg(windows)]
     pub notices: crate::hud::Notifications,
+    #[cfg(windows)]
+    system_request: std::sync::Arc<crate::system_power_request::SystemPowerRequest>,
+    #[cfg(windows)]
+    orca_power: std::sync::Mutex<Option<crate::orca_power::OrcaPower>>,
 }
 
 impl SystemController for WindowsSystemController {
@@ -319,6 +329,42 @@ impl SystemController for WindowsSystemController {
     }
     fn set_display_keep_awake(&self, required: bool) {
         crate::media_activity::set_display_keep_awake_request(required);
+    }
+    #[cfg(windows)]
+    fn update_system_keep_awake(&self, deadline: Option<std::time::Instant>) -> bool {
+        self.system_request.update(deadline)
+    }
+    #[cfg(windows)]
+    fn system_keep_awake_active(&self) -> bool {
+        self.system_request.active()
+    }
+    #[cfg(windows)]
+    fn configure_orca_power(&self, enabled: bool) {
+        let Ok(mut monitor) = self.orca_power.lock() else { return };
+        if enabled && monitor.is_none() {
+            *monitor = crate::orca_power::OrcaPower::start(self.system_request.clone());
+        } else if !enabled {
+            if let Some(worker) = monitor.take() { worker.stop(); }
+        }
+    }
+    #[cfg(windows)]
+    fn orca_power_status(&self) -> Option<crate::types::OrcaPowerStatus> {
+        use crate::types::OrcaPowerStatus;
+        let monitor = self.orca_power.lock().ok()?;
+        let status = monitor.as_ref().map_or(OrcaPowerStatus::Off, |worker| worker.status());
+        Some(if status == OrcaPowerStatus::Holding && !self.system_request.orca_active() {
+            OrcaPowerStatus::Starting
+        } else {
+            status
+        })
+    }
+    #[cfg(windows)]
+    fn compute_sample_age_ms(&self, ts: i64) -> i64 {
+        Local::now().timestamp_millis().saturating_sub(ts)
+    }
+    #[cfg(windows)]
+    fn compute_power_epoch(&self) -> Option<u64> {
+        crate::system_power_request::last_wake_time()
     }
     fn send_power_countdown_toast(&self, action: &str, remaining_sec: u64, headline: &str) {
         // Safety actions must reach Windows immediately, even with the display off.
@@ -662,6 +708,8 @@ pub struct PowerAutomationEngine {
     recent_logs: Vec<AutomationLogItem>,
     idle_engine: IdlePolicyEngine,
     last_keep_awake_set: bool,
+    system_keep_awake: crate::system_keep_awake::SystemKeepAwakePolicy,
+    system_power_epoch: Option<u64>,
 }
 
 impl PowerAutomationEngine {
@@ -705,6 +753,8 @@ impl PowerAutomationEngine {
             recent_logs: Vec::new(),
             idle_engine: IdlePolicyEngine::new(),
             last_keep_awake_set: false,
+            system_keep_awake: Default::default(),
+            system_power_epoch: None,
         }
     }
 
@@ -922,13 +972,52 @@ impl PowerAutomationEngine {
         settings: &AppSettings,
         now_ms: i64,
     ) -> IdleAutomationLiveStatus {
-        self.idle_engine
-            .diagnostic_snapshot(raw, &settings.power_automation, now_ms)
+        let mut status = self.idle_engine
+            .diagnostic_snapshot(raw, &settings.power_automation, now_ms);
+        status.system_keep_awake_active = self.ctl.system_keep_awake_active();
+        status.orca_power_status = self.ctl.orca_power_status();
+        status
+    }
+
+    pub fn release_system_keep_awake(&mut self) {
+        self.system_keep_awake = Default::default();
+        self.system_power_epoch = None;
+        self.ctl.update_system_keep_awake(None);
+    }
+
+    fn sync_system_keep_awake(&mut self, raw: &RawSensorTick, policy: &IdleAutomationPolicy) -> bool {
+        use crate::system_keep_awake::{policy_enabled, MAX_SAMPLE_GAP_MS};
+        if !policy_enabled(policy) {
+            self.release_system_keep_awake();
+            return false;
+        }
+        let age = self.ctl.compute_sample_age_ms(raw.ts);
+        let epoch = self.ctl.compute_power_epoch();
+        if epoch.is_none() || !(0..MAX_SAMPLE_GAP_MS).contains(&age) || raw.ts <= 0
+            || self.system_power_epoch.is_some_and(|previous| Some(previous) != epoch)
+        {
+            self.release_system_keep_awake();
+            self.system_power_epoch = epoch;
+            return false;
+        }
+        self.system_power_epoch = epoch;
+        let remaining = self.system_keep_awake.update(true, raw.ts, &raw.compute_processes);
+        let lease_ms = remaining.saturating_sub(age as u64);
+        let deadline = (lease_ms > 0).then(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(lease_ms)
+        });
+        self.ctl.update_system_keep_awake(deadline)
     }
 
     pub fn release_keep_awake_on_exit(&mut self) {
+        self.ctl.configure_orca_power(false);
+        self.release_system_keep_awake();
         self.ctl.set_display_keep_awake(false);
         self.last_keep_awake_set = false;
+    }
+
+    pub fn configure_orca_power(&self, policy: &IdleAutomationPolicy) {
+        self.ctl.configure_orca_power(policy.enabled && policy.keep_system_awake_for_orca && !policy.dry_run);
     }
 
     pub fn dismiss_alert(&mut self, alert_id: &str) {
@@ -1156,6 +1245,7 @@ impl PowerAutomationEngine {
         // `freeze_blocked_app_keys` protects active/ambiguous Render & AI workloads in Section 3,
         // while keeping Auto-Boost completely independent of Display Idle (AC-07).
         let idle_out = self.idle_engine.tick(raw, pa, now_ms);
+        self.configure_orca_power(&pa.idle_policy);
         let freeze_blocked: HashSet<String> = idle_out
             .freeze_blocked_app_keys
             .iter()
@@ -1332,6 +1422,7 @@ impl PowerAutomationEngine {
             self.add_log("display", msg);
         }
         let mut transition_interrupted = false;
+        let mut dispatching_system_power = false;
         for action in idle_out.actions {
             if matches!(action, IdleAction::TriggerMonitorOff | IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced)
                 && (pa.idle_policy.dry_run || !self.ctl.can_dispatch_idle_power(raw))
@@ -1345,9 +1436,13 @@ impl PowerAutomationEngine {
                     transition_interrupted = !self.trigger_monitor_off();
                 }
                 IdleAction::TriggerSleep => {
+                    self.release_system_keep_awake();
+                    dispatching_system_power = true;
                     transition_interrupted = !self.ctl.trigger_sleep();
                 }
                 IdleAction::TriggerShutdownNonForced => {
+                    self.release_system_keep_awake();
+                    dispatching_system_power = true;
                     transition_interrupted = !self.ctl.trigger_shutdown_nonforced();
                 }
                 IdleAction::NotifyCountdown {
@@ -1362,13 +1457,16 @@ impl PowerAutomationEngine {
                 }
             }
         }
-        let idle_status = if transition_interrupted {
+        let mut idle_status = if transition_interrupted {
             self.idle_engine.abort_power_transition(now_ms);
             self.add_log("display", "Đã đặt lại bộ đếm vì không thể xác nhận hành động nguồn".into());
             self.idle_engine.diagnostic_snapshot(raw, pa, now_ms)
         } else {
             idle_out.status
         };
+        idle_status.system_keep_awake_active = !dispatching_system_power
+            && self.sync_system_keep_awake(raw, &pa.idle_policy);
+        idle_status.orca_power_status = self.ctl.orca_power_status();
         self.monitor_turned_off_for_idle = !transition_interrupted && idle_out.is_monitor_off_for_idle;
         self.ctl.sync_notifications(
             settings.budget.notify_enabled,
@@ -2196,6 +2294,8 @@ mod tests {
 
     struct RecordingStubController {
         events: Arc<Mutex<Vec<String>>>,
+        system_active: std::sync::atomic::AtomicBool,
+        power_epoch: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl RecordingStubController {
@@ -2204,6 +2304,8 @@ mod tests {
             (
                 Self {
                     events: events.clone(),
+                    system_active: Default::default(),
+                    power_epoch: Default::default(),
                 },
                 events,
             )
@@ -2254,6 +2356,20 @@ mod tests {
                 .unwrap()
                 .push(format!("keep_awake:{required}"));
         }
+        fn update_system_keep_awake(&self, deadline: Option<std::time::Instant>) -> bool {
+            use std::sync::atomic::Ordering::Relaxed;
+            let active = deadline.is_some();
+            if self.system_active.swap(active, Relaxed) != active {
+                self.events.lock().unwrap().push(format!("system_request:{active}"));
+            }
+            active
+        }
+        fn system_keep_awake_active(&self) -> bool {
+            self.system_active.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn compute_power_epoch(&self) -> Option<u64> {
+            Some(self.power_epoch.load(std::sync::atomic::Ordering::Relaxed))
+        }
         fn send_power_countdown_toast(&self, action: &str, remaining_sec: u64, _headline: &str) {
             self.events
                 .lock()
@@ -2269,6 +2385,133 @@ mod tests {
         s.display_watts = 42.0;
         s.psu_efficiency = 0.9;
         s
+    }
+
+    #[test]
+    fn system_request_is_opt_in_independent_of_display_and_released_on_wake_and_exit() {
+        let (ctl, events) = RecordingStubController::new();
+        let power_epoch = ctl.power_epoch.clone();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        let mut baseline = BaselineProfileState::default();
+        let mut tick = |engine: &mut PowerAutomationEngine, settings: &AppSettings, offset: i64| {
+            engine.process_tick(
+                &RawSensorTick {
+                    ts: 1_700_000_000_000 + offset,
+                    gpu_video_encode_pct: 95.0,
+                    compute_processes: vec![crate::types::ComputeProcessSample {
+                        pid: 55,
+                        exe_name: "ollama.exe".into(),
+                        creation_filetime: Some("01dc7c304d7cc001".into()),
+                        cpu_pct: 12.0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &base_snap(), settings, &HashMap::new(), &mut baseline,
+            ).automation.idle_status.unwrap().system_keep_awake_active
+        };
+        assert!(!tick(&mut engine, &settings, 0));
+        assert!(!tick(&mut engine, &settings, 1500));
+        settings.power_automation.idle_policy.keep_system_awake_for_compute = true;
+        assert!(!tick(&mut engine, &settings, 3000));
+        assert!(tick(&mut engine, &settings, 4500));
+        assert!(engine.trigger_manual_monitor_off(1_700_000_004_600, false));
+        assert!(engine.ctl.system_keep_awake_active());
+        assert_eq!(events.lock().unwrap().as_slice(), ["system_request:true", "monitor_off"]);
+
+        power_epoch.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(!tick(&mut engine, &settings, 6000));
+        assert!(!tick(&mut engine, &settings, 7500));
+        assert!(tick(&mut engine, &settings, 9000));
+        settings.power_automation.idle_policy.dry_run = true;
+        assert!(!tick(&mut engine, &settings, 10500));
+        settings.power_automation.idle_policy.dry_run = false;
+        assert!(!tick(&mut engine, &settings, 12000));
+        assert!(tick(&mut engine, &settings, 13500));
+        engine.release_keep_awake_on_exit();
+        assert!(!engine.ctl.system_keep_awake_active());
+    }
+
+    #[test]
+    fn intentional_system_power_actions_release_the_system_request_before_dispatch() {
+        for action in ["sleep", "shutdown_nonforced"] {
+            let (ctl, events) = RecordingStubController::new();
+            let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+            let mut settings = AppSettings::default();
+            let policy = &mut settings.power_automation.idle_policy;
+            policy.use_custom_policy = true;
+            policy.keep_system_awake_for_compute = true;
+            policy.profiles.default = StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 1,
+                sleep_enabled: action == "sleep",
+                sleep_after_min: 1,
+                shutdown_enabled: action == "shutdown_nonforced",
+                shutdown_after_min: 1,
+            };
+            let mut baseline = BaselineProfileState::default();
+            for elapsed in (0..=240).step_by(2) {
+                let raw = RawSensorTick {
+                    ts: 1_700_000_000_000 + elapsed * 1000,
+                    idle_sec: 60.0 + elapsed as f64,
+                    display_off_confirmed: elapsed >= 2,
+                    compute_processes: vec![crate::types::ComputeProcessSample {
+                        pid: 37, exe_name: "ffmpeg.exe".into(), gpu_encode_pct: 30.0,
+                        creation_filetime: Some("01dc7c304d7cc001".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let status = engine.process_tick(&raw, &base_snap(), &settings, &HashMap::new(), &mut baseline)
+                    .automation.idle_status.unwrap();
+                let events = events.lock().unwrap();
+                if events.last().is_some_and(|event| event == action) {
+                    assert!(events.iter().any(|event| event == "system_request:true"));
+                    assert_eq!(events[events.len() - 2], "system_request:false");
+                    assert!(!status.system_keep_awake_active);
+                    break;
+                }
+            }
+            assert_eq!(events.lock().unwrap().last().map(String::as_str), Some(action));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn orca_opt_in_delegates_idle_sleep_to_windows_and_keeps_monitor_off() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut settings = AppSettings::default();
+        let policy = &mut settings.power_automation.idle_policy;
+        policy.keep_system_awake_for_orca = true;
+        policy.use_custom_policy = true;
+        policy.profiles.default = StageProfileConfig {
+            monitor_off_enabled: true,
+            monitor_off_min: 1,
+            sleep_enabled: true,
+            sleep_after_min: 1,
+            shutdown_enabled: true,
+            shutdown_after_min: 1,
+        };
+        let mut baseline = BaselineProfileState::default();
+        for elapsed in (0..=240).step_by(2) {
+            let raw = RawSensorTick {
+                ts: 1_700_000_000_000 + elapsed * 1000,
+                idle_sec: 60.0 + elapsed as f64,
+                display_off_confirmed: elapsed >= 4,
+                ..Default::default()
+            };
+            let idle = engine.process_tick(&raw, &base_snap(), &settings, &HashMap::new(), &mut baseline)
+                .automation.idle_status.unwrap();
+            assert!(!matches!(idle.next_action.as_deref(), Some("sleep" | "shutdown")));
+            assert!(idle.pending_countdown.is_none());
+        }
+        let actions = events.lock().unwrap();
+        assert!(actions.iter().any(|event| event == "monitor_off"));
+        assert!(!actions.iter().any(|event| event == "sleep" || event == "shutdown_nonforced"));
+        let saved = &settings.power_automation.idle_policy.profiles.default;
+        assert!(saved.sleep_enabled && saved.shutdown_enabled);
     }
 
     fn step_ticks<F>(

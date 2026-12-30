@@ -59,7 +59,7 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::{
-    GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    GetSystemTimePreciseAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, ProcessPowerThrottling,
@@ -83,7 +83,7 @@ use crate::app_catalog::{
 };
 use crate::thermal::CpuTempReader;
 use crate::types::{
-    AppLiveMetric, BatteryTelemetry, CpuTempSource, GpuTempSource, GpuUtilSource,
+    AppLiveMetric, BatteryTelemetry, ComputeProcessSample, CpuTempSource, GpuTempSource, GpuUtilSource,
     HardwareComponent, RawSensorTick,
 };
 
@@ -428,6 +428,7 @@ struct SysProcEntry {
     pid: u32,
     ppid: u32,
     image_name: String,
+    creation_filetime: Option<u64>,
     total_cpu_100ns: u64,
     ram_mb: f64,
 }
@@ -522,6 +523,9 @@ fn query_system_processes() -> HashMap<u32, SysProcEntry> {
                     pid,
                     ppid,
                     image_name: name,
+                    creation_filetime: u64::try_from(entry.create_time)
+                        .ok()
+                        .filter(|&time| time != 0),
                     total_cpu_100ns: user_100ns.saturating_add(kernel_100ns),
                     ram_mb: entry.working_set_size as f64 / (1024.0 * 1024.0),
                 },
@@ -1214,6 +1218,7 @@ fn estimate_gpu_tdp(name: &str, vram_gb: f64, vendor_id: u32) -> f64 {
 // Windows PDH Telemetry (RAPL Intel+AMD EMI, CPU%, Disk%, GPU Engine per-PID + Video Encode/Decode!)
 // ============================================================================
 
+#[derive(Default)]
 struct PdhSample {
     rapl_pkg_w: f64,
     rapl_dram_w: f64,
@@ -1226,6 +1231,84 @@ struct PdhSample {
     gpu_video_decode_pct: f64,
     gpu_by_pid: HashMap<u32, f64>,
     gpu_video_decode_by_pid: HashMap<u32, f64>,
+    gpu_compute_by_pid: HashMap<u32, f64>,
+    gpu_encode_by_pid: HashMap<u32, f64>,
+    compute_window_start: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct PdhComputeBoundary {
+    utc_filetime: u64,
+    monotonic: Instant,
+    wake_epoch: u64,
+}
+
+const PDH_COMPUTE_CLOCK_TOLERANCE_100NS: u64 = 2_500_000; // 250 ms
+
+impl PdhComputeBoundary {
+    fn capture() -> Option<Self> {
+        let wake_epoch = crate::system_power_request::last_wake_time()?;
+        let monotonic = Instant::now();
+        let utc_filetime = ft_to_u64(unsafe { GetSystemTimePreciseAsFileTime() });
+        Some(Self {
+            utc_filetime,
+            monotonic,
+            wake_epoch,
+        })
+    }
+
+    fn window_start(self, previous: Self) -> Option<u64> {
+        // Read UTC before invoking PDH. The provider's counter timestamp can use
+        // local time. Compare UTC FILETIME with FILETIME here, and use monotonic
+        // elapsed time only to reject stale windows and wall-clock jumps.
+        let wall_delta = self.utc_filetime.checked_sub(previous.utc_filetime)?;
+        let elapsed = self.monotonic.checked_duration_since(previous.monotonic)?;
+        let elapsed_limit = std::time::Duration::from_millis(
+            crate::system_keep_awake::MAX_SAMPLE_GAP_MS as u64,
+        );
+        (self.wake_epoch == previous.wake_epoch
+            && previous.utc_filetime != 0
+            && wall_delta > 0
+            && !elapsed.is_zero()
+            && elapsed <= elapsed_limit
+            && u128::from(wall_delta).abs_diff(elapsed.as_nanos() / 100)
+                <= u128::from(PDH_COMPUTE_CLOCK_TOLERANCE_100NS))
+            .then_some(previous.utc_filetime)
+    }
+}
+
+fn compute_process_sample(
+    process: &SysProcEntry,
+    previous_creation: Option<u64>,
+    cpu_pct: f64,
+    pdh: &PdhSample,
+) -> Option<ComputeProcessSample> {
+    let creation = process.creation_filetime?;
+    // CPU deltas are PID-indexed too. Both observations must describe the same lifetime.
+    if creation == 0 || previous_creation != Some(creation) {
+        return None;
+    }
+    // Leave the allowed clock drift as a margin before the start of the PDH interval.
+    let gpu_fresh = pdh
+        .compute_window_start
+        .and_then(|start| start.checked_sub(PDH_COMPUTE_CLOCK_TOLERANCE_100NS))
+        .is_some_and(|safe_start| creation < safe_start);
+    let attributed_gpu = |by_pid: &HashMap<u32, f64>| {
+        if gpu_fresh {
+            by_pid.get(&process.pid).copied().unwrap_or_default()
+        } else {
+            0.0
+        }
+    };
+    let sample = ComputeProcessSample {
+        pid: process.pid,
+        exe_name: process.image_name.to_ascii_lowercase(),
+        creation_filetime: Some(format!("{creation:016x}")),
+        cpu_pct,
+        gpu_compute_pct: attributed_gpu(&pdh.gpu_compute_by_pid),
+        gpu_encode_pct: attributed_gpu(&pdh.gpu_encode_by_pid),
+    };
+    crate::system_keep_awake::is_active(&sample).then_some(sample)
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1235,6 +1318,8 @@ struct PdhGpuAggregation {
     gpu_video_decode_pct: f64,
     gpu_by_pid: HashMap<u32, f64>,
     gpu_video_decode_by_pid: HashMap<u32, f64>,
+    gpu_compute_by_pid: HashMap<u32, f64>,
+    gpu_encode_by_pid: HashMap<u32, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1440,6 +1525,7 @@ struct PdhMonitor {
     thermal_hp: isize,
     thermal_std: isize,
     valid_collects: u64,
+    previous_compute_boundary: Option<PdhComputeBoundary>,
 }
 
 impl PdhMonitor {
@@ -1495,11 +1581,13 @@ impl PdhMonitor {
             thermal_hp,
             thermal_std,
             valid_collects,
+            previous_compute_boundary: None,
         }
     }
 
     fn reset_warmup(&mut self) {
         self.valid_collects = 0;
+        self.previous_compute_boundary = None;
     }
 
     fn read_single(counter: isize) -> Option<f64> {
@@ -1570,28 +1658,23 @@ impl PdhMonitor {
         &mut self,
         monitored_gpu_luids: &HashSet<String>,
         software_gpu_luids: &HashSet<String>,
+        sample_compute: bool,
     ) -> PdhSample {
-        let mut s = PdhSample {
-            rapl_pkg_w: 0.0,
-            rapl_dram_w: 0.0,
-            cpu_util_pct: 0.0,
-            cpu_time_pct: 0.0,
-            disk_pct: 0.0,
-            acpi_temp_c: 0.0,
-            gpu_total_pct: None,
-            gpu_video_encode_pct: 0.0,
-            gpu_video_decode_pct: 0.0,
-            gpu_by_pid: HashMap::new(),
-            gpu_video_decode_by_pid: HashMap::new(),
-        };
+        let mut s = PdhSample::default();
+        let previous_boundary = self.previous_compute_boundary.take();
         if self.query == 0 {
             return s;
         }
+        let boundary = sample_compute.then(PdhComputeBoundary::capture).flatten();
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
                 return s;
             }
         }
+        self.previous_compute_boundary = boundary;
+        s.compute_window_start = boundary
+            .zip(previous_boundary)
+            .and_then(|(current, previous)| current.window_start(previous));
         self.valid_collects = self.valid_collects.saturating_add(1);
         let query_warmed_up = self.valid_collects >= 2;
 
@@ -1649,6 +1732,8 @@ impl PdhMonitor {
         s.gpu_video_decode_pct = agg.gpu_video_decode_pct;
         s.gpu_by_pid = agg.gpu_by_pid;
         s.gpu_video_decode_by_pid = agg.gpu_video_decode_by_pid;
+        s.gpu_compute_by_pid = agg.gpu_compute_by_pid;
+        s.gpu_encode_by_pid = agg.gpu_encode_by_pid;
 
         s
     }
@@ -1726,6 +1811,17 @@ fn aggregate_pdh_gpu_engines(
             if let Some(pid) = parse_pid_from_gpu_counter(&low) {
                 let entry = out.gpu_by_pid.entry(pid).or_insert(0.0);
                 *entry = (*entry + pct).min(100.0);
+                let compute_engine = if engtype == "cuda" || engtype.starts_with("compute") {
+                    Some(&mut out.gpu_compute_by_pid)
+                } else if engtype.starts_with("videoencode") {
+                    Some(&mut out.gpu_encode_by_pid)
+                } else {
+                    None
+                };
+                if let Some(by_pid) = compute_engine {
+                    let busiest = by_pid.entry(pid).or_insert(0.0);
+                    *busiest = busiest.max(pct);
+                }
             }
         }
     }
@@ -2760,7 +2856,7 @@ pub struct TelemetryCollector {
     last_hw_refresh: Instant,
     last_mem_trim: Instant,
 
-    prev_proc_cpu_100ns: HashMap<u32, u64>,
+    prev_proc_cpu_100ns: HashMap<u32, (u64, Option<u64>)>,
     prev_proc_time: Instant,
     extracted_icon_paths: HashSet<String>,
     game_behavior: RuntimeGameBehaviorDetector,
@@ -2845,7 +2941,7 @@ impl TelemetryCollector {
         &self.gpu_binding.monitored_luids
     }
 
-    pub fn collect_tick(&mut self, unsaved_work_app_keys: &[String]) -> RawSensorTick {
+    pub fn collect_tick(&mut self, unsaved_work_app_keys: &[String], sample_compute: bool) -> RawSensorTick {
         let now_ms = Local::now().timestamp_millis();
         let (ram_used_gb, ram_total_gb) = read_memory_gb();
         self.ram_total_gb = ram_total_gb;
@@ -2909,7 +3005,7 @@ impl TelemetryCollector {
                 self.nvml.available
             },
             |pdh| pdh.reset_warmup(),
-            |pdh, monitored_luids, software_luids| pdh.sample(monitored_luids, software_luids),
+            |pdh, monitored_luids, software_luids| pdh.sample(monitored_luids, software_luids, sample_compute),
         );
         if refreshed_hw {
             self.cached_peripherals = scan_peripherals(user_active, xinput_now);
@@ -3146,7 +3242,7 @@ impl TelemetryCollector {
 
         // 5. Foreground window & Fullscreen detection + Per-process CPU & GPU attribution
         let (fg_pid, fg_title, is_fullscreen) = read_foreground_window_info();
-        let (apps, fg_app_key, parent_map, exe_by_pid) = self.collect_live_apps(
+        let (apps, fg_app_key, parent_map, exe_by_pid, compute_processes) = self.collect_live_apps(
             fg_pid,
             &fg_title,
             is_fullscreen,
@@ -3156,9 +3252,9 @@ impl TelemetryCollector {
             ram_total_gb * 1024.0,
             pdh.cpu_time_pct,
             gpu_util,
-            pdh.gpu_video_decode_pct,
-            &pdh.gpu_by_pid,
+            &pdh,
             unsaved_work_app_keys,
+            sample_compute,
         );
         let (media_activity, presentation_mode_active) = self.media_monitor.sample(
             now_ms,
@@ -3171,7 +3267,13 @@ impl TelemetryCollector {
         let display_off_confirmed = self.display_watcher.is_display_off_confirmed();
 
         let dc_internal = cpu_w + gpu_w + ram_w + mb_w + storage_w + cooling_w;
+        let adapter = &self.gpu_binding.dxgi;
         RawSensorTick {
+            thermal_ids: crate::types::ThermalIds {
+                cpu: self.cpu_name.clone(),
+                gpu: format!("{}:{}:{}:{}", adapter.primary_vendor_id, adapter.primary_device_id,
+                    adapter.primary_nvidia_luid.as_deref().unwrap_or_default(), self.nvml.name),
+            },
             ts: now_ms,
             cpu_watts: round1(cpu_w),
             cpu_sensor_real: cpu_real,
@@ -3205,6 +3307,7 @@ impl TelemetryCollector {
             display_off_confirmed,
             presentation_mode_active,
             media_activity,
+            compute_processes,
             sleep_to_shutdown_capability: Some(self.sleep_to_shutdown_cap.clone()),
             components,
             apps,
@@ -3222,14 +3325,15 @@ impl TelemetryCollector {
         ram_total_mb: f64,
         total_cpu_time_pct: f64,
         total_gpu_pct: f64,
-        gpu_video_decode_pct: f64,
-        gpu_by_pid: &HashMap<u32, f64>,
+        pdh: &PdhSample,
         unsaved_work_app_keys: &[String],
+        sample_compute: bool,
     ) -> (
         Vec<AppLiveMetric>,
         String,
         HashMap<u32, u32>,
         HashMap<u32, String>,
+        Vec<ComputeProcessSample>,
     ) {
         let elapsed_sec = self.prev_proc_time.elapsed().as_secs_f64().max(0.2);
         self.prev_proc_time = Instant::now();
@@ -3248,14 +3352,14 @@ impl TelemetryCollector {
                 )
                 .is_err()
                 {
-                    return (Vec::new(), String::new(), HashMap::new(), HashMap::new());
+                    return (Vec::new(), String::new(), HashMap::new(), HashMap::new(), Vec::new());
                 }
             }
             let count = (returned as usize) / size_of::<u32>();
             pids[..count].to_vec()
         };
 
-        let mut next_cpu_map: HashMap<u32, u64> = HashMap::with_capacity(pid_list.len());
+        let mut next_cpu_map = HashMap::with_capacity(pid_list.len());
         let self_pid = std::process::id();
         let own_exe = std::env::current_exe()
             .ok()
@@ -3280,6 +3384,7 @@ impl TelemetryCollector {
         }
         let mut exe_by_pid: HashMap<u32, String> = HashMap::with_capacity(pid_list.len());
         let mut raw_procs: Vec<RawProcEntry> = Vec::with_capacity(256);
+        let mut compute_processes = Vec::new();
         let denom_100ns = elapsed_sec * 1e7 * (self.cpu_logical as f64);
 
         for pid in pid_list {
@@ -3287,7 +3392,7 @@ impl TelemetryCollector {
                 continue;
             }
             let is_fg = pid == fg_pid;
-            let gpu_p = *gpu_by_pid.get(&pid).unwrap_or(&0.0);
+            let gpu_p = pdh.gpu_by_pid.get(&pid).copied().unwrap_or_default();
             let sys_entry = sys_procs.get(&pid);
 
             let mut exe_path = String::new();
@@ -3349,8 +3454,11 @@ impl TelemetryCollector {
             }
 
             let cpu_pct = if let Some(total_100ns) = total_100ns_opt {
-                next_cpu_map.insert(pid, total_100ns);
-                if let Some(&prev) = self.prev_proc_cpu_100ns.get(&pid) {
+                next_cpu_map.insert(
+                    pid,
+                    (total_100ns, sys_entry.and_then(|entry| entry.creation_filetime)),
+                );
+                if let Some(&(prev, _)) = self.prev_proc_cpu_100ns.get(&pid) {
                     if total_100ns >= prev {
                         (((total_100ns - prev) as f64 / denom_100ns) * 100.0).clamp(0.0, 100.0)
                     } else {
@@ -3373,7 +3481,7 @@ impl TelemetryCollector {
                 is_fg,
             });
         }
-        self.prev_proc_cpu_100ns = next_cpu_map;
+        let previous_cpu = std::mem::replace(&mut self.prev_proc_cpu_100ns, next_cpu_map);
 
         struct ProcSample {
             app_key: String,
@@ -3392,6 +3500,15 @@ impl TelemetryCollector {
 
         for rp in raw_procs {
             let is_own_tree = rp.pid == self_pid || is_descendant_of(rp.pid, self_pid, &parent_map);
+            if sample_compute && !is_own_tree {
+                let previous_creation = previous_cpu.get(&rp.pid).and_then(|&(_, creation)| creation);
+                if let Some(sample) = sys_procs
+                    .get(&rp.pid)
+                    .and_then(|process| compute_process_sample(process, previous_creation, rp.cpu_pct, pdh))
+                {
+                    compute_processes.push(sample);
+                }
+            }
             let is_webview2 = rp.exe_path.to_lowercase().ends_with("\\msedgewebview2.exe")
                 || rp.exe_path.eq_ignore_ascii_case("msedgewebview2.exe");
 
@@ -3498,7 +3615,7 @@ impl TelemetryCollector {
                     app_gpu_pct: sample.gpu_pct,
                     total_gpu_pct,
                     gpu_watts: gpu_w,
-                    gpu_video_decode_pct,
+                    gpu_video_decode_pct: pdh.gpu_video_decode_pct,
                     dt_sec: elapsed_sec,
                 });
                 if promoted && sample.category == "system" {
@@ -3557,7 +3674,7 @@ impl TelemetryCollector {
             position <= 40
                 || needs_power_protection(&app.app_key, app.category.as_deref(), unsaved_work_app_keys)
         });
-        (list, fg_app_key, parent_map, exe_by_pid)
+        (list, fg_app_key, parent_map, exe_by_pid, compute_processes)
     }
 }
 
@@ -3926,6 +4043,7 @@ mod tests {
 
     #[test]
     fn system_process_information_offsets_and_live_snapshot_read_protected_os_processes() {
+        assert_eq!(std::mem::offset_of!(SystemProcessInformation, create_time), 32);
         assert_eq!(std::mem::offset_of!(SystemProcessInformation, user_time), 40);
         assert_eq!(std::mem::offset_of!(SystemProcessInformation, kernel_time), 48);
         assert_eq!(std::mem::offset_of!(SystemProcessInformation, image_name), 56);
@@ -3935,7 +4053,12 @@ mod tests {
 
         let procs = query_system_processes();
         let self_pid = std::process::id();
-        assert!(procs.contains_key(&self_pid), "snapshot must include current test process");
+        let current = procs.get(&self_pid).expect("snapshot must include current test process");
+        unsafe {
+            let (mut create, mut exit, mut kernel, mut user) = (zeroed(), zeroed(), zeroed(), zeroed());
+            GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user).unwrap();
+            assert_eq!(current.creation_filetime, Some(ft_to_u64(create)));
+        }
         assert!(
             procs.values().any(|p| p.image_name.eq_ignore_ascii_case("dwm.exe") || p.pid == 4),
             "snapshot must capture protected OS processes unelevated"
@@ -4143,6 +4266,9 @@ mod tests {
         )];
         let comp = aggregate_pdh_gpu_engines(&compute_only, &monitored, &software, true);
         assert_eq!(comp.gpu_total_pct, Some(72.0));
+        assert_eq!(comp.gpu_compute_by_pid, HashMap::from([(300, 72.0)]));
+        assert!(comp.gpu_encode_by_pid.is_empty());
+        assert_eq!(warm.gpu_compute_by_pid, HashMap::from([(300, 40.0)]));
 
         // Matched adapter with explicit 0.0% counter -> Some(0.0), whereas no matched counter -> None
         let idle_matched = vec![(
@@ -4161,6 +4287,117 @@ mod tests {
             aggregate_pdh_gpu_engines(&only_other_adapter, &monitored, &software, true).gpu_total_pct,
             None
         );
+    }
+
+    #[test]
+    fn keep_awake_attribution_excludes_decode_processing_and_unmonitored_adapters() {
+        let monitored = HashSet::from(["luid_0x00000000_0x0000aaaa".to_string()]);
+        let sample = |pid, adapter, engine, kind, pct| {
+            (format!("pid_{pid}_luid_0x00000000_{adapter}_phys_0_eng_{engine}_engtype_{kind}"), pct)
+        };
+        let items = [
+            sample(10, "0x0000aaaa", 0, "VideoDecode", 98.0),
+            sample(10, "0x0000aaaa", 1, "VideoProcessing", 80.0),
+            sample(11, "0x0000aaaa", 2, "VideoEncode", 30.0),
+            sample(11, "0x0000aaaa", 3, "VideoEncode", 50.0),
+            sample(11, "0x0000aaaa", 4, "Compute", f64::NAN),
+            sample(12, "0x0000bbbb", 2, "VideoEncode", 70.0),
+        ];
+        let result = aggregate_pdh_gpu_engines(&items, &monitored, &HashSet::new(), true);
+        assert_eq!(result.gpu_encode_by_pid, HashMap::from([(11, 50.0)]));
+        assert!(result.gpu_compute_by_pid.is_empty());
+        assert!(result.gpu_by_pid[&10] > 0.0);
+    }
+
+    #[test]
+    fn cuda_is_attributed_only_as_per_process_compute() {
+        let monitored = HashSet::from([
+            "luid_0x00000000_0x0000aaaa".to_string(),
+            "luid_0x00000000_0x0000ffff".to_string(),
+        ]);
+        let software = HashSet::from(["luid_0x00000000_0x0000ffff".to_string()]);
+        let items = [
+            ("pid_10_luid_0x00000000_0x0000aaaa_phys_0_eng_0_engtype_CuDa".into(), 80.0),
+            ("pid_11_luid_0x00000000_0x0000aaaa_phys_0_eng_1_engtype_3D".into(), 40.0),
+            ("pid_12_luid_0x00000000_0x0000bbbb_phys_0_eng_0_engtype_Cuda".into(), 90.0),
+            ("pid_13_luid_0x00000000_0x0000ffff_phys_0_eng_0_engtype_Cuda".into(), 90.0),
+        ];
+        let result = aggregate_pdh_gpu_engines(&items, &monitored, &software, true);
+        assert_eq!(result.gpu_compute_by_pid, HashMap::from([(10, 80.0)]));
+        assert_eq!(result.gpu_total_pct, Some(40.0));
+    }
+
+    #[test]
+    fn recycled_pid_and_partial_pdh_window_cannot_inherit_compute_or_encode() {
+        let prior_creation = 0x01dc_7c30_4d7c_c001;
+        let window_start = prior_creation + PDH_COMPUTE_CLOCK_TOLERANCE_100NS + 2;
+        let mut process = SysProcEntry {
+            pid: 77,
+            ppid: 10,
+            image_name: "BLENDER.EXE".into(),
+            creation_filetime: Some(prior_creation),
+            total_cpu_100ns: 0,
+            ram_mb: 0.0,
+        };
+        let mut pdh = PdhSample {
+            gpu_compute_by_pid: HashMap::from([(77, 90.0)]),
+            gpu_encode_by_pid: HashMap::from([(77, 95.0)]),
+            compute_window_start: Some(window_start),
+            ..Default::default()
+        };
+        let eligible = compute_process_sample(&process, Some(prior_creation), 0.0, &pdh).unwrap();
+        assert_eq!(eligible.creation_filetime.as_deref(), Some("01dc7c304d7cc001"));
+        assert_eq!(eligible.gpu_compute_pct, 90.0);
+        assert_eq!(eligible.gpu_encode_pct, 95.0);
+
+        process.creation_filetime = Some(prior_creation + 1);
+        assert!(compute_process_sample(&process, Some(prior_creation), 0.0, &pdh).is_none());
+        let within_clock_margin = window_start - PDH_COMPUTE_CLOCK_TOLERANCE_100NS;
+        process.creation_filetime = Some(within_clock_margin);
+        assert!(compute_process_sample(&process, Some(within_clock_margin), 0.0, &pdh).is_none());
+        process.creation_filetime = Some(window_start);
+        for exe in ["blender.exe", "ffmpeg.exe"] {
+            process.image_name = exe.into();
+            assert!(compute_process_sample(&process, Some(window_start), 0.0, &pdh).is_none());
+            process.creation_filetime = Some(window_start + 1);
+            assert!(compute_process_sample(&process, Some(window_start + 1), 0.0, &pdh).is_none());
+            process.creation_filetime = Some(window_start);
+        }
+        pdh.compute_window_start = None;
+        assert!(compute_process_sample(&process, Some(window_start), 0.0, &pdh).is_none());
+        process.image_name = "ollama.exe".into();
+        let cpu_only = compute_process_sample(&process, Some(window_start), 12.0, &pdh).unwrap();
+        assert_eq!((cpu_only.gpu_compute_pct, cpu_only.gpu_encode_pct), (0.0, 0.0));
+        assert!(compute_process_sample(&process, Some(prior_creation), 90.0, &pdh).is_none());
+        process.creation_filetime = None;
+        assert!(compute_process_sample(&process, None, 90.0, &pdh).is_none());
+    }
+
+    #[test]
+    fn compute_pdh_window_rejects_wake_and_wall_clock_discontinuities() {
+        let before = PdhComputeBoundary {
+            utc_filetime: 0x01dc_7c30_4d7c_c001,
+            monotonic: Instant::now(),
+            wake_epoch: 3,
+        };
+        let after = PdhComputeBoundary {
+            utc_filetime: before.utc_filetime + 15_000_000,
+            monotonic: before.monotonic + std::time::Duration::from_millis(1500),
+            ..before
+        };
+        assert_eq!(after.window_start(before), Some(before.utc_filetime));
+        for discontinuous in [
+            PdhComputeBoundary { wake_epoch: 4, ..after },
+            PdhComputeBoundary { utc_filetime: before.utc_filetime - 1, ..after },
+            PdhComputeBoundary { utc_filetime: after.utc_filetime + 2_500_001, ..after },
+            PdhComputeBoundary {
+                utc_filetime: before.utc_filetime + 50_010_000,
+                monotonic: before.monotonic + std::time::Duration::from_millis(5001),
+                ..before
+            },
+        ] {
+            assert_eq!(discontinuous.window_start(before), None);
+        }
     }
 
     #[test]

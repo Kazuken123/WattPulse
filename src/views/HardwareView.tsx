@@ -8,6 +8,7 @@ import type {
 } from '../types/telemetry';
 import { SelectDropdown } from '../components/SelectDropdown';
 import { AnimatedNumber } from '../components/AnimatedNumber';
+import { TemperatureChart } from '../components/TemperatureChart';
 import { formatDurationVi, formatKwh, formatVnd, formatWatts } from '../lib/format';
 import { getMarginalRateVndPerKwh } from '../lib/tariff';
 import {
@@ -587,6 +588,8 @@ export function HardwareView({ snapshot, history, settings, onUpdateSettings }: 
       </Collapsible>
 
       <PowerBreakdown snapshot={snapshot} settings={settings} />
+
+      <TemperatureChart snapshot={snapshot} />
 
       <HardwareEnergyBreakdownCard
         snapshot={snapshot}

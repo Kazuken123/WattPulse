@@ -387,6 +387,8 @@ pub struct IdleAutomationPolicy {
     pub enabled: bool,
     pub use_custom_policy: bool,
     pub dry_run: bool,
+    pub keep_system_awake_for_compute: bool,
+    pub keep_system_awake_for_orca: bool,
     pub protect_unsaved_work: bool,
     pub block_on_ambiguous_workload: bool,
     pub one_shot_until_ms: Option<i64>,
@@ -404,6 +406,8 @@ impl Default for IdleAutomationPolicy {
             enabled: true,
             use_custom_policy: false,
             dry_run: false,
+            keep_system_awake_for_compute: false,
+            keep_system_awake_for_orca: false,
             protect_unsaved_work: true,
             block_on_ambiguous_workload: true,
             one_shot_until_ms: None,
@@ -498,8 +502,41 @@ pub struct IdleAutomationLiveStatus {
     pub status_headline_vi: String,
     pub observed_media_apps: Vec<AppMediaActivitySample>,
     pub dry_run_active: bool,
+    pub system_keep_awake_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orca_power_status: Option<OrcaPowerStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_dry_run_event_vi: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum OrcaPowerStatus {
+    Off,
+    Starting,
+    Idle,
+    Holding,
+    Battery,
+    Unavailable,
+    RequestFailed,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsIdleTimers {
+    pub scheme: Option<String>,
+    pub plugged_in: Option<bool>,
+    pub ac: WindowsIdleTimeouts,
+    pub dc: WindowsIdleTimeouts,
+    pub ac_system_required: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsIdleTimeouts {
+    pub display_sec: Option<u32>,
+    pub normal_sleep_sec: Option<u32>,
+    pub unattended_sleep_sec: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -906,7 +943,46 @@ pub enum GpuUtilSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct ComputeProcessSample {
+    pub pid: u32,
+    pub exe_name: String,
+    /// Nonzero Windows creation FILETIME encoded as 16 lowercase hexadecimal digits.
+    pub creation_filetime: Option<String>,
+    pub cpu_pct: f64,
+    pub gpu_compute_pct: f64,
+    pub gpu_encode_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThermalSample {
+    pub ts: i64,
+    pub cpu_c: Option<f64>,
+    pub gpu_c: Option<f64>,
+}
+
+/// Local sensor handles must never enter IPC, logs or persisted history.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ThermalIds {
+    pub cpu: String,
+    pub gpu: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThermalHistory {
+    pub samples: std::collections::VecDeque<ThermalSample>,
+    pub cpu_source: CpuTempSource,
+    pub gpu_source: GpuTempSource,
+    #[serde(skip)]
+    pub ids: ThermalIds,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct RawSensorTick {
+    #[serde(skip)]
+    pub thermal_ids: ThermalIds,
     pub ts: i64,
     pub cpu_watts: f64,
     pub cpu_sensor_real: bool,
@@ -945,6 +1021,8 @@ pub struct RawSensorTick {
     pub display_off_confirmed: bool,
     pub presentation_mode_active: bool,
     pub media_activity: Vec<AppMediaActivitySample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub compute_processes: Vec<ComputeProcessSample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sleep_to_shutdown_capability: Option<SleepToShutdownCapability>,
     pub components: Vec<HardwareComponent>,
@@ -954,6 +1032,7 @@ pub struct RawSensorTick {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LiveSnapshot {
+    pub thermal_history: ThermalHistory,
     pub ts: i64,
     pub wall_watts: f64,
     pub dc_internal_watts: f64,

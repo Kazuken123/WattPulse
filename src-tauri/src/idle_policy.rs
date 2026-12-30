@@ -851,6 +851,22 @@ pub fn resolve_effective_profile(
     apps: &[AppLiveMetric],
     gpu_video_encode_pct: f64,
 ) -> ResolvedStageProfile {
+    let mut resolved = resolve_saved_profile(power_auto, fg_app_key, apps, gpu_video_encode_pct);
+    if cfg!(windows) && power_auto.idle_policy.keep_system_awake_for_orca {
+        // Let the Windows idle policy arbitrate work requests, input and the selected plan.
+        // The saved profile can be restored simply by turning the Orca option off.
+        resolved.config.sleep_enabled = false;
+        resolved.config.shutdown_enabled = false;
+    }
+    resolved
+}
+
+fn resolve_saved_profile(
+    power_auto: &PowerAutomationSettings,
+    fg_app_key: &str,
+    apps: &[AppLiveMetric],
+    gpu_video_encode_pct: f64,
+) -> ResolvedStageProfile {
     let policy = &power_auto.idle_policy;
     let profiles: &IdleProfileSet = &policy.profiles;
 
@@ -1366,6 +1382,8 @@ impl IdlePolicyEngine {
                     status_headline_vi: "Tự động nghỉ màn hình / nguồn đang tắt".into(),
                     observed_media_apps: raw.media_activity.clone(),
                     dry_run_active: policy.dry_run,
+                    system_keep_awake_active: false,
+                    orca_power_status: None,
                     last_dry_run_event_vi: self.last_dry_run_event_vi.clone(),
                 },
                 actions,
@@ -1785,6 +1803,8 @@ impl IdlePolicyEngine {
                 status_headline_vi: headline,
                 observed_media_apps: raw.media_activity.clone(),
                 dry_run_active: policy.dry_run,
+                system_keep_awake_active: false,
+                orca_power_status: None,
                 last_dry_run_event_vi: self.last_dry_run_event_vi.clone(),
             },
             actions,
@@ -1905,6 +1925,8 @@ impl IdlePolicyEngine {
                 raw.media_activity.clone()
             },
             dry_run_active: policy.dry_run,
+            system_keep_awake_active: false,
+            orca_power_status: None,
             last_dry_run_event_vi: self.last_dry_run_event_vi.clone(),
         }
     }
