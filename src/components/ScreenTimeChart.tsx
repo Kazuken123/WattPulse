@@ -94,6 +94,7 @@ interface ScreenTimeChartProps {
   unitKind: ChartUnitKind; // hourly-live can show Watts or kWh
   onBarClick?: (bar: ChartBarDatum) => void;
   selectedBarKey?: string | null;
+  onEscape?: () => void;
 }
 
 export const chartColors = (metric: MetricMode) => ({
@@ -150,6 +151,7 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
   unitKind,
   onBarClick,
   selectedBarKey,
+  onEscape,
 }: ScreenTimeChartProps) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [focusedIdx, setFocusedIdx] = useState<number | null>(null);
@@ -489,6 +491,10 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
               : idx % labelStep === 0;
 
           const clipId = `bar-clip-${viewKey}-${idx}`;
+          const activateBar = () => {
+            handleClearHover();
+            onBarClick?.(bar);
+          };
 
           return (
             <g
@@ -499,6 +505,7 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
               className={hasData && bar.clickable ? 'cursor-pointer outline-none' : 'cursor-default outline-none'}
               role={hasData ? (bar.clickable ? 'button' : 'img') : undefined}
               aria-label={hasData ? `${bar.fullTitle}, ${formatKwh(bar.kwh, true)}, ${formatVnd(bar.costVnd)}` : undefined}
+              aria-pressed={hasData && bar.clickable ? isSelected : undefined}
               tabIndex={hasData && idx === activeTabIdx ? 0 : -1}
               onFocus={
                 hasData
@@ -508,12 +515,13 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
                     }
                   : undefined
               }
-              onBlur={hasData ? handleClearHover : undefined}
+              onBlur={hasData ? () => { setFocusedIdx(null); handleClearHover(); } : undefined}
               onKeyDown={
                 hasData
                   ? (e) => {
                       if (e.key === 'Escape') {
                         handleClearHover();
+                        onEscape?.();
                       } else if (e.key === 'ArrowRight') {
                         e.preventDefault();
                         focusBarAt(findNextInteractiveBarIndex(data, metricMode, unitKind, idx, 'next'));
@@ -528,13 +536,13 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
                         focusBarAt(findNextInteractiveBarIndex(data, metricMode, unitKind, idx, 'last'));
                       } else if (bar.clickable && (e.key === 'Enter' || e.key === ' ')) {
                         e.preventDefault();
-                        onBarClick?.(bar);
+                        activateBar();
                       }
                     }
                   : undefined
               }
               onMouseEnter={() => (hasData ? handleBarHover(idx) : handleClearHover())}
-              onClick={() => hasData && bar.clickable && onBarClick?.(bar)}
+              onClick={hasData && bar.clickable ? activateBar : undefined}
             >
               {/* Hover column backdrop */}
               <rect
@@ -550,6 +558,12 @@ export const ScreenTimeChart = memo(function ScreenTimeChart({
                     : 'transparent'
                 }
               />
+
+              {focusedIdx === idx && (
+                <rect x={plotLeft + idx * slotWidth + 1} y={chartTop + 1}
+                  width={Math.max(0, slotWidth - 2)} height={chartHeight - 2} rx={3}
+                  fill="none" stroke="var(--text-primary)" strokeWidth={2} pointerEvents="none" />
+              )}
 
               {/* Subtle empty track indicator for current active hour/day */}
               {bar.isCurrent && totalH === 0 && (
