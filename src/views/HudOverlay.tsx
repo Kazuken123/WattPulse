@@ -5,6 +5,7 @@ import { getPowerModeProfile } from '../lib/powerModes';
 import { formatKwh, formatVnd, formatWatts } from '../lib/format';
 import { getHudMascot, shouldAnimateHudMascot } from '../lib/hudMascot';
 import { ActivityIcon } from '../components/ActivityArt';
+import { buildComputeMetricBlocks } from '../components/SidebarSensorSummary';
 import './HudMascot.css';
 
 const activityLabels = {
@@ -248,11 +249,16 @@ export function HudOverlay() {
 
   const modeProfile = getPowerModeProfile(modeId);
   const showWorkload = hudScene === 'game' || hudScene === 'render';
+  const [cpuMetric, gpuMetric] = snapshot ? buildComputeMetricBlocks(snapshot) : [null, null];
   const gpuTempText =
     typeof snapshot?.gpuTempC === 'number' && Number.isFinite(snapshot.gpuTempC) && snapshot.gpuTempC > 0
       ? `${Math.round(snapshot.gpuTempC)}°C`
       : '—';
-  const gpuLabel = `GPU ${Math.round(snapshot?.gpuUtilPct ?? 0)}% · ${gpuTempText}`;
+  const gpuUtilText =
+    !snapshot || snapshot.gpuUtilSource === 'unavailable'
+      ? '—'
+      : `${Math.round(snapshot.gpuUtilPct)}%`;
+  const gpuLabel = `GPU ${gpuUtilText} · ${gpuTempText}`;
   const cpuLabel = `CPU ${Math.round(snapshot?.cpuUtilPct ?? 0)}%`;
 
   return (
@@ -282,8 +288,8 @@ export function HudOverlay() {
             </div>
             {showWorkload && (
               <div className="shrink-0 text-right font-mono-num text-[10px]">
-                <div>{gpuLabel}</div>
-                <div>{cpuLabel}</div>
+                <div title={gpuMetric?.tempTitle}>{gpuLabel}</div>
+                <div title={cpuMetric?.tempTitle}>{cpuLabel}</div>
               </div>
             )}
           </div>

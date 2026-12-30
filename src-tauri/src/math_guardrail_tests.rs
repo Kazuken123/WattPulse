@@ -32,6 +32,8 @@ const PARITY_VECTORS_JSON: &str = include_str!("../../tests/fixtures/math-parity
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ParityFixtures {
+    thermal_chart_vectors: Vec<ThermalChartVector>,
+    system_keep_awake_vectors: Vec<SystemKeepAwakeVector>,
     tariff_vectors: Vec<TariffVector>,
     budget_inverse_vectors: Vec<BudgetInverseVector>,
     psu_vectors: Vec<PsuVector>,
@@ -43,6 +45,111 @@ struct ParityFixtures {
     idle_schedule_vectors: Vec<IdleScheduleVector>,
     idle_timeline_vectors: Vec<IdleTimelineVector>,
     idle_safety_dominance_vectors: Vec<IdleSafetyDominanceVector>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThermalChartVector {
+    age_ms: i64,
+    c: f64,
+    limits: (f64, f64),
+    x: f64,
+    y: f64,
+}
+
+#[test]
+fn thermal_chart_parity_and_projection_invariants() {
+    use crate::thermal_history::{bounds, project, WINDOW_MS};
+    use crate::types::{ThermalHistory, ThermalSample};
+    let fixtures: ParityFixtures = serde_json::from_str(PARITY_VECTORS_JSON).unwrap();
+    for v in fixtures.thermal_chart_vectors {
+        let mut h = ThermalHistory::default();
+        h.samples.push_back(ThermalSample { ts: 1, cpu_c: Some(v.c), gpu_c: None });
+        assert_eq!(bounds(&h), v.limits);
+        let (x, y) = project(v.age_ms, v.c, v.limits);
+        assert!((x - v.x).abs() < 1e-12 && (y - v.y).abs() < 1e-12);
+    }
+    for i in 10..=1300 {
+        let (cpu, gpu) = (i as f64 / 10.0, (1310 - i) as f64 / 10.0);
+        let mut h = ThermalHistory::default();
+        h.samples.push_back(ThermalSample { ts: 1, cpu_c: Some(cpu), gpu_c: Some(gpu) });
+        let (low, high) = bounds(&h);
+        assert!(low <= cpu.min(gpu) && high >= cpu.max(gpu) && high - low >= 80.);
+        let age = i * 719 % WINDOW_MS;
+        let (x, y) = project(age, cpu, (low, high));
+        assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
+        assert!(((1. - x) * WINDOW_MS as f64 - age as f64).abs() < 1e-9);
+        assert!((high - y * (high - low) - cpu).abs() < 1e-12);
+    }
+}
+
+#[derive(Deserialize)]
+struct SystemKeepAwakeVector {
+    name: String,
+    ticks: Vec<SystemKeepAwakeTick>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemKeepAwakeTick {
+    ms: i64,
+    enabled: Option<bool>,
+    opt_in: Option<bool>,
+    dry_run: Option<bool>,
+    #[serde(default)]
+    samples: Vec<crate::types::ComputeProcessSample>,
+    lease_ms: u64,
+}
+
+#[test]
+fn system_keep_awake_cross_engine_parity() {
+    use crate::system_keep_awake::{policy_enabled, SystemKeepAwakePolicy};
+    use crate::types::IdleAutomationPolicy;
+
+    let fixtures: ParityFixtures = serde_json::from_str(PARITY_VECTORS_JSON).unwrap();
+    for vector in fixtures.system_keep_awake_vectors {
+        let mut state = SystemKeepAwakePolicy::default();
+        for tick in vector.ticks {
+            let config = IdleAutomationPolicy {
+                enabled: tick.enabled.unwrap_or(true),
+                keep_system_awake_for_compute: tick.opt_in.unwrap_or_default(),
+                dry_run: tick.dry_run.unwrap_or_default(),
+                ..Default::default()
+            };
+            assert_eq!(
+                state.update(policy_enabled(&config), tick.ms, &tick.samples),
+                tick.lease_ms,
+                "{} at {}ms", vector.name, tick.ms
+            );
+        }
+    }
+}
+
+#[test]
+fn system_keep_awake_timing_and_load_properties() {
+    use crate::system_keep_awake::SystemKeepAwakePolicy;
+    use crate::types::ComputeProcessSample;
+
+    for gap in [-100, 0, 999, 1000, 1500, 4999, 5000, 5001, 30_000] {
+        for cpu_pct in [f64::NAN, f64::INFINITY, -8.0, 7.999, 8.0, 63.0, 100.0, 100.1] {
+            for enabled in [false, true] {
+                let mut state = SystemKeepAwakePolicy::default();
+                let sample = [ComputeProcessSample {
+                    pid: 1, exe_name: "ollama.exe".into(), cpu_pct,
+                    creation_filetime: Some("01dc7c304d7cc001".into()),
+                    ..Default::default()
+                }];
+                let first = 100_000;
+                let second = first + gap;
+                let eligible = enabled && (1000..=5000).contains(&gap) && (8.0..=100.0).contains(&cpu_pct);
+                assert_eq!(state.update(true, first, &sample), 0);
+                assert_eq!(state.update(enabled, second, &sample), if eligible { 5000 } else { 0 });
+                assert_eq!(state.update(enabled, second + 5000, &[]), if eligible { 5000 } else { 0 });
+                assert_eq!(state.update(enabled, second + 9999, &[]), u64::from(eligible));
+                assert_eq!(state.update(enabled, second + 10999, &[]), 0);
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]

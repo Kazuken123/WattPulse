@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as fc from 'fast-check';
+import type { ComputeProcessSample } from '../src/types/telemetry';
 import {
   activeAvgWatts,
   computeLaptopSleepWallKwh,
@@ -13,6 +14,8 @@ import {
   type SleepState,
 } from '../src/lib/sleepEnergy';
 import parityVectors from './fixtures/math-parity-vectors.json';
+import { projectTemperature, thermalBounds } from '../src/lib/thermalChart';
+import { evaluateSystemKeepAwake, systemKeepAwakeEnabled, type SystemKeepAwakeState } from '../src/lib/systemKeepAwake';
 import {
   DEFAULT_SETTINGS,
   EVN_5_TIER_2026,
@@ -63,6 +66,91 @@ const makeSettings = (
   householdBaselineKwh,
   vatPercent,
   fixedRateVnd,
+});
+
+describe('Thermal chart projection', () => {
+  it('matches native time and temperature coordinates', () => {
+    for (const v of parityVectors.thermalChartVectors) {
+      const limits = thermalBounds([{ ts: 1, cpuC: v.c, gpuC: null }]);
+      expect(limits).toEqual(v.limits);
+      const p = projectTemperature(v.ageMs, v.c, limits);
+      expect(p.x).toBeCloseTo(v.x, 12);
+      expect(p.y).toBeCloseTo(v.y, 12);
+    }
+  });
+
+  it('contains both channels and recovers the original age and reading', () => {
+    const temp = fc.integer({ min: 10, max: 1300 }).map(n => n / 10);
+    fc.assert(fc.property(temp, temp, fc.integer({ min: 0, max: 60_000 }), (cpuC, gpuC, age) => {
+      const limits = thermalBounds([{ ts: 1, cpuC, gpuC }]);
+      const [low, high] = limits;
+      expect(high - low).toBeGreaterThanOrEqual(80);
+      for (const c of [cpuC, gpuC]) {
+        const { x, y } = projectTemperature(age, c, limits);
+        expect(x >= 0 && x <= 1 && y >= 0 && y <= 1).toBe(true);
+        expect((1 - x) * 60_000).toBeCloseTo(age, 9);
+        expect(high - y * (high - low)).toBeCloseTo(c, 12);
+      }
+    }));
+  });
+});
+
+describe('System keep-awake policy', () => {
+  type Vector = {
+    name: string;
+    ticks: {
+      ms: number;
+      enabled?: boolean;
+      optIn?: boolean;
+      dryRun?: boolean;
+      samples?: (Pick<ComputeProcessSample, 'pid' | 'exeName'> & Partial<ComputeProcessSample>)[];
+      leaseMs: number;
+    }[];
+  };
+  const vectors: Vector[] = parityVectors.systemKeepAwakeVectors;
+  it.each(vectors)('$name', ({ ticks }) => {
+    let state: SystemKeepAwakeState | null = null;
+    for (const tick of ticks) {
+      const policy = systemKeepAwakeEnabled({
+        enabled: tick.enabled ?? true,
+        keepSystemAwakeForCompute: tick.optIn ?? false,
+        dryRun: tick.dryRun ?? false,
+      });
+      const samples = tick.samples?.map(sample => ({
+        pid: sample.pid,
+        exeName: sample.exeName,
+        creationFiletime: sample.creationFiletime,
+        cpuPct: sample.cpuPct ?? 0,
+        gpuComputePct: sample.gpuComputePct ?? 0,
+        gpuEncodePct: sample.gpuEncodePct ?? 0,
+      })) ?? [];
+      const result = evaluateSystemKeepAwake(state, policy, tick.ms, samples);
+      expect(result.leaseMs, `tick ${tick.ms}`).toBe(tick.leaseMs);
+      state = result.state;
+    }
+  });
+
+  it('bounds the lease and requires an unbroken chain of fresh samples', () => {
+    fc.assert(fc.property(
+      fc.integer({ min: -1_000, max: 6_000 }),
+      fc.integer({ min: 1_000, max: 5_000 }),
+      fc.double({ min: -200, max: 200, noNaN: false }),
+      fc.boolean(),
+      (gap, nextGap, cpuPct, enabled) => {
+        const process = {
+          pid: 4, exeName: 'ollama.exe', creationFiletime: '01dc7c304d7cc001',
+          cpuPct, gpuComputePct: 0, gpuEncodePct: 0,
+        };
+        const start = evaluateSystemKeepAwake(null, true, 10_000, [process]);
+        expect(start.leaseMs).toBe(0);
+        const sustained = evaluateSystemKeepAwake(start.state, enabled, 10_000 + gap, [process]);
+        const valid = enabled && gap >= 1_000 && gap <= 5_000 && cpuPct >= 8 && cpuPct <= 100;
+        expect(sustained.leaseMs).toBe(valid ? 5_000 : 0);
+        const grace = evaluateSystemKeepAwake(sustained.state, enabled, 10_000 + gap + nextGap, []);
+        expect(grace.leaseMs).toBe(valid ? 5_000 : 0);
+      },
+    ));
+  });
 });
 
 describe('Property-Based Math Verification (fast-check)', () => {

@@ -4,6 +4,18 @@ export type AppCategoryId = 'game' | 'browser' | 'creative' | 'dev' | 'media' | 
 
 export type TelemetrySource = 'sensor' | 'usb-spec' | 'estimated' | 'custom';
 
+export type CpuTempSource =
+  | 'intel-msr'
+  | 'amd-smn'
+  | 'shm-intel-msr'
+  | 'shm-amd-smn'
+  | 'acpi-zone'
+  | 'hwmon'
+  | 'none';
+
+export type GpuTempSource = 'nvml' | 'hwmon' | 'none';
+export type GpuUtilSource = 'nvml' | 'pdh-matched' | 'drm' | 'unavailable';
+
 export interface HardwareComponent {
   id: string;
   name: string;
@@ -189,6 +201,8 @@ export interface IdleAutomationPolicy {
   enabled: boolean;
   useCustomPolicy: boolean;
   dryRun: boolean;
+  keepSystemAwakeForCompute: boolean;
+  keepSystemAwakeForOrca: boolean;
   protectUnsavedWork: boolean;
   blockOnAmbiguousWorkload: boolean;
   oneShotUntilMs: number | null;
@@ -198,6 +212,16 @@ export interface IdleAutomationPolicy {
   profiles: IdleProfileSet;
   appOverrides: AppStageOverride[];
   unsavedWorkAppKeys: string[];
+}
+
+export interface ComputeProcessSample {
+  pid: number;
+  exeName: string;
+  /** Nonzero Windows creation FILETIME encoded as 16 lowercase hexadecimal digits. */
+  creationFiletime?: string | null;
+  cpuPct: number;
+  gpuComputePct: number;
+  gpuEncodePct: number;
 }
 
 export interface AppMediaActivitySample {
@@ -265,7 +289,25 @@ export interface IdleAutomationLiveStatus {
   statusHeadlineVi: string;
   observedMediaApps: AppMediaActivitySample[];
   dryRunActive: boolean;
+  systemKeepAwakeActive: boolean;
+  orcaPowerStatus?: OrcaPowerStatus;
   lastDryRunEventVi?: string | null;
+}
+
+export type OrcaPowerStatus = 'off' | 'starting' | 'idle' | 'holding' | 'battery' | 'unavailable' | 'requestFailed';
+
+interface WindowsIdleTimeouts {
+  displaySec: number | null;
+  normalSleepSec: number | null;
+  unattendedSleepSec: number | null;
+}
+
+export interface WindowsIdleTimers {
+  scheme: string | null;
+  pluggedIn: boolean | null;
+  ac: WindowsIdleTimeouts;
+  dc: WindowsIdleTimeouts;
+  acSystemRequired: boolean | null;
 }
 
 export interface PowerAutomationSettings {
@@ -433,15 +475,20 @@ export interface BudgetProgressSummary {
 }
 
 export interface RawSensorTick {
+  computeProcesses?: ComputeProcessSample[];
   ts: number;
   cpuWatts: number;
   cpuSensorReal: boolean;
   cpuUtilPct: number;
   cpuTempC?: number;
+  cpuTempSource?: CpuTempSource;
+  cpuTempAgeMs?: number;
   gpuWatts: number;
   gpuSensorReal: boolean;
   gpuUtilPct: number;
+  gpuUtilSource?: GpuUtilSource;
   gpuTempC: number;
+  gpuTempSource?: GpuTempSource;
   ramWatts: number;
   ramUsedGb: number;
   ramTotalGb: number;
@@ -479,7 +526,20 @@ export interface CategoryWatts {
   system: number;
 }
 
+export interface ThermalSample {
+  ts: number;
+  cpuC: number | null;
+  gpuC: number | null;
+}
+
+export interface ThermalHistory {
+  samples: ThermalSample[];
+  cpuSource: CpuTempSource;
+  gpuSource: GpuTempSource;
+}
+
 export interface LiveSnapshot {
+  thermalHistory?: ThermalHistory;
   ts: number;
   wallWatts: number;
   dcInternalWatts: number;
@@ -492,10 +552,14 @@ export interface LiveSnapshot {
   cpuSensorReal: boolean;
   cpuUtilPct: number;
   cpuTempC?: number;
+  cpuTempSource?: CpuTempSource;
+  cpuTempAgeMs?: number;
   gpuWatts: number;
   gpuSensorReal: boolean;
   gpuUtilPct: number;
+  gpuUtilSource?: GpuUtilSource;
   gpuTempC: number;
+  gpuTempSource?: GpuTempSource;
   ramUsedGb: number;
   ramTotalGb: number;
   diskPct: number;
@@ -713,6 +777,8 @@ export interface WattPulseBridge {
   cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
   snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;
   runIdleRuleDiagnostic?: () => Promise<IdleAutomationLiveStatus>;
+  readWindowsIdleTimers?: () => Promise<WindowsIdleTimers | null>;
+  openWindowsPowerSettings?: () => Promise<boolean>;
   runBaselineCalibration: () => Promise<{ ok: boolean; record?: CalibrationRecord; error?: string }>;
   sendTestNotification: () => Promise<{ ok: boolean }>;
   dismissAlert: (alertId: string) => Promise<AppSettings>;

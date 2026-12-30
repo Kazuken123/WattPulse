@@ -19,6 +19,8 @@ use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::types::CpuTempSource;
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
@@ -53,7 +55,8 @@ const AMD_F17_MODULE: &[u8] = include_bytes!("../assets/pawnio/AMDFamily17.bin")
 pub const THERMAL_SHM_NAME: &str = r"Global\WattPulseCpuTempV1";
 pub const THERMAL_SHM_SIZE: usize = 64;
 const SHM_MAGIC: [u8; 8] = *b"WPCT0001";
-const SHM_STALE_MS: i64 = 12_000;
+pub const SHM_STALE_MS: i64 = 12_000;
+pub const SHM_WARN_AGE_MS: i64 = 4_000;
 
 pub const SOURCE_NONE: u32 = 0;
 pub const SOURCE_INTEL_MSR: u32 = 1;
@@ -64,6 +67,39 @@ pub struct CpuTempSample {
     pub temp_c: f64,
     pub tj_max_c: f64,
     pub source: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuTempReading {
+    pub temp_c: f64,
+    pub source: CpuTempSource,
+    pub age_ms: Option<i64>,
+}
+
+impl CpuTempReading {
+    pub fn is_package(&self) -> bool {
+        self.source.is_package()
+    }
+
+    pub fn is_aging(&self) -> bool {
+        self.age_ms.map(|age| age >= SHM_WARN_AGE_MS).unwrap_or(false)
+    }
+}
+
+fn map_direct_source(source: u32) -> CpuTempSource {
+    match source {
+        SOURCE_INTEL_MSR => CpuTempSource::IntelMsr,
+        SOURCE_AMD_F17_SMN => CpuTempSource::AmdSmn,
+        _ => CpuTempSource::None,
+    }
+}
+
+fn map_shm_source(source: u32) -> CpuTempSource {
+    match source {
+        SOURCE_INTEL_MSR => CpuTempSource::ShmIntelMsr,
+        SOURCE_AMD_F17_SMN => CpuTempSource::ShmAmdSmn,
+        _ => CpuTempSource::None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,8 +181,12 @@ pub fn decode_amd_f17_cur_tmp(smn_val: u32) -> Option<f64> {
     }
 }
 
-/// Decodes a 64-byte shared memory snapshot written by `ThermalShmWriter`.
-pub fn decode_thermal_shm_bytes(buf: &[u8; THERMAL_SHM_SIZE], now_ms: i64) -> Option<CpuTempSample> {
+/// Decodes a 64-byte shared memory snapshot written by `ThermalShmWriter`, returning
+/// both the decoded sample and its non-negative sample age in milliseconds.
+pub fn decode_thermal_shm_bytes_with_age(
+    buf: &[u8; THERMAL_SHM_SIZE],
+    now_ms: i64,
+) -> Option<(CpuTempSample, i64)> {
     if buf[0..8] != SHM_MAGIC {
         return None;
     }
@@ -162,15 +202,28 @@ pub fn decode_thermal_shm_bytes(buf: &[u8; THERMAL_SHM_SIZE], now_ms: i64) -> Op
     if !temp_c.is_finite() || !(1.0..=130.0).contains(&temp_c) {
         return None;
     }
-    let age_ms = now_ms.saturating_sub(updated_ms);
-    if age_ms > SHM_STALE_MS || age_ms < -60_000 {
+    let raw_age_ms = now_ms.saturating_sub(updated_ms);
+    if raw_age_ms > SHM_STALE_MS || raw_age_ms < -60_000 {
         return None;
     }
-    Some(CpuTempSample {
-        temp_c: (temp_c * 10.0).round() / 10.0,
-        tj_max_c: if tj_max_c.is_finite() && tj_max_c > 0.0 { tj_max_c } else { 100.0 },
-        source,
-    })
+    let age_ms = raw_age_ms.max(0);
+    Some((
+        CpuTempSample {
+            temp_c: (temp_c * 10.0).round() / 10.0,
+            tj_max_c: if tj_max_c.is_finite() && tj_max_c > 0.0 {
+                tj_max_c
+            } else {
+                100.0
+            },
+            source,
+        },
+        age_ms,
+    ))
+}
+
+/// Decodes a 64-byte shared memory snapshot written by `ThermalShmWriter`.
+pub fn decode_thermal_shm_bytes(buf: &[u8; THERMAL_SHM_SIZE], now_ms: i64) -> Option<CpuTempSample> {
+    decode_thermal_shm_bytes_with_age(buf, now_ms).map(|(sample, _)| sample)
 }
 
 pub fn encode_thermal_shm_bytes(
@@ -509,7 +562,7 @@ impl ThermalShmReader {
         })
     }
 
-    fn read(&self) -> Option<CpuTempSample> {
+    fn read_with_age(&self) -> Option<(CpuTempSample, i64)> {
         let now_ms = now_unix_ms();
         for _ in 0..4 {
             let mut buf = [0u8; THERMAL_SHM_SIZE];
@@ -527,9 +580,13 @@ impl ThermalShmReader {
                 }
                 buf[8..16].copy_from_slice(&s1.to_le_bytes());
             }
-            return decode_thermal_shm_bytes(&buf, now_ms);
+            return decode_thermal_shm_bytes_with_age(&buf, now_ms);
         }
         None
+    }
+
+    fn read(&self) -> Option<CpuTempSample> {
+        self.read_with_age().map(|(sample, _)| sample)
     }
 }
 
@@ -545,6 +602,100 @@ impl Drop for ThermalShmReader {
                 let _ = CloseHandle(self.map_handle);
             }
         }
+    }
+}
+
+pub fn read_cpu_temp_with_reopen<D, S, FShouldReconnect, FOpenDirect, FReadDirect, FOpenShm, FReadShm>(
+    direct: &mut Option<D>,
+    shm: &mut Option<S>,
+    should_reconnect: FShouldReconnect,
+    pdh_acpi_temp_c: f64,
+    mut open_direct: FOpenDirect,
+    mut read_direct: FReadDirect,
+    mut open_shm: FOpenShm,
+    mut read_shm: FReadShm,
+) -> CpuTempReading
+where
+    FShouldReconnect: FnOnce() -> bool,
+    FOpenDirect: FnMut() -> Option<D>,
+    FReadDirect: FnMut(&D) -> Option<CpuTempSample>,
+    FOpenShm: FnMut() -> Option<S>,
+    FReadShm: FnMut(&S) -> Option<(CpuTempSample, i64)>,
+{
+    if let Some(ref p) = direct {
+        if let Some(sample) = read_direct(p) {
+            let source = map_direct_source(sample.source);
+            if source.is_package() {
+                return CpuTempReading {
+                    temp_c: sample.temp_c,
+                    source,
+                    age_ms: Some(0),
+                };
+            }
+        }
+    }
+
+    if let Some(ref s) = shm {
+        if let Some((sample, age_ms)) = read_shm(s) {
+            let source = map_shm_source(sample.source);
+            if source.is_package() {
+                return CpuTempReading {
+                    temp_c: sample.temp_c,
+                    source,
+                    age_ms: Some(age_ms),
+                };
+            }
+        }
+    }
+
+    // Periodically retry opening direct PawnIO or reopen SHM (dropping any stale mapping
+    // even when `shm.is_some()`, e.g. after `WattPulseThermal` service restart).
+    if should_reconnect() {
+        if direct.is_none() {
+            *direct = open_direct();
+        }
+        if direct.is_none() {
+            *shm = None;
+            *shm = open_shm();
+        }
+        if let Some(ref p) = direct {
+            if let Some(sample) = read_direct(p) {
+                let source = map_direct_source(sample.source);
+                if source.is_package() {
+                    return CpuTempReading {
+                        temp_c: sample.temp_c,
+                        source,
+                        age_ms: Some(0),
+                    };
+                }
+            }
+        }
+        if let Some(ref s) = shm {
+            if let Some((sample, age_ms)) = read_shm(s) {
+                let source = map_shm_source(sample.source);
+                if source.is_package() {
+                    return CpuTempReading {
+                        temp_c: sample.temp_c,
+                        source,
+                        age_ms: Some(age_ms),
+                    };
+                }
+            }
+        }
+    }
+
+    if pdh_acpi_temp_c.is_finite() && (15.0..=125.0).contains(&pdh_acpi_temp_c) {
+        return CpuTempReading {
+            temp_c: (pdh_acpi_temp_c * 10.0).round() / 10.0,
+            source: CpuTempSource::AcpiZone,
+            age_ms: None,
+        };
+    }
+
+    CpuTempReading {
+        temp_c: 0.0,
+        source: CpuTempSource::None,
+        age_ms: None,
     }
 }
 
@@ -569,48 +720,35 @@ impl CpuTempReader {
         }
     }
 
-    /// Reads real CPU package temperature in °C.
+    /// Reads CPU temperature with explicit provenance and sample age.
     /// Priority: (1) direct PawnIO if elevated, (2) `WattPulseThermal` read-only SHM,
-    /// (3) PDH ACPI Thermal Zone fallback passed by caller.
+    /// (3) PDH ACPI Thermal Zone fallback (explicitly tagged `AcpiZone`, never package).
+    pub fn read_detailed(&mut self, pdh_acpi_temp_c: f64) -> CpuTempReading {
+        let last_reconnect = &mut self.last_reconnect;
+        read_cpu_temp_with_reopen(
+            &mut self.direct_pawnio,
+            &mut self.shm,
+            || {
+                if last_reconnect.elapsed().as_secs() >= 10 {
+                    *last_reconnect = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            },
+            pdh_acpi_temp_c,
+            || PawnIoCpuTempReader::open().ok(),
+            |p| p.read_temp().ok(),
+            ThermalShmReader::open,
+            |s| s.read_with_age(),
+        )
+    }
+
+    /// Reads CPU temperature in °C and returns whether it is a verified CPU package sensor.
+    /// ACPI fallback returns `(temp_c, false)`.
     pub fn read(&mut self, pdh_acpi_temp_c: f64) -> (f64, bool) {
-        if let Some(ref p) = self.direct_pawnio {
-            if let Ok(sample) = p.read_temp() {
-                return (sample.temp_c, true);
-            }
-        }
-
-        if let Some(ref shm) = self.shm {
-            if let Some(sample) = shm.read() {
-                return (sample.temp_c, true);
-            }
-        }
-
-        // Periodically retry opening SHM or direct PawnIO (e.g. if service started after WattPulse)
-        if self.last_reconnect.elapsed().as_secs() >= 10 {
-            self.last_reconnect = Instant::now();
-            if self.direct_pawnio.is_none() {
-                self.direct_pawnio = PawnIoCpuTempReader::open().ok();
-            }
-            if self.direct_pawnio.is_none() && self.shm.is_none() {
-                self.shm = ThermalShmReader::open();
-            }
-            if let Some(ref p) = self.direct_pawnio {
-                if let Ok(sample) = p.read_temp() {
-                    return (sample.temp_c, true);
-                }
-            }
-            if let Some(ref shm) = self.shm {
-                if let Some(sample) = shm.read() {
-                    return (sample.temp_c, true);
-                }
-            }
-        }
-
-        if pdh_acpi_temp_c.is_finite() && (15.0..=125.0).contains(&pdh_acpi_temp_c) {
-            return ((pdh_acpi_temp_c * 10.0).round() / 10.0, true);
-        }
-
-        (0.0, false)
+        let reading = self.read_detailed(pdh_acpi_temp_c);
+        (reading.temp_c, reading.is_package())
     }
 }
 
@@ -662,5 +800,193 @@ mod tests {
         // Odd seq (write in progress) rejected
         let torn = encode_thermal_shm_bytes(5, sample, 1_000_000);
         assert_eq!(decode_thermal_shm_bytes(&torn, 1_000_500), None);
+    }
+
+    #[test]
+    fn decodes_shm_with_exact_age_and_12s_cutoff_boundary() {
+        let sample = CpuTempSample {
+            temp_c: 64.2,
+            tj_max_c: 100.0,
+            source: SOURCE_INTEL_MSR,
+        };
+        let buf = encode_thermal_shm_bytes(8, sample, 1_000_000);
+
+        // Exact age preserved
+        assert_eq!(
+            decode_thermal_shm_bytes_with_age(&buf, 1_003_360),
+            Some((sample, 3_360))
+        );
+        // Exact 12_000ms boundary accepted
+        assert_eq!(
+            decode_thermal_shm_bytes_with_age(&buf, 1_012_000),
+            Some((sample, 12_000))
+        );
+        // 12_001ms rejected as stale
+        assert_eq!(decode_thermal_shm_bytes_with_age(&buf, 1_012_001), None);
+        // Slight backward clock skew clamped to 0ms within -60s tolerance
+        assert_eq!(
+            decode_thermal_shm_bytes_with_age(&buf, 999_500),
+            Some((sample, 0))
+        );
+    }
+
+    #[test]
+    fn cpu_temp_provenance_tags_and_acpi_fallback_never_claim_package() {
+        // Direct Intel MSR
+        let mut direct = Some(1u32);
+        let mut shm: Option<u32> = None;
+        let r_intel = read_cpu_temp_with_reopen(
+            &mut direct,
+            &mut shm,
+            || false,
+            45.0,
+            || None,
+            |_| Some(CpuTempSample { temp_c: 71.0, tj_max_c: 100.0, source: SOURCE_INTEL_MSR }),
+            || None,
+            |_| None,
+        );
+        assert_eq!(r_intel.source, CpuTempSource::IntelMsr);
+        assert_eq!(r_intel.age_ms, Some(0));
+        assert!(r_intel.is_package());
+        assert!(!r_intel.is_aging());
+
+        // Direct AMD SMN
+        let r_amd = read_cpu_temp_with_reopen(
+            &mut direct,
+            &mut shm,
+            || false,
+            45.0,
+            || None,
+            |_| Some(CpuTempSample { temp_c: 68.5, tj_max_c: 95.0, source: SOURCE_AMD_F17_SMN }),
+            || None,
+            |_| None,
+        );
+        assert_eq!(r_amd.source, CpuTempSource::AmdSmn);
+        assert_eq!(r_amd.age_ms, Some(0));
+        assert!(r_amd.is_package());
+
+        // SHM Intel MSR aging (>= 4s)
+        let mut no_direct: Option<u32> = None;
+        let mut live_shm = Some(1u32);
+        let r_shm_intel = read_cpu_temp_with_reopen(
+            &mut no_direct,
+            &mut live_shm,
+            || false,
+            45.0,
+            || None,
+            |_| None,
+            || None,
+            |_| Some((CpuTempSample { temp_c: 63.0, tj_max_c: 100.0, source: SOURCE_INTEL_MSR }, 4_500)),
+        );
+        assert_eq!(r_shm_intel.source, CpuTempSource::ShmIntelMsr);
+        assert_eq!(r_shm_intel.age_ms, Some(4_500));
+        assert!(r_shm_intel.is_package());
+        assert!(r_shm_intel.is_aging());
+
+        // SHM AMD SMN fresh
+        let r_shm_amd = read_cpu_temp_with_reopen(
+            &mut no_direct,
+            &mut live_shm,
+            || false,
+            45.0,
+            || None,
+            |_| None,
+            || None,
+            |_| Some((CpuTempSample { temp_c: 59.0, tj_max_c: 95.0, source: SOURCE_AMD_F17_SMN }, 1_200)),
+        );
+        assert_eq!(r_shm_amd.source, CpuTempSource::ShmAmdSmn);
+        assert_eq!(r_shm_amd.age_ms, Some(1_200));
+        assert!(r_shm_amd.is_package());
+        assert!(!r_shm_amd.is_aging());
+
+        // ACPI fallback -> AcpiZone, is_package() == false
+        let mut empty_shm: Option<u32> = None;
+        let r_acpi = read_cpu_temp_with_reopen(
+            &mut no_direct,
+            &mut empty_shm,
+            || false,
+            48.24,
+            || None,
+            |_| None,
+            || None,
+            |_| None,
+        );
+        assert_eq!(r_acpi.temp_c, 48.2);
+        assert_eq!(r_acpi.source, CpuTempSource::AcpiZone);
+        assert_eq!(r_acpi.age_ms, None);
+        assert!(!r_acpi.is_package());
+
+        // Invalid ACPI -> None
+        let r_none = read_cpu_temp_with_reopen(
+            &mut no_direct,
+            &mut empty_shm,
+            || false,
+            0.0,
+            || None,
+            |_| None,
+            || None,
+            |_| None,
+        );
+        assert_eq!(r_none.temp_c, 0.0);
+        assert_eq!(r_none.source, CpuTempSource::None);
+        assert!(!r_none.is_package());
+    }
+
+    #[test]
+    fn stale_existing_shm_handle_is_dropped_and_reopened_on_reconnect_interval() {
+        let mut direct: Option<u32> = None;
+        let mut shm: Option<u32> = Some(1); // stale handle from before service restart
+        let mut reopen_count = 0usize;
+
+        // Before reconnect interval: stale handle returns None -> falls back to ACPI without reopening
+        let before = read_cpu_temp_with_reopen(
+            &mut direct,
+            &mut shm,
+            || false,
+            46.0,
+            || None,
+            |_| None,
+            || {
+                reopen_count += 1;
+                Some(2)
+            },
+            |handle| {
+                if *handle == 2 {
+                    Some((CpuTempSample { temp_c: 69.0, tj_max_c: 100.0, source: SOURCE_INTEL_MSR }, 250))
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(reopen_count, 0);
+        assert_eq!(shm, Some(1));
+        assert_eq!(before.source, CpuTempSource::AcpiZone);
+
+        // On reconnect interval: even though shm is Some(1), it MUST drop and reopen to handle 2
+        let after = read_cpu_temp_with_reopen(
+            &mut direct,
+            &mut shm,
+            || true,
+            46.0,
+            || None,
+            |_| None,
+            || {
+                reopen_count += 1;
+                Some(2)
+            },
+            |handle| {
+                if *handle == 2 {
+                    Some((CpuTempSample { temp_c: 69.0, tj_max_c: 100.0, source: SOURCE_INTEL_MSR }, 250))
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(reopen_count, 1);
+        assert_eq!(shm, Some(2));
+        assert_eq!(after.temp_c, 69.0);
+        assert_eq!(after.source, CpuTempSource::ShmIntelMsr);
+        assert_eq!(after.age_ms, Some(250));
+        assert!(after.is_package());
     }
 }

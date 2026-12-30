@@ -8,9 +8,11 @@ pub mod idle_policy;
 pub mod savings;
 pub mod sleep;
 pub mod srum;
+pub mod system_keep_awake;
 pub mod tariff;
 #[cfg(target_os = "windows")]
 pub mod thermal;
+pub mod thermal_history;
 pub mod types;
 
 #[cfg(test)]

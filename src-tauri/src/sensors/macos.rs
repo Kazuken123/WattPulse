@@ -16,7 +16,10 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::app_catalog::canonicalize_app_identity;
-use crate::types::{AppLiveMetric, BatteryTelemetry, HardwareComponent, RawSensorTick};
+use crate::types::{
+    AppLiveMetric, BatteryTelemetry, CpuTempSource, GpuTempSource, GpuUtilSource,
+    HardwareComponent, RawSensorTick,
+};
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
@@ -619,17 +622,22 @@ impl TelemetryCollector {
 
         let dc_internal = cpu_w + gpu_w + ram_w + mb_w + storage_w + cooling_w;
         RawSensorTick {
+            thermal_ids: Default::default(),
             ts: now_ms,
             cpu_watts: round1(cpu_w),
             cpu_sensor_real: cpu_real,
             cpu_util_pct: round1(total_cpu_pct),
             cpu_temp_c: 0.0,
+            cpu_temp_source: Some(CpuTempSource::None),
+            cpu_temp_age_ms: None,
             gpu_watts: round1(gpu_w),
             gpu_sensor_real: cpu_real,
             gpu_util_pct: 0.0,
+            gpu_util_source: Some(GpuUtilSource::Unavailable),
             gpu_video_encode_pct: 0.0,
             gpu_video_decode_pct: 0.0,
             gpu_temp_c: 0.0,
+            gpu_temp_source: Some(GpuTempSource::None),
             ram_watts: round1(ram_w),
             ram_used_gb: round1(ram_used_gb),
             ram_total_gb: round1(ram_total_gb),
@@ -648,6 +656,7 @@ impl TelemetryCollector {
             display_off_confirmed: false,
             presentation_mode_active: false,
             media_activity: Vec::new(),
+            compute_processes: Vec::new(),
             sleep_to_shutdown_capability: Some(
                 crate::media_activity::probe_sleep_to_shutdown_capability(),
             ),

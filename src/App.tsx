@@ -468,14 +468,14 @@ export function App() {
         </div>
       </header>
       <div className="flex flex-1 min-h-0">
-        <aside className="dashboard-nav flex shrink-0 flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] py-5 px-3 overflow-y-auto ios-scroll">
-          <nav aria-label="Điều hướng chính" className="space-y-1.5 isolate">
+        <aside className="dashboard-nav flex shrink-0 flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] py-3.5 px-3 overflow-y-auto ios-scroll">
+          <nav aria-label="Điều hướng chính" className="flex flex-col gap-1 isolate">
             {NAV_ITEMS.map(({ id, label, icon }) => {
               const active = activeTab === id;
               return (
                 <button key={id} type="button" aria-current={active ? 'page' : undefined} title={label}
                   onClick={() => navigate(id)}
-                  className="relative w-full flex items-center gap-3 rounded-[5px] px-3 h-[42px] text-[13.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] aria-[current=page]:font-semibold transition-colors cursor-pointer">
+                  className="relative w-full flex items-center gap-3 rounded-[5px] px-3 h-[36px] text-[13.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] aria-[current=page]:font-semibold transition-colors cursor-pointer">
                   <UiIcon name={icon} size={19} weight={active ? 'fill' : 'regular'} />
                   <span className="sidebar-label">{label}</span>
                 </button>
@@ -483,17 +483,19 @@ export function App() {
             })}
             <button ref={guideButton} type="button" title="Hướng dẫn" aria-label="Hướng dẫn" aria-haspopup="dialog"
               disabled={loading} onClick={() => setGuideStart(0)}
-              className="flex h-[42px] w-full items-center gap-3 rounded-[5px] px-3 text-[13.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
+              className="flex h-[36px] w-full items-center gap-3 rounded-[5px] px-3 text-[13.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
               <UiIcon name="info" size={19} />
               <span className="sidebar-label">Hướng dẫn</span>
             </button>
           </nav>
-          <div className="mt-auto pt-4">
+          <div className="mt-auto pt-3">
             <div className="pixel-landscape">
               <ActivityArt row={mascot.row} animate />
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--pixel-accent)]">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--pixel-accent)] min-w-0">
                 <ActivityIcon row={mascot.row} size={14} />
-                {snapshot?.automation?.hudPreviewId && 'Xem thử · '}{activityNames[mascot.row]}
+                <span className="truncate">
+                  {snapshot?.automation?.hudPreviewId && 'Xem thử · '}{activityNames[mascot.row]}
+                </span>
               </div>
             </div>
             <SidebarSensorSummary snapshot={snapshot} />

@@ -17,7 +17,10 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::app_catalog::canonicalize_app_identity;
-use crate::types::{AppLiveMetric, BatteryTelemetry, HardwareComponent, RawSensorTick};
+use crate::types::{
+    AppLiveMetric, BatteryTelemetry, CpuTempSource, GpuTempSource, GpuUtilSource,
+    HardwareComponent, RawSensorTick,
+};
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
@@ -401,7 +404,7 @@ impl LinuxNvml {
     }
 }
 
-fn read_linux_drm_gpu() -> Option<(String, f64, f64, f64, bool)> {
+fn read_linux_drm_gpu() -> Option<(String, f64, Option<f64>, f64, bool, String)> {
     let drm = Path::new("/sys/class/drm");
     let entries = fs::read_dir(drm).ok()?;
     for entry in entries.flatten() {
@@ -413,6 +416,7 @@ fn read_linux_drm_gpu() -> Option<(String, f64, f64, f64, bool)> {
         let hwmon_dir = dev.join("hwmon");
         let mut power_w = None;
         let mut temp_c = 0.0;
+        let mut sensor_id = String::new();
         let mut label = "GPU".to_string();
 
         if let Ok(hw_entries) = fs::read_dir(&hwmon_dir) {
@@ -444,22 +448,26 @@ fn read_linux_drm_gpu() -> Option<(String, f64, f64, f64, bool)> {
                         let c = mc as f64 / 1000.0;
                         if c > 5.0 && c < 130.0 {
                             temp_c = c;
+                            sensor_id = hp.to_string_lossy().into_owned();
                         }
                     }
                 }
             }
         }
-        let util_pct = fs::read_to_string(dev.join("gpu_busy_percent"))
+        let util_opt = fs::read_to_string(dev.join("gpu_busy_percent"))
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(0.0);
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.clamp(0.0, 100.0));
 
         if let Some(w) = power_w {
-            return Some((label, w, util_pct, temp_c, true));
+            return Some((label, w, util_opt, temp_c, true, sensor_id));
         }
-        if util_pct > 0.0 {
-            let est_w = 4.0 + (util_pct / 100.0) * 45.0;
-            return Some((label, est_w, util_pct, temp_c, false));
+        if let Some(util_pct) = util_opt {
+            if util_pct > 0.0 {
+                let est_w = 4.0 + (util_pct / 100.0) * 45.0;
+                return Some((label, est_w, Some(util_pct), temp_c, false, sensor_id));
+            }
         }
     }
     None
@@ -498,7 +506,7 @@ fn estimate_linux_cpu_tdp(cpu_name: &str, cores: usize, is_laptop: bool) -> f64 
     }
 }
 
-fn read_linux_cpu_temp() -> f64 {
+fn read_linux_cpu_temp() -> (f64, CpuTempSource, String) {
     if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -515,7 +523,7 @@ fn read_linux_cpu_temp() -> f64 {
                     if let Ok(mc) = raw.trim().parse::<i64>() {
                         let c = mc as f64 / 1000.0;
                         if c > 10.0 && c < 125.0 {
-                            return c;
+                            return (c, CpuTempSource::Hwmon, p.to_string_lossy().into_owned());
                         }
                     }
                 }
@@ -534,14 +542,19 @@ fn read_linux_cpu_temp() -> f64 {
                     if let Ok(mc) = raw.trim().parse::<i64>() {
                         let c = mc as f64 / 1000.0;
                         if c > 10.0 && c < 125.0 {
-                            return c;
+                            let source = if tz_type.contains("acpitz") {
+                                CpuTempSource::AcpiZone
+                            } else {
+                                CpuTempSource::Hwmon
+                            };
+                            return (c, source, p.to_string_lossy().into_owned());
                         }
                     }
                 }
             }
         }
     }
-    0.0
+    (0.0, CpuTempSource::None, String::new())
 }
 
 fn read_linux_cpu_times() -> Option<(u64, u64)> {
@@ -860,10 +873,10 @@ impl TelemetryCollector {
             let idle = cpu_tdp * 0.12;
             (idle + (cpu_tdp - idle) * (cpu_util_pct / 100.0).powf(0.85), false)
         };
-        let cpu_temp_c = read_linux_cpu_temp();
+        let (cpu_temp_c, cpu_source, cpu_id) = read_linux_cpu_temp();
 
         // GPU
-        let (gpu_name, gpu_w, gpu_util, gpu_temp, gpu_real, gpu_details) =
+        let (gpu_name, gpu_w, gpu_util, gpu_temp, gpu_real, gpu_temp_source, gpu_util_source, gpu_details, gpu_id) =
             if let Some((w, u, temp, vu, vt)) = self.nvml.read() {
                 (
                     self.nvml.name.clone(),
@@ -871,21 +884,31 @@ impl TelemetryCollector {
                     u,
                     temp,
                     true,
+                    if temp > 0.0 { GpuTempSource::Nvml } else { GpuTempSource::None },
+                    Some(GpuUtilSource::Nvml),
                     format!("NVML · {:.0}% · {:.0}°C · {:.1}/{:.1} GB VRAM", u, temp, vu, vt),
+                    self.nvml.name.clone(),
                 )
-            } else if let Some((name, w, u, temp, real)) = read_linux_drm_gpu() {
+            } else if let Some((name, w, u_opt, temp, real, sensor_id)) = read_linux_drm_gpu() {
+                let (util_val, util_source, util_label) = match u_opt {
+                    Some(u) => (u, GpuUtilSource::Drm, format!("{:.0}% (DRM)", u)),
+                    None => (0.0, GpuUtilSource::Unavailable, "tải chưa sẵn sàng".to_string()),
+                };
                 (
                     name,
                     w,
-                    u,
+                    util_val,
                     temp,
                     real,
+                    if temp > 0.0 { GpuTempSource::Hwmon } else { GpuTempSource::None },
+                    Some(util_source),
                     format!(
-                        "{} · {:.0}%{}",
+                        "{} · {}{}",
                         if real { "DRM hwmon thực" } else { "DRM ước tính" },
-                        u,
+                        util_label,
                         if temp > 0.0 { format!(" · {:.0}°C", temp) } else { String::new() }
                     ),
+                    sensor_id,
                 )
             } else {
                 (
@@ -894,7 +917,10 @@ impl TelemetryCollector {
                     0.0,
                     0.0,
                     false,
+                    GpuTempSource::None,
+                    Some(GpuUtilSource::Unavailable),
                     "Ước tính mặc định".into(),
+                    String::new(),
                 )
             };
 
@@ -1017,17 +1043,22 @@ impl TelemetryCollector {
         let dc_internal = cpu_w + gpu_w + ram_w + mb_w + storage_w + cooling_w;
 
         RawSensorTick {
+            thermal_ids: crate::types::ThermalIds { cpu: cpu_id, gpu: gpu_id },
             ts: now_ms,
             cpu_watts: round1(cpu_w),
             cpu_sensor_real: cpu_real,
             cpu_util_pct: round1(cpu_util_pct),
             cpu_temp_c: round1(cpu_temp_c),
+            cpu_temp_source: Some(cpu_source),
+            cpu_temp_age_ms: None,
             gpu_watts: round1(gpu_w),
             gpu_sensor_real: gpu_real,
             gpu_util_pct: round1(gpu_util),
+            gpu_util_source,
             gpu_video_encode_pct: 0.0,
             gpu_video_decode_pct: 0.0,
             gpu_temp_c: round1(gpu_temp),
+            gpu_temp_source: Some(gpu_temp_source),
             ram_watts: round1(ram_w),
             ram_used_gb: round1(ram_used_gb),
             ram_total_gb: round1(ram_total_gb),
@@ -1046,6 +1077,7 @@ impl TelemetryCollector {
             display_off_confirmed: false,
             presentation_mode_active: false,
             media_activity: Vec::new(),
+            compute_processes: Vec::new(),
             sleep_to_shutdown_capability: Some(
                 crate::media_activity::probe_sleep_to_shutdown_capability(),
             ),

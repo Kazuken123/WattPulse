@@ -2,6 +2,8 @@
 //! - Windows (`windows.rs`): Pure Native Win32 + GDI+ `UpdateLayeredWindow` (0 WebView2).
 //! - Linux & macOS (`cross_platform.rs`): Tauri floating always-on-top transparent `hud.html` window.
 
+use crate::types::{CpuTempSource, GpuTempSource, GpuUtilSource};
+
 mod mascot;
 pub use mascot::HudMascot;
 pub mod scene;
@@ -32,9 +34,14 @@ pub struct HudRenderData {
     pub cpu_watts: f64,
     pub cpu_util_pct: f64,
     pub cpu_temp_c: f64,
+    pub thermal_history: std::sync::Arc<crate::types::ThermalHistory>,
+    pub cpu_temp_source: CpuTempSource,
+    pub cpu_temp_age_ms: Option<i64>,
     pub gpu_watts: f64,
     pub gpu_util_pct: f64,
+    pub gpu_util_source: GpuUtilSource,
     pub gpu_temp_c: f64,
+    pub gpu_temp_source: GpuTempSource,
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
     pub gpu_encode_pct: f64,
@@ -85,9 +92,14 @@ impl Default for HudRenderData {
             cpu_watts: 0.0,
             cpu_util_pct: 0.0,
             cpu_temp_c: 0.0,
+            thermal_history: Default::default(),
+            cpu_temp_source: CpuTempSource::None,
+            cpu_temp_age_ms: None,
             gpu_watts: 0.0,
             gpu_util_pct: 0.0,
+            gpu_util_source: GpuUtilSource::Unavailable,
             gpu_temp_c: 0.0,
+            gpu_temp_source: GpuTempSource::None,
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
             gpu_encode_pct: 0.0,

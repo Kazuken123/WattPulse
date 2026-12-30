@@ -138,6 +138,7 @@ function makeLiveStatus(
     statusHeadlineVi: '',
     observedMediaApps: [],
     dryRunActive: false,
+    systemKeepAwakeActive: false,
     lastDryRunEventVi: null,
     ...overrides,
   };
