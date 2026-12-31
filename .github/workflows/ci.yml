@@ -78,3 +78,9 @@ jobs:
       - name: Run Rust unit tests
         working-directory: src-tauri
         run: cargo test
+      - name: Test signed updater policy
+        if: runner.os != 'macOS'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --features github-updater updater
+      - name: Test Store consumer isolation
+        if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --features store-msix

@@ -5,6 +5,7 @@
 
 pub mod app_catalog;
 pub mod idle_policy;
+pub mod msix;
 pub mod savings;
 pub mod sleep;
 pub mod srum;

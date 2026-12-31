@@ -859,25 +859,27 @@ export function OverviewView({
                 </p>
               </button>
 
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => syncHistory('srum')}
-                className="w-full rounded-[11px] p-2.5 text-left hover:bg-[var(--ui-surface-hover)] transition-colors cursor-pointer"
-              >
-                <div className="flex items-center justify-between text-[12.5px] font-semibold text-[var(--ui-text)]">
-                  <span className="inline-flex items-center gap-1">
-                    <UiIcon name="shield" size={14} weight="fill" color="var(--accent-energy)" />
-                    Nhập lịch sử ứng dụng
-                  </span>
-                  <span className="rounded-full bg-[var(--accent-energy-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-energy)]">
-                    UAC
-                  </span>
-                </div>
-                <p className="mt-0.5 text-[11px] text-[var(--ui-text-muted)] leading-snug">
-                  Đọc dữ liệu SRUM trong 30 ngày qua. Cần quyền quản trị viên.
-                </p>
-              </button>
+              {!snapshot?.isPackagedStore && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => syncHistory('srum')}
+                  className="w-full rounded-[11px] p-2.5 text-left hover:bg-[var(--ui-surface-hover)] transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between text-[12.5px] font-semibold text-[var(--ui-text)]">
+                    <span className="inline-flex items-center gap-1">
+                      <UiIcon name="shield" size={14} weight="fill" color="var(--accent-energy)" />
+                      Nhập lịch sử ứng dụng
+                    </span>
+                    <span className="rounded-full bg-[var(--accent-energy-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-energy)]">
+                      UAC
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--ui-text-muted)] leading-snug">
+                    Đọc dữ liệu SRUM trong 30 ngày qua. Cần quyền quản trị viên.
+                  </p>
+                </button>
+              )}
             </Popover>
           </div>
 

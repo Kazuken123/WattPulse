@@ -24,6 +24,7 @@ import { claimFirstGuide, rememberGuide, type GuideStatus } from './lib/tutorial
 import { ActivityArt, ActivityIcon, activityNames } from './components/ActivityArt';
 import { PowerModeMenu } from './components/PowerModeMenu';
 import { UsageGuideModal } from './components/UsageGuideModal';
+import { useUpdates } from './components/UpdateSettings';
 import './components/PixelDashboard.css';
 import { SidebarSensorSummary } from './components/SidebarSensorSummary';
 import type { MetricMode } from './components/ScreenTimeChart';
@@ -52,6 +53,7 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: BuiltinIconName }> = [
 ];
 
 export function App() {
+  const updates = useUpdates();
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('tariff');
   const [guideStart, setGuideStart] = useState<number | null>(null);
@@ -61,6 +63,7 @@ export function App() {
   const [metricMode, setMetricMode] = useState<MetricMode>('energy');
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [isPackagedStore, setIsPackagedStore] = useState(false);
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
   const [history, setHistory] = useState<HistoryPayload>({
     days: [],
@@ -94,6 +97,9 @@ export function App() {
       if (st.settings && !hasSettings) {
         confirmedSettings.current = st.settings;
         setSettings(st.settings);
+      }
+      if (st.isPackagedStore || st.snapshot?.isPackagedStore) {
+        setIsPackagedStore(true);
       }
       const initialSettings = hasSettings ? confirmedSettings.current : st.settings;
       initialMode.current ??= initialSettings?.enterprise?.appMode;
@@ -207,6 +213,10 @@ export function App() {
   }, []);
 
   const handleOpenModeSelector = useCallback(async () => {
+    if (isPackagedStore) {
+      setError('Phiên bản Microsoft Store chỉ hỗ trợ chế độ Cá nhân.');
+      return;
+    }
     setAdminSession(null);
     if (window.wattpulse?.openModeSelector) {
       const res = await window.wattpulse.openModeSelector();
@@ -224,9 +234,12 @@ export function App() {
       ...prev,
       enterprise: { ...(prev.enterprise ?? DEFAULT_ENTERPRISE_SETTINGS), appMode: 'unset' },
     }));
-  }, []);
+  }, [isPackagedStore]);
 
   const handleEnrollEmployee = useCallback(async (req: EnterpriseEnrollRequest) => {
+    if (isPackagedStore) {
+      return { ok: false, error: 'Chế độ Doanh nghiệp bị tắt trên bản Microsoft Store.' };
+    }
     setAdminSession(null);
     if (window.wattpulse?.enterpriseEnroll) {
       const res = await window.wattpulse.enterpriseEnroll(req);
@@ -270,9 +283,12 @@ export function App() {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Kích hoạt thất bại.' };
     }
-  }, []);
+  }, [isPackagedStore]);
 
   const handleUnenrollEnterprise = useCallback(async (req: EnterpriseUnenrollRequest) => {
+    if (isPackagedStore) {
+      return { ok: false, error: 'Chế độ Doanh nghiệp bị tắt trên bản Microsoft Store.' };
+    }
     if (window.wattpulse?.enterpriseUnenroll) {
       const res = await window.wattpulse.enterpriseUnenroll(req);
       if (res.ok && res.settings) {
@@ -301,7 +317,7 @@ export function App() {
         requiresTotp: err instanceof EnterpriseApiError ? err.requiresTotp : false,
       };
     }
-  }, [settings.enterprise?.serverUrl]);
+  }, [isPackagedStore, settings.enterprise?.serverUrl]);
 
   const handleSyncEnterpriseNow = useCallback(async () => {
     if (window.wattpulse?.enterpriseSyncNow) {
@@ -316,6 +332,10 @@ export function App() {
   }, []);
 
   const handleAdminAuthenticated = useCallback(async (session: AdminSessionState) => {
+    if (isPackagedStore) {
+      setAdminSession(null);
+      return;
+    }
     setAdminSession(session);
     if (window.wattpulse?.setAppModeAdminPortal) {
       const res = await window.wattpulse.setAppModeAdminPortal(session.serverUrl);
@@ -335,7 +355,7 @@ export function App() {
         orgName: session.org.name,
       },
     }));
-  }, []);
+  }, [isPackagedStore]);
 
   const handleAdminSessionExpired = useCallback(() => {
     setAdminSession(null);
@@ -350,8 +370,9 @@ export function App() {
     }
   }, [adminSession]);
 
+  const storePackaged = isPackagedStore || Boolean(snapshot?.isPackagedStore);
   const enterprise = settings.enterprise ?? DEFAULT_ENTERPRISE_SETTINGS;
-  const appMode = enterprise.appMode ?? 'unset';
+  const appMode = storePackaged ? 'personal' : (enterprise.appMode ?? 'unset');
 
   useEffect(() => {
     if (!loading && claimFirstGuide(initialMode.current, appMode)) {
@@ -366,6 +387,7 @@ export function App() {
         <OnboardingView
           initialStep="edition"
           initialServerUrl={enterprise.serverUrl}
+          isPackagedStore={storePackaged}
           theme={settings.theme}
           onToggleTheme={toggleTheme}
           onSelectPersonal={handleSelectPersonal}
@@ -467,6 +489,17 @@ export function App() {
           </div>
         </div>
       </header>
+      {settings.automaticUpdateChecks && updates.status?.phase === 'available' &&
+        !updates.status.postponed && !(activeTab === 'settings' && settingsSection === 'system') && (
+        <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-[var(--border-hairline)] px-5 py-2 text-sm">
+          <span>Có bản cập nhật WattPulse {updates.status.version}</span>
+          <button type="button" className="underline" onClick={() => {
+            setSettingsSection('system');
+            navigate('settings');
+          }}>Xem cập nhật</button>
+          <button type="button" className="underline" onClick={() => void updates.run('later')}>Để sau</button>
+        </div>
+      )}
       <div className="flex flex-1 min-h-0">
         <aside className="dashboard-nav flex shrink-0 flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] py-3.5 px-3 overflow-y-auto ios-scroll">
           <nav aria-label="Điều hướng chính" className="flex flex-col gap-1 isolate">
@@ -568,10 +601,12 @@ export function App() {
                 )}
                 {activeTab === 'settings' && (
                   <SettingsView
+                    updates={updates}
                     section={settingsSection}
                     onSectionChange={setSettingsSection}
                     onReplayGuide={setGuideStart}
                     previewScene={snapshot?.automation?.hudPreviewId}
+                    isPackagedStore={storePackaged}
                     settings={settings}
                     history={history}
                     onUpdateSettings={handleUpdateSettings}

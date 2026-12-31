@@ -480,13 +480,14 @@ pub fn send_windows_native_toast(
     );
 
     let xml_escaped_ps = toast_xml.replace('\'', "''");
+    let aumid = crate::msix::active_toast_aumid().replace('\'', "''");
     let script = format!(
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;\
          [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;\
          $xml = New-Object Windows.Data.Xml.Dom.XmlDocument;\
          $xml.LoadXml('{xml_escaped_ps}');\
          $toast = [Windows.UI.Notifications.ToastNotification]::new($xml);\
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.wattpulse.pcenergy').Show($toast);"
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{aumid}').Show($toast);"
     );
 
     // Fire-and-forget on background thread so toast UI never stalls telemetry
@@ -541,13 +542,14 @@ pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headl
          </toast>"
     );
     let xml_escaped_ps = toast_xml.replace('\'', "''");
+    let aumid = crate::msix::active_toast_aumid().replace('\'', "''");
     let script = format!(
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;\
          [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;\
          $xml = New-Object Windows.Data.Xml.Dom.XmlDocument;\
          $xml.LoadXml('{xml_escaped_ps}');\
          $toast = [Windows.UI.Notifications.ToastNotification]::new($xml);\
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.wattpulse.pcenergy').Show($toast);"
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{aumid}').Show($toast);"
     );
     std::thread::spawn(move || {
         let _ = Command::new("powershell.exe")

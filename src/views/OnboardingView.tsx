@@ -27,6 +27,7 @@ type StepId = 'edition' | 'enterprise-role' | 'employee-enroll' | 'admin-auth';
 interface OnboardingViewProps {
   initialStep?: StepId;
   initialServerUrl?: string;
+  isPackagedStore?: boolean;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onSelectPersonal: () => Promise<void> | void;
@@ -39,6 +40,7 @@ const DEFAULT_SERVER_HINT = 'http://127.0.0.1:4780';
 export function OnboardingView({
   initialStep = 'edition',
   initialServerUrl,
+  isPackagedStore = false,
   theme,
   onToggleTheme,
   onSelectPersonal,
@@ -72,6 +74,10 @@ export function OnboardingView({
   }, [initialStep]);
 
   const probeServer = async (urlToCheck = serverUrl) => {
+    if (isPackagedStore) {
+      setError('Chế độ Doanh nghiệp bị tắt trên bản Microsoft Store.');
+      return;
+    }
     setCheckingServer(true);
     setError('');
     setInfoMsg('');
@@ -91,14 +97,16 @@ export function OnboardingView({
     }
   };
 
+  const activeStep = isPackagedStore ? 'edition' : step;
+
   useEffect(() => {
     // Only auto-probe if the user already has a saved Enterprise Server URL (e.g. returning Admin),
     // never spam an error banner against the default placeholder before they enter their server.
-    if (step === 'admin-auth' && initialServerUrl && initialServerUrl.trim()) {
+    if (activeStep === 'admin-auth' && initialServerUrl && initialServerUrl.trim()) {
       void probeServer(initialServerUrl);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, initialServerUrl]);
+  }, [activeStep, initialServerUrl]);
 
   const handleChoosePersonal = async () => {
     setBusy(true);
@@ -114,6 +122,10 @@ export function OnboardingView({
 
   const handleEnrollSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isPackagedStore) {
+      setError('Chế độ Doanh nghiệp bị tắt trên bản Microsoft Store.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
@@ -135,6 +147,10 @@ export function OnboardingView({
 
   const handleAdminSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isPackagedStore) {
+      setError('Chế độ Doanh nghiệp bị tắt trên bản Microsoft Store.');
+      return;
+    }
     setError('');
     // Step 1: Never submit login/bootstrap blindly before probing server initialization status.
     if (!health) {
@@ -199,7 +215,7 @@ export function OnboardingView({
           >
             {theme === 'dark' ? 'Sáng' : 'Tối'}
           </Button>
-          {window.wattpulse && (
+          {typeof window !== 'undefined' && window.wattpulse && (
             <div className="flex h-full items-center ml-1">
               <button
                 type="button"
@@ -234,7 +250,7 @@ export function OnboardingView({
       <main className="flex-1 overflow-y-auto px-6 py-10 grid place-items-center">
         <div className="w-full max-w-[820px]">
           <AnimatePresence mode="wait">
-            {step === 'edition' && (
+            {activeStep === 'edition' && (
               <motion.section
                 key="edition"
                 initial={{ opacity: 0, y: 12 }}
@@ -248,13 +264,15 @@ export function OnboardingView({
                     Chọn cách sử dụng WattPulse
                   </h1>
                   <p className="text-[13px] leading-relaxed text-[var(--text-secondary)]">
-                    Dùng độc lập trên máy tính của bạn hoặc kết nối với máy chủ doanh nghiệp.
+                    {isPackagedStore
+                      ? 'Bản Microsoft Store dành cho máy cá nhân. Dữ liệu và cài đặt lưu riêng; không tự chuyển lịch sử từ bản GitHub. Không hỗ trợ Enterprise.'
+                      : 'Dùng độc lập trên máy tính của bạn hoặc kết nối với máy chủ doanh nghiệp.'}
                   </p>
                 </div>
 
                 <NoticeBanner visible={Boolean(error)} tone="danger">{error}</NoticeBanner>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className={isPackagedStore ? 'max-w-[420px] mx-auto' : 'grid grid-cols-1 md:grid-cols-2 gap-5'}>
                   {/* Option 1: Personal */}
                   <SurfaceCard padding="lg" className="flex flex-col justify-between gap-6 hover:border-[var(--accent-energy)] transition-colors">
                     <div className="space-y-4">
@@ -294,7 +312,8 @@ export function OnboardingView({
                     </Button>
                   </SurfaceCard>
 
-                  {/* Option 2: Enterprise */}
+                  {/* Option 2: Enterprise (disabled in Consumer Store MSIX build) */}
+                  {!isPackagedStore && (
                   <SurfaceCard padding="lg" className="flex flex-col justify-between gap-6 hover:border-[var(--accent-energy)] transition-colors">
                     <div className="space-y-4">
                       <div className="flex items-center justify-between">
@@ -335,11 +354,12 @@ export function OnboardingView({
                       Tiếp tục
                     </Button>
                   </SurfaceCard>
+                  )}
                 </div>
               </motion.section>
             )}
 
-            {step === 'enterprise-role' && (
+            {activeStep === 'enterprise-role' && (
               <motion.section
                 key="enterprise-role"
                 initial={{ opacity: 0, y: 12 }}
@@ -460,7 +480,7 @@ export function OnboardingView({
               </motion.section>
             )}
 
-            {step === 'employee-enroll' && (
+            {activeStep === 'employee-enroll' && (
               <motion.section
                 key="employee-enroll"
                 initial={{ opacity: 0, y: 12 }}
@@ -602,7 +622,7 @@ export function OnboardingView({
               </motion.section>
             )}
 
-            {step === 'admin-auth' && (
+            {activeStep === 'admin-auth' && (
               <motion.section
                 key="admin-auth"
                 initial={{ opacity: 0, y: 12 }}

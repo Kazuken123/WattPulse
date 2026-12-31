@@ -1342,6 +1342,11 @@ impl EnergyStore {
             budget: None,
             smart_plug: final_smart_plug,
             battery: raw.battery.clone(),
+            is_packaged_store: if crate::msix::is_packaged_msix() {
+                Some(true)
+            } else {
+                None
+            },
         }
     }
 
@@ -2283,76 +2288,93 @@ impl EnergyStore {
     }
 
     pub fn flush(&mut self) {
+        let _ = self.flush_history();
+    }
+
+    #[cfg(feature = "github-updater")]
+    pub fn flush_for_update(&mut self) -> rusqlite::Result<()> {
+        let settings = serde_json::to_string(&self.settings)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        self.conn.execute(
+            "INSERT INTO meta (k, v) VALUES ('settings', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![settings],
+        )?;
+        self.flush_history()
+    }
+
+    fn flush_history(&mut self) -> rusqlite::Result<()> {
         // Enforce 370-day retention
         while self.days.len() > 370 {
             if let Some(oldest) = self.days.keys().next().cloned() {
+                self.conn.execute("DELETE FROM days WHERE date = ?1", params![oldest])?;
                 self.days.remove(&oldest);
-                let _ = self.conn.execute("DELETE FROM days WHERE date = ?1", params![oldest]);
             } else {
                 break;
             }
         }
 
         if self.dirty_days.is_empty() && self.dirty_icons.is_empty() && !self.dirty_meta {
-            return;
+            return Ok(());
         }
 
-        if let Ok(tx) = self.conn.transaction() {
+        {
+            let tx = self.conn.transaction()?;
             for date in self.dirty_days.keys() {
                 if let Some(rec) = self.days.get(date) {
                     if let Ok(json) = serde_json::to_string(rec) {
-                        let _ = tx.execute(
+                        tx.execute(
                             "INSERT INTO days (date, json) VALUES (?1, ?2) ON CONFLICT(date) DO UPDATE SET json = excluded.json",
                             params![date, json],
-                        );
+                        )?;
                     }
                 }
             }
             for k in self.dirty_icons.keys() {
                 if let Some(b64) = self.app_icons.get(k) {
-                    let _ = tx.execute(
+                    tx.execute(
                         "INSERT INTO app_icons (app_key, icon_base64) VALUES (?1, ?2) ON CONFLICT(app_key) DO UPDATE SET icon_base64 = excluded.icon_base64",
                         params![k, b64],
-                    );
+                    )?;
                 }
             }
             if self.dirty_meta {
                 if let Ok(bp) = serde_json::to_string(&self.baseline_profile) {
-                    let _ = tx.execute(
+                    tx.execute(
                         "INSERT INTO meta (k, v) VALUES ('baseline_profile', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                         params![bp],
-                    );
+                    )?;
                 }
                 if let Some(ref tm) = self.task_manager_sync {
                     if let Ok(s) = serde_json::to_string(tm) {
-                        let _ = tx.execute(
+                        tx.execute(
                             "INSERT INTO meta (k, v) VALUES ('task_manager_sync', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                             params![s],
-                        );
+                        )?;
                     }
                 }
-                let _ = tx.execute(
+                tx.execute(
                     "INSERT INTO meta (k, v) VALUES ('backfilled_session_start_ms', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                     params![self.backfilled_session_start_ms.to_string()],
-                );
+                )?;
                 if let Some(ref anchor) = self.last_plug_anchor {
                     if let Ok(s) = serde_json::to_string(anchor) {
-                        let _ = tx.execute(
+                        tx.execute(
                             "INSERT INTO meta (k, v) VALUES ('smart_plug_anchor', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                             params![s],
-                        );
+                        )?;
                     }
                 }
-                let _ = tx.execute(
+                tx.execute(
                     "INSERT INTO meta (k, v) VALUES ('last_reconciled_wake_end_ms', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                     params![self.last_reconciled_wake_end_ms.to_string()],
-                );
+                )?;
             }
-            let _ = tx.commit();
+            tx.commit()?;
         }
         self.dirty_days.clear();
         self.dirty_icons.clear();
         self.dirty_meta = false;
+        Ok(())
     }
 }
 
