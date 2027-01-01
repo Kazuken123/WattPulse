@@ -60,7 +60,7 @@ jobs:
         run: echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
       - name: Cache Linux Tauri package archives
         if: matrix.os == 'ubuntu-22.04'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/tauri-apt-archives/*.deb
           key: apt-${{ matrix.os }}-${{ runner.arch }}-${{ env.TAURI_APT_PACKAGES }}-test-${{ steps.apt-image.outputs.version }}

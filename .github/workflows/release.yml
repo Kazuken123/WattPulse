@@ -111,7 +111,7 @@ jobs:
 
       - name: Cache Linux Tauri package archives
         if: matrix.platform == 'ubuntu-22.04'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/tauri-apt-archives/*.deb
           key: apt-${{ matrix.platform }}-${{ runner.arch }}-${{ env.TAURI_APT_PACKAGES }}-bundle-patchelf-${{ steps.apt-image.outputs.version }}
