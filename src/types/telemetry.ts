@@ -293,6 +293,7 @@ export interface IdleAutomationLiveStatus {
     state: 'armed' | 'verifying' | 'grace' | 'checking' | 'cancelled' | 'error' | 'requested';
     messageVi: string;
     canCancel: boolean;
+    generation?: string | null;
     deadlineTs: number | null;
     remainingSec: number | null;
   };
@@ -794,7 +795,7 @@ export interface WattPulseBridge {
     label?: string | null;
   }) => Promise<AppSettings>;
   cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
-  cancelSleepShutdownTimer?: () => Promise<{ ok: boolean }>;
+  cancelSleepShutdownTimer?: (generation: string) => Promise<{ ok: boolean }>;
   getWakeSchedule?: () => Promise<WakeScheduleStatus>;
   updateWakeSchedule?: (localTime: string | null, weekdays?: number) => Promise<WakeScheduleStatus>;
   snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;

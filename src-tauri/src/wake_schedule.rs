@@ -208,8 +208,38 @@ impl WakeState {
 trait Scheduler {
     fn read(&self) -> Result<Option<Registration>, String>;
     fn validate(&self, plan: &Plan) -> Result<(), String>;
+    fn mark_edit_pending(&self) -> Result<(), String> { Ok(()) }
     fn create(&self, plan: &Plan) -> Result<(), String>;
+    fn replace_owned(&self, previous: &Plan, plan: &Plan) -> Result<(), String>;
     fn remove_owned(&self, plan: &Plan) -> Result<(), String>;
+}
+
+#[cfg(any(test, windows))]
+#[derive(Debug, PartialEq, Eq)]
+enum ArmFailure {
+    Unchanged(String),
+    OldRetained(String),
+    NoConfirmedAlarm { message: String, uncertain: bool },
+}
+
+#[cfg(any(test, windows))]
+impl ArmFailure {
+    fn uncertainty(&self) -> bool {
+        matches!(self, Self::NoConfirmedAlarm { uncertain: true, .. })
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Unchanged(message) => message,
+            Self::OldRetained(message) => format!("Đã giữ lịch đánh thức trước đó. {message}"),
+            Self::NoConfirmedAlarm { message, uncertain: false } => {
+                format!("Chưa có lịch đánh thức được xác nhận. {message}")
+            }
+            Self::NoConfirmedAlarm { message, uncertain: true } => {
+                format!("Chưa xác nhận được lịch đánh thức. Hãy đặt lại hoặc tắt lịch để xác nhận. {message}")
+            }
+        }
+    }
 }
 
 #[cfg(any(test, windows))]
@@ -240,43 +270,94 @@ fn arm(
     scheduler: &impl Scheduler,
     resolve: impl Fn(DateTime<Utc>) -> Result<Plan, &'static str>,
     now: impl Fn() -> DateTime<Utc>,
-) -> Result<(), String> {
-    let plan = resolve(now())?;
-    scheduler.validate(&plan)?;
-    let existing = scheduler.read()?;
+) -> Result<(), ArmFailure> {
+    let plan = resolve(now()).map_err(|message| ArmFailure::Unchanged(message.into()))?;
+    scheduler.validate(&plan).map_err(ArmFailure::Unchanged)?;
+    let existing = scheduler.read().map_err(ArmFailure::Unchanged)?;
     let checked_at = now();
-    if resolve(checked_at)? != plan {
-        return Err("Giờ hoặc múi giờ đã đổi khi lưu. Hãy kiểm tra lịch rồi thử lại.".into());
+    if resolve(checked_at).ok().as_ref() != Some(&plan) {
+        return Err(ArmFailure::Unchanged(
+            "Giờ hoặc múi giờ đã đổi khi lưu. Hãy kiểm tra lịch rồi thử lại.".into(),
+        ));
     }
-    if existing
-        .as_ref()
-        .is_some_and(|task| task.plan == plan && task.enabled && confirmed(task, checked_at))
-    {
+    let old = existing.as_ref().filter(|task| task.enabled && confirmed(task, checked_at));
+    if old.is_some_and(|task| task.plan == plan) {
         return Ok(());
     }
-    if let Some(task) = &existing {
-        scheduler.remove_owned(&task.plan)?;
+
+    scheduler.mark_edit_pending().map_err(ArmFailure::Unchanged)?;
+    // Use the same task name throughout. Inspect native state even if the write
+    // reported failure because Task Scheduler does not guarantee rollback.
+    let write = match &existing {
+        Some(task) => scheduler.replace_owned(&task.plan, &plan),
+        None => scheduler.create(&plan),
+    };
+    let observed = scheduler.read();
+    let observed_at = now();
+    let live = observed.as_ref().ok().and_then(Option::as_ref);
+    if same_future_alarm(live, &plan, checked_at, observed_at) {
+        return Ok(());
     }
-    scheduler.create(&plan).map_err(|error| {
-        if existing.is_some() {
-            format!("Đã xóa lịch cũ. Không tạo được lịch thay thế. {error}")
-        } else {
-            error
+    let message = write.err().unwrap_or_else(|| "Windows chưa xác nhận lịch mới.".into());
+    if let Some(old) = old {
+        if same_future_alarm(live, &old.plan, checked_at, observed_at) {
+            return Err(ArmFailure::OldRetained(message));
         }
-    })?;
-    let verified = scheduler.read();
-    let verified_at = now();
-    if plan.next(verified_at) == plan.next(checked_at)
-        && verified.is_ok_and(|task| {
-            task.is_some_and(|task| {
-                task.enabled && task.plan == plan && confirmed(&task, verified_at)
-            })
-        })
-    {
-        return Ok(());
+
+        let rollback_at = now();
+        if let Some(restore) = future_alarm(&old.plan, checked_at, rollback_at) {
+            match observed {
+                Ok(None) => { let _ = scheduler.create(&restore); }
+                _ => { let _ = scheduler.replace_owned(&plan, &restore); }
+            }
+            let restored = scheduler.read();
+            if same_future_alarm(
+                restored.as_ref().ok().and_then(Option::as_ref), &restore, rollback_at, now(),
+            ) {
+                return Err(ArmFailure::OldRetained(message));
+            }
+            // If a one-time rollback crossed its deadline, do not keep or rearm it.
+            if matches!(restore, Plan::Once(_)) && restore.next(now()).is_none() {
+                let _ = scheduler.remove_owned(&restore);
+            }
+        }
     }
-    scheduler.remove_owned(&plan)?;
-    Err("Windows chưa xác nhận lịch mới. WattPulse đã xóa lịch chưa xác nhận.".into())
+
+    // An unverified candidate must never accumulate alongside the previous alarm.
+    // If ownership cannot be re-established, leave the task alone and veto shutdown.
+    let removed = if existing.as_ref().is_some_and(|task| task.plan == plan) {
+        false
+    } else {
+        scheduler.remove_owned(&plan).is_ok()
+    };
+    let absent = removed && matches!(scheduler.read(), Ok(None));
+    Err(ArmFailure::NoConfirmedAlarm {
+        message,
+        uncertain: old.is_some() || !absent,
+    })
+}
+
+#[cfg(any(test, windows))]
+fn same_future_alarm(
+    observed: Option<&Registration>,
+    plan: &Plan,
+    before: DateTime<Utc>,
+    after: DateTime<Utc>,
+) -> bool {
+    plan.next(before) == plan.next(after)
+        && observed.is_some_and(|task| task.enabled && &task.plan == plan && confirmed(task, after))
+}
+
+#[cfg(any(test, windows))]
+fn future_alarm(plan: &Plan, before: DateTime<Utc>, now: DateTime<Utc>) -> Option<Plan> {
+    let next = plan.next(now)?;
+    if plan.next(before) != Some(next) {
+        return None;
+    }
+    Some(match plan {
+        Plan::Once(due) => Plan::Once(*due),
+        Plan::Recurring(dates) => Plan::Recurring(dates.iter().copied().filter(|due| *due > now).collect()),
+    })
 }
 
 #[cfg(any(test, windows))]
@@ -313,7 +394,7 @@ mod tests {
         zone: &impl TimeZone,
         local: &str,
         now: impl Fn() -> DateTime<Utc>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ArmFailure> {
         super::arm(
             scheduler,
             |at| local_deadline(zone, local, at).map(Plan::Once),
@@ -328,12 +409,17 @@ mod tests {
         conflict: Cell<bool>,
         fail_create: Cell<bool>,
         fail_remove: Cell<bool>,
+        fail_replace: Cell<bool>,
         delay_verification: Cell<bool>,
+        error_after_write: Cell<bool>,
+        read_error_after_write: Cell<bool>,
+        read_error: Cell<bool>,
+        lose_task_on_replace: Cell<bool>,
     }
 
     impl Scheduler for FakeScheduler {
         fn read(&self) -> Result<Option<Registration>, String> {
-            if self.conflict.get() {
+            if self.conflict.get() || self.read_error.replace(false) {
                 return Err("foreign or unreadable task".into());
             }
             Ok(self.task.borrow().clone())
@@ -355,6 +441,29 @@ mod tests {
                 has_run: false,
                 next_run: (!self.delay_verification.get()).then_some(plan.dates()[0]),
             }));
+            Ok(())
+        }
+
+        fn replace_owned(&self, previous: &Plan, plan: &Plan) -> Result<(), String> {
+            self.operations.borrow_mut().push("replace");
+            let mut task = self.task.borrow_mut();
+            if self.fail_replace.get() || task.as_ref().is_none_or(|task| &task.plan != previous) {
+                return Err("replace failed".into());
+            }
+            if self.lose_task_on_replace.replace(false) {
+                *task = None;
+                return Err("task missing after replace".into());
+            }
+            *task = Some(Registration {
+                plan: plan.clone(),
+                enabled: true,
+                has_run: false,
+                next_run: (!self.delay_verification.replace(false)).then_some(plan.dates()[0]),
+            });
+            self.read_error.set(self.read_error_after_write.replace(false));
+            if self.error_after_write.replace(false) {
+                return Err("scheduler returned an error after writing".into());
+            }
             Ok(())
         }
 
@@ -424,24 +533,73 @@ mod tests {
         );
 
         backend.conflict.set(false);
-        backend.fail_remove.set(true);
+        backend.fail_replace.set(true);
         assert!(arm(&backend, &Utc, "2027-01-01T12:30", now).is_err());
         assert_eq!(state(&backend, now()), WakeState::Pending(original));
-        backend.fail_remove.set(false);
+        backend.fail_replace.set(false);
         backend.delay_verification.set(true);
         assert!(arm(&backend, &Utc, "2027-01-01T12:30", now).is_err());
-        assert_eq!(state(&backend, now()), WakeState::Off);
+        assert_eq!(state(&backend, now()), WakeState::Pending(original));
         backend.delay_verification.set(false);
 
         arm(&backend, &Utc, "2027-01-01T12:40", now).unwrap();
-        backend.fail_create.set(true);
+        backend.fail_replace.set(true);
         assert!(arm(&backend, &Utc, "2027-01-01T12:50", now).is_err());
-        assert_eq!(state(&backend, now()), WakeState::Off);
-        backend.fail_create.set(false);
+        assert_eq!(state(&backend, now()), WakeState::Pending(instant("2027-01-01T12:40:00Z")));
+        backend.fail_replace.set(false);
         arm(&backend, &Utc, "2027-01-01T12:50", now).unwrap();
         disable(&backend).unwrap();
         disable(&backend).unwrap();
         assert_eq!(state(&backend, now()), WakeState::Off);
+    }
+
+    #[test]
+    fn failed_replacement_verifies_native_state_and_never_rearms_a_due_alarm() {
+        let original = instant("2027-01-01T12:00:00Z");
+        let replacement = instant("2027-01-01T12:30:00Z");
+        let earlier = instant("2027-01-01T11:00:00Z");
+        for scenario in ["write then error", "readback error", "restore create error", "due before restore", "due during restore"] {
+            let backend = FakeScheduler::default();
+            arm(&backend, &Utc, "2027-01-01T12:00", || earlier).unwrap();
+            match scenario {
+                "write then error" => backend.error_after_write.set(true),
+                "readback error" => backend.read_error_after_write.set(true),
+                "restore create error" => {
+                    backend.lose_task_on_replace.set(true);
+                    backend.fail_create.set(true);
+                }
+                _ => backend.delay_verification.set(true),
+            }
+            let result = arm(&backend, &Utc, "2027-01-01T12:30", || {
+                let operations = backend.operations.borrow();
+                let writes = operations.iter().filter(|op| **op == "replace").count();
+                let reads = backend.task.borrow();
+                if (scenario == "due before restore" && writes == 1 && reads.as_ref().is_some_and(|row| row.plan == Plan::Once(replacement)))
+                    || (scenario == "due during restore" && writes >= 2)
+                {
+                    original
+                } else {
+                    earlier
+                }
+            });
+            match scenario {
+                "write then error" => {
+                    result.unwrap();
+                    assert_eq!(state(&backend, earlier), WakeState::Pending(replacement));
+                }
+                "readback error" => {
+                    assert!(matches!(result, Err(ArmFailure::OldRetained(_))));
+                    assert_eq!(state(&backend, earlier), WakeState::Pending(original));
+                }
+                _ => {
+                    assert!(result.unwrap_err().uncertainty());
+                    assert!(backend.read().unwrap().is_none());
+                    if scenario == "due before restore" {
+                        assert_eq!(backend.operations.borrow().iter().filter(|op| **op == "replace").count(), 1);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -627,10 +785,10 @@ mod tests {
         assert!(super::arm(&backend, replacement, || clock.replace(last)).is_err());
         assert_eq!(backend.read().unwrap().unwrap().plan, saved);
 
-        backend.fail_remove.set(true);
+        backend.fail_replace.set(true);
         assert!(super::arm(&backend, replacement, || after_reboot).is_err());
         assert_eq!(backend.read().unwrap().unwrap().plan, saved);
-        backend.fail_remove.set(false);
+        backend.fail_replace.set(false);
         super::arm(&backend, replacement, || after_reboot).unwrap();
         assert_eq!(
             backend.read().unwrap().unwrap().plan,

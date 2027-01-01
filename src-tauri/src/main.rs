@@ -132,12 +132,6 @@ impl AppCore {
         ok
     }
 
-    fn cancel_sleep_timer(&mut self, app: &AppHandle) -> bool {
-        let cancelled = self.automation.cancel_sleep_timer();
-        self.publish_idle_status(app, Local::now().timestamp_millis());
-        cancelled
-    }
-
     fn apply_user_power_mode(&mut self, mode: &str) -> (AppSettings, HudRenderData, Option<LiveSnapshot>) {
         self.automation.invalidate_sleep_timer_settings();
         self.store.settings_mut().power_automation.active_mode = mode.to_string();
@@ -178,6 +172,26 @@ struct SharedState {
     hud: Arc<NativeHudHandle>,
     quitting: Arc<AtomicBool>,
     dashboard_open: Arc<AtomicBool>,
+    #[cfg(windows)]
+    sleep_shutdown_cancel: sleep_shutdown::windows::SleepShutdownCancel,
+}
+
+impl SharedState {
+    fn cancel_sleep_timer(&self, app: &AppHandle, generation: &str) -> bool {
+        #[cfg(windows)]
+        {
+            self.sleep_shutdown_cancel.cancel(generation, || {
+                if let Ok(mut core) = self.core.lock() {
+                    core.publish_idle_status(app, Local::now().timestamp_millis());
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (app, generation);
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -599,11 +613,9 @@ fn handle_protocol_args(app: &AppHandle, args: &[String]) {
                         core.respond_to_countdown(app, None);
                     }
                 }
-            } else if trimmed.eq_ignore_ascii_case("cancel-sleep-timer") {
+            } else if let Some(generation) = trimmed.strip_prefix("cancel-sleep-timer/") {
                 if let Some(st) = app.try_state::<SharedState>() {
-                    if let Ok(mut core) = st.core.lock() {
-                        core.cancel_sleep_timer(app);
-                    }
+                    st.cancel_sleep_timer(app, generation);
                 }
             } else if trimmed.eq_ignore_ascii_case("snooze-power") {
                 if let Some(st) = app.try_state::<SharedState>() {
@@ -917,9 +929,8 @@ fn cancel_power_countdown(app: AppHandle, state: tauri::State<'_, SharedState>) 
 }
 
 #[tauri::command]
-fn cancel_sleep_shutdown_timer(app: AppHandle, state: tauri::State<'_, SharedState>) -> Result<OkResult, String> {
-    let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-    Ok(OkResult { ok: core.cancel_sleep_timer(&app) })
+fn cancel_sleep_shutdown_timer(app: AppHandle, state: tauri::State<'_, SharedState>, generation: String) -> OkResult {
+    OkResult { ok: state.cancel_sleep_timer(&app, &generation) }
 }
 
 #[tauri::command]
@@ -1870,6 +1881,8 @@ fn main() {
     let controller = WindowsSystemController::default();
     #[cfg(windows)]
     let notices = controller.notices.clone();
+    #[cfg(windows)]
+    let sleep_shutdown_cancel = controller.sleep_shutdown_cancel_handle();
     let automation = PowerAutomationEngine::new(Box::new(controller));
     automation.configure_orca_power(&init_settings.power_automation.idle_policy);
     let core = Arc::new(Mutex::new(AppCore {
@@ -1973,6 +1986,8 @@ fn main() {
                 hud: hud_handle.clone(),
                 quitting: quitting_for_setup.clone(),
                 dashboard_open: dash_for_setup.clone(),
+                #[cfg(windows)]
+                sleep_shutdown_cancel: sleep_shutdown_cancel.clone(),
             });
 
             // 2. System Tray Icon & Context Menu

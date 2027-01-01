@@ -127,10 +127,11 @@ function SleepShutdownTimer({ timer }: { timer: NonNullable<IdleAutomationLiveSt
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState('');
   const cancel = async () => {
+    if (!timer.generation) return;
     setPending(true);
     setFailure('');
     try {
-      const result = await window.wattpulse?.cancelSleepShutdownTimer?.();
+      const result = await window.wattpulse?.cancelSleepShutdownTimer?.(timer.generation);
       if (!result?.ok) setFailure('WattPulse chưa xác nhận đã hủy hẹn giờ.');
     } catch {
       setFailure('Không gửi được yêu cầu hủy hẹn giờ. Hãy thao tác chuột hoặc bàn phím.');
@@ -150,7 +151,7 @@ function SleepShutdownTimer({ timer }: { timer: NonNullable<IdleAutomationLiveSt
         </p>}
         {failure && timer.canCancel && <p role="alert" className={errorClass}>{failure}</p>}
       </div>
-      {timer.canCancel && <Button variant="primary" loading={pending} disabled={pending} onClick={cancel}>Hủy hẹn giờ</Button>}
+      {timer.canCancel && timer.generation && <Button variant="primary" loading={pending} disabled={pending} onClick={cancel}>Hủy hẹn giờ</Button>}
     </div>
   );
 }

@@ -165,6 +165,8 @@ describe('PowerBudgetView idle section', () => {
       expect(disabledButtons.some((button) => button.includes(label))).toBe(true);
     }
     expect(html).toContain('Lịch lặp lưu các lần đánh thức trong 30 ngày tới.');
+    expect(html).toContain('Lịch không tự gia hạn.');
+    expect(html).toContain('Gỡ bản MSI hoặc xóa tệp Portable có thể để lại lịch đánh thức đến khi hết hạn.');
     expect(html).toContain('Chưa hỗ trợ đánh thức sau một khoảng ngủ.');
     expect(html).toContain('Windows giữ lịch khi WattPulse đã thoát.');
     expect(html).toMatch(/<input[^>]*type="datetime-local"[^>]*disabled=""/);
@@ -210,12 +212,17 @@ describe('Transient sleep shutdown status', () => {
   it('offers independent cancellation in grace and shows the native arm error', () => {
     const grace = renderView(undefined, undefined, undefined, {
       state: 'grace', messageVi: 'Đã xác nhận lần đánh thức.', canCancel: true,
-      deadlineTs: null, remainingSec: 113,
+      generation: '13835058055282163714', deadlineTs: null, remainingSec: 113,
     });
     expect(grace).toContain('Đã xác nhận lần đánh thức.');
     expect(grace).toContain('>Hủy hẹn giờ<');
     expect(grace).toContain('113</strong> giây');
     expect(grace).not.toContain('>Hoãn 15 phút<');
+    const unscoped = renderView(undefined, undefined, undefined, {
+      state: 'grace', messageVi: 'Đã xác nhận lần đánh thức.', canCancel: true,
+      deadlineTs: null, remainingSec: 113,
+    });
+    expect(unscoped).not.toContain('>Hủy hẹn giờ<');
     const error = renderView(undefined, undefined, undefined, {
       state: 'error', messageVi: 'Windows từ chối đặt hẹn giờ đánh thức.', canCancel: false,
       deadlineTs: null, remainingSec: null,

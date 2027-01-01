@@ -19,6 +19,31 @@ struct PendingCheck {
     revoked: bool,
 }
 
+pub struct ClearInstallation {
+    started: Instant,
+    wake_epoch: u64,
+}
+
+impl ClearInstallation {
+    pub fn current(&self, wake_epoch: Option<u64>) -> bool {
+        wake_epoch == Some(self.wake_epoch) && self.started.elapsed() < CHECK_TIMEOUT
+    }
+}
+
+impl PendingCheck {
+    fn start(wake_epoch: u64, read_busy: impl FnOnce() -> Option<bool> + Send + 'static) -> Option<Self> {
+        let (send, reply) = mpsc::channel();
+        let started = Instant::now();
+        thread::Builder::new()
+            .name("wattpulse-update-check".into())
+            .spawn(move || {
+                let _ = send.send(read_busy());
+            })
+            .ok()?;
+        Some(Self { reply, started, wake_epoch, revoked: false })
+    }
+}
+
 #[derive(Default)]
 pub struct WindowsUpdateProbe(Mutex<Option<PendingCheck>>);
 
@@ -54,24 +79,49 @@ impl WindowsUpdateProbe {
             }
         }
 
-        let (send, reply) = mpsc::channel();
-        let started = Instant::now();
-        if thread::Builder::new()
-            .name("wattpulse-update-check".into())
-            .spawn(move || {
-                let _ = send.send(read_installer_busy().ok());
-            })
-            .is_err()
-        {
-            return Unavailable;
+        *pending = PendingCheck::start(wake_epoch, || read_installer_busy().ok());
+        if pending.is_some() { Checking } else { Unavailable }
+    }
+
+    /// Shut down only on evidence sampled after the synchronous wake checks.
+    pub fn fresh_clear(
+        &self,
+        wake_epoch: Option<u64>,
+    ) -> Result<ClearInstallation, UpdateInstallationCheck> {
+        self.fresh_clear_with(wake_epoch, || read_installer_busy().ok())
+    }
+
+    pub(super) fn fresh_clear_with(
+        &self,
+        wake_epoch: Option<u64>,
+        read_busy: impl FnOnce() -> Option<bool> + Send + 'static,
+    ) -> Result<ClearInstallation, UpdateInstallationCheck> {
+        use UpdateInstallationCheck::{Busy, Unavailable};
+        let wake_epoch = wake_epoch.ok_or(Unavailable)?;
+        let mut pending = self.0.lock().map_err(|_| Unavailable)?;
+        if let Some(previous) = pending.as_mut() {
+            if matches!(previous.reply.try_recv(), Err(TryRecvError::Empty)) {
+                previous.revoked = true;
+                return Err(Unavailable);
+            }
         }
-        *pending = Some(PendingCheck {
-            reply,
-            started,
-            wake_epoch,
-            revoked: false,
-        });
-        Checking
+        *pending = PendingCheck::start(wake_epoch, read_busy);
+        let check = pending.as_mut().ok_or(Unavailable)?;
+        let evidence = ClearInstallation { started: check.started, wake_epoch };
+        match check.reply.recv_timeout(CHECK_TIMEOUT.saturating_sub(check.started.elapsed())) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                check.revoked = true;
+                Err(Unavailable)
+            }
+            result => {
+                *pending = None;
+                match result {
+                    Ok(Some(false)) if evidence.current(Some(wake_epoch)) => Ok(evidence),
+                    Ok(Some(true)) => Err(Busy),
+                    _ => Err(Unavailable),
+                }
+            }
+        }
     }
 
     pub fn revoke(&self) {
@@ -106,6 +156,16 @@ fn read_installer_busy() -> windows::core::Result<bool> {
 mod tests {
     use super::*;
     use UpdateInstallationCheck::*;
+
+    #[test]
+    fn commit_rejects_expired_evidence_or_a_different_wake_epoch() {
+        let evidence = WindowsUpdateProbe::default().fresh_clear_with(Some(12), || Some(false)).unwrap();
+        assert!(evidence.current(Some(12)));
+        assert!(!evidence.current(Some(13)));
+        assert!(!evidence.current(None));
+        let stale = ClearInstallation { started: Instant::now() - CHECK_TIMEOUT, ..evidence };
+        assert!(!stale.current(Some(12)));
+    }
 
     #[test]
     fn only_fresh_same_wake_replies_are_accepted() {

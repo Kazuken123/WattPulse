@@ -277,8 +277,11 @@ pub trait SystemController: Send + Sync {
     fn trigger_monitor_off(&self) -> bool;
     fn trigger_sleep(&self) -> bool;
     fn trigger_shutdown_nonforced(&self) -> bool;
-    fn dispatch_idle_shutdown(&self, raw: &RawSensorTick) -> bool {
-        self.can_dispatch_idle_power(raw) && !self.has_system_power_hold() && self.trigger_shutdown_nonforced()
+    fn dispatch_idle_shutdown(&self, raw: &RawSensorTick, commit_allowed: &dyn Fn() -> bool) -> DispatchResult {
+        if !self.can_dispatch_idle_power(raw) || self.has_system_power_hold() || !commit_allowed() {
+            return DispatchResult::Revoked;
+        }
+        if self.trigger_shutdown_nonforced() { DispatchResult::Requested } else { DispatchResult::Failed }
     }
     fn start_sleep_shutdown_timer(&self, _raw: &RawSensorTick, _minutes: u32) -> StartResult {
         StartResult::OrdinarySleep
@@ -286,13 +289,25 @@ pub trait SystemController: Send + Sync {
     fn cancel_sleep_shutdown_timer(&self, _reason: TimerCancel) -> bool { false }
     fn sleep_shutdown_progress(&self) -> TimerProgress { TimerProgress::Inactive }
     fn sleep_shutdown_status(&self) -> Option<SleepShutdownTimerStatus> { None }
-    fn dispatch_sleep_shutdown(&self, _id: u64, _raw: &RawSensorTick) -> DispatchResult {
+    fn dispatch_sleep_shutdown(&self, _id: u64, _raw: &RawSensorTick, _commit_allowed: &dyn Fn() -> bool) -> DispatchResult {
         DispatchResult::Revoked
+    }
+    fn preflight_shutdown(
+        &self,
+        dispatch: &mut dyn FnMut(&dyn Fn() -> bool) -> DispatchResult,
+    ) -> Result<DispatchResult, UpdateInstallationCheck> {
+        match self.poll_update_installation() {
+            UpdateInstallationCheck::Clear => Ok(dispatch(&|| !self.scheduled_wake_takes_priority())),
+            outcome => Err(outcome),
+        }
     }
     /// A wake reservation takes priority over automatic shutdown.
     fn scheduled_wake_takes_priority(&self) -> bool { false }
     #[cfg(windows)]
     fn invalidate_wake_priority(&self) {}
+    fn shutdown_workload_confirmed(&self, raw: &RawSensorTick) -> bool {
+        raw.shutdown_workload.is_none_or(|inputs| inputs.confirmed())
+    }
     fn can_dispatch_idle_power(&self, _raw: &RawSensorTick) -> bool { true }
     fn poll_update_installation(&self) -> UpdateInstallationCheck {
         UpdateInstallationCheck::Clear
@@ -308,7 +323,7 @@ pub trait SystemController: Send + Sync {
     fn orca_power_status(&self) -> Option<crate::types::OrcaPowerStatus> { None }
     fn compute_sample_age_ms(&self, _ts: i64) -> i64 { 0 }
     fn compute_power_epoch(&self) -> Option<u64> { Some(0) }
-    fn send_power_countdown_toast(&self, _action: &str, _remaining_sec: u64, _headline: &str) {}
+    fn send_power_countdown_toast(&self, _action: &str, _remaining_sec: u64, _headline: &str, _generation: Option<u64>) {}
     fn send_toast(&self, alert: &ActiveAlertItem, mode: &str);
     fn withdraw_toast(&self, _id: &str) {}
     fn sync_notifications(&self, _enabled: bool, _power_warning: bool) {}
@@ -337,6 +352,10 @@ impl WindowsSystemController {
     pub fn with_exit_signal(exit_requested: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self { exit_requested, ..Self::default() }
     }
+
+    pub fn sleep_shutdown_cancel_handle(&self) -> crate::sleep_shutdown::windows::SleepShutdownCancel {
+        self.sleep_shutdown.cancel_handle()
+    }
 }
 
 impl SystemController for WindowsSystemController {
@@ -362,13 +381,13 @@ impl SystemController for WindowsSystemController {
         crate::sensors::ctl_shutdown_nonforced()
     }
     #[cfg(windows)]
-    fn dispatch_idle_shutdown(&self, raw: &RawSensorTick) -> bool {
-        crate::wake_schedule::windows::with_no_pending_wake(false, || {
-            !self.exit_requested.load(std::sync::atomic::Ordering::Acquire)
-                && self.can_dispatch_idle_power(raw)
-                && !self.has_system_power_hold()
-                && self.trigger_shutdown_nonforced()
-        })
+    fn dispatch_idle_shutdown(&self, raw: &RawSensorTick, commit_allowed: &dyn Fn() -> bool) -> DispatchResult {
+        if self.exit_requested.load(std::sync::atomic::Ordering::Acquire)
+            || !self.can_dispatch_idle_power(raw) || self.has_system_power_hold() || !commit_allowed()
+        {
+            return DispatchResult::Revoked;
+        }
+        if self.trigger_shutdown_nonforced() { DispatchResult::Requested } else { DispatchResult::Failed }
     }
     #[cfg(windows)]
     fn scheduled_wake_takes_priority(&self) -> bool {
@@ -399,12 +418,24 @@ impl SystemController for WindowsSystemController {
         self.sleep_shutdown.status()
     }
     #[cfg(windows)]
-    fn dispatch_sleep_shutdown(&self, id: u64, raw: &RawSensorTick) -> DispatchResult {
-        crate::wake_schedule::windows::with_no_pending_wake(DispatchResult::Revoked, || {
-            self.sleep_shutdown.dispatch(id, || {
-                !self.exit_requested.load(std::sync::atomic::Ordering::Acquire)
-                    && !self.has_system_power_hold() && self.can_dispatch_idle_power(raw)
-            })
+    fn dispatch_sleep_shutdown(&self, id: u64, raw: &RawSensorTick, commit_allowed: &dyn Fn() -> bool) -> DispatchResult {
+        self.sleep_shutdown.dispatch(id, || {
+            !self.exit_requested.load(std::sync::atomic::Ordering::Acquire)
+                && !self.has_system_power_hold() && self.can_dispatch_idle_power(raw) && commit_allowed()
+        })
+    }
+    #[cfg(windows)]
+    fn preflight_shutdown(
+        &self,
+        dispatch: &mut dyn FnMut(&dyn Fn() -> bool) -> DispatchResult,
+    ) -> Result<DispatchResult, UpdateInstallationCheck> {
+        let wake_epoch = self.compute_power_epoch();
+        crate::wake_schedule::windows::with_no_pending_wake(Ok(DispatchResult::Revoked), || {
+            if wake_epoch.is_none() || self.compute_power_epoch() != wake_epoch {
+                return Ok(DispatchResult::Revoked);
+            }
+            let evidence = self.update_probe.fresh_clear(wake_epoch)?;
+            Ok(dispatch(&|| evidence.current(self.compute_power_epoch())))
         })
     }
     #[cfg(windows)]
@@ -418,6 +449,10 @@ impl SystemController for WindowsSystemController {
     #[cfg(windows)]
     fn has_system_power_hold(&self) -> bool {
         self.system_request.active() || self.system_request.orca_active()
+    }
+    #[cfg(windows)]
+    fn shutdown_workload_confirmed(&self, raw: &RawSensorTick) -> bool {
+        raw.shutdown_workload.is_some_and(|inputs| inputs.confirmed())
     }
     fn can_dispatch_idle_power(&self, raw: &RawSensorTick) -> bool {
         let age_ms = Local::now().timestamp_millis().saturating_sub(raw.ts);
@@ -472,10 +507,10 @@ impl SystemController for WindowsSystemController {
     fn compute_power_epoch(&self) -> Option<u64> {
         crate::system_power_request::last_wake_time()
     }
-    fn send_power_countdown_toast(&self, action: &str, remaining_sec: u64, headline: &str) {
+    fn send_power_countdown_toast(&self, action: &str, remaining_sec: u64, headline: &str, generation: Option<u64>) {
         // Safety actions must reach Windows immediately, even with the display off.
         // Never put them behind the mascot's queue, animation or fullscreen gate.
-        send_power_countdown_native_toast(action, remaining_sec, headline);
+        send_power_countdown_native_toast(action, remaining_sec, headline, generation);
         #[cfg(windows)]
         self.notices.sync(true, true);
     }
@@ -618,7 +653,7 @@ fn url_encode_simple(s: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headline: &str) {
+pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headline: &str, generation: Option<u64>) {
     let timed = action == "sleep_shutdown";
     let act_vi = if action == "shutdown" || timed {
         "Tắt máy an toàn"
@@ -628,9 +663,10 @@ pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headl
     let title = xml_escape(&format!("WattPulse — Sắp {act_vi} ({remaining_sec}s)"));
     let body = xml_escape(headline);
     let (cancel_uri, snooze) = if timed {
-        ("wattpulse://cancel-sleep-timer", "")
+        let Some(id) = generation else { return };
+        (format!("wattpulse://cancel-sleep-timer/{id}"), "")
     } else {
-        ("wattpulse://cancel-power", r#"<action content="Hoãn 15 phút" activationType="protocol" arguments="wattpulse://snooze-power"/>"#)
+        ("wattpulse://cancel-power".to_string(), r#"<action content="Hoãn 15 phút" activationType="protocol" arguments="wattpulse://snooze-power"/>"#)
     };
     let attr_raw = if timed {
         "Chạm chuột/phím hoặc bấm Hủy để dừng yêu cầu tắt máy".into()
@@ -672,7 +708,7 @@ pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headl
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headline: &str) {
+pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headline: &str, _generation: Option<u64>) {
     let timed = action == "sleep_shutdown";
     let act_vi = if action == "shutdown" || timed {
         "Tắt máy"
@@ -1078,6 +1114,7 @@ impl PowerAutomationEngine {
         cancelled
     }
 
+    #[cfg(test)]
     pub fn cancel_sleep_timer(&self) -> bool {
         let cancelled = self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Manual);
         if cancelled {
@@ -1609,7 +1646,8 @@ impl PowerAutomationEngine {
         let mut system_blocker = None;
         let mut timer_progress = self.ctl.sleep_shutdown_progress();
         let owns_power_transition = self.sleep_timer_profile.is_some() || timer_progress != TimerProgress::Inactive;
-        let shutdown_protected = self.calibrating || !idle_out.status.system_blockers.is_empty()
+        let workload_confirmed = self.ctl.shutdown_workload_confirmed(raw);
+        let shutdown_protected = !workload_confirmed || self.calibrating || !idle_out.status.system_blockers.is_empty()
             || !idle_out.status.display_blockers.is_empty();
         if owns_power_transition {
             let mut timer_committed = false;
@@ -1635,7 +1673,7 @@ impl PowerAutomationEngine {
                 TimerProgress::Grace { id, remaining_sec } if self.sleep_timer_notice != Some(id) => {
                     self.sleep_timer_notice = Some(id);
                     self.ctl.send_power_countdown_toast("sleep_shutdown", remaining_sec.min(GRACE_SEC),
-                        "Đã thức theo hẹn giờ · Có thể hủy tắt máy");
+                        "Đã thức theo hẹn giờ · Có thể hủy tắt máy", Some(id));
                 }
                 TimerProgress::Ready { id, resumed_utc_ms } => {
                     if self.sleep_timer_notice != Some(id) || raw.ts < resumed_utc_ms
@@ -1643,24 +1681,22 @@ impl PowerAutomationEngine {
                     {
                         self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Protection);
                     } else {
-                        match self.ctl.poll_update_installation() {
-                            UpdateInstallationCheck::Checking => waiting_for_update_check = true,
-                            UpdateInstallationCheck::Clear => {
-                                match self.ctl.dispatch_sleep_shutdown(id, raw) {
-                                    DispatchResult::Requested => {
-                                        timer_committed = true;
-                                        self.add_log("display", "Windows đã nhận yêu cầu tắt máy sau Ngủ S3".into());
-                                    }
-                                    DispatchResult::Revoked => {
-                                        self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Protection);
-                                    }
-                                    DispatchResult::Failed => {}
-                                }
+                        match self.ctl.preflight_shutdown(&mut |commit_allowed| {
+                            self.ctl.dispatch_sleep_shutdown(id, raw, commit_allowed)
+                        }) {
+                            Ok(DispatchResult::Requested) => {
+                                timer_committed = true;
+                                self.add_log("display", "Windows đã nhận yêu cầu tắt máy sau Ngủ S3".into());
                             }
-                            UpdateInstallationCheck::Busy => {
+                            Ok(DispatchResult::Revoked) => {
+                                self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Protection);
+                            }
+                            Ok(DispatchResult::Failed) => {}
+                            Err(UpdateInstallationCheck::Checking) => waiting_for_update_check = true,
+                            Err(UpdateInstallationCheck::Busy) => {
                                 self.ctl.cancel_sleep_shutdown_timer(TimerCancel::WindowsUpdate);
                             }
-                            UpdateInstallationCheck::Unavailable => {
+                            Err(_) => {
                                 self.ctl.cancel_sleep_shutdown_timer(TimerCancel::WindowsUpdateUnknown);
                             }
                         }
@@ -1692,6 +1728,11 @@ impl PowerAutomationEngine {
                     transition_interrupted = !self.trigger_monitor_off();
                 }
                 action @ (IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced) => {
+                    if action == IdleAction::TriggerShutdownNonForced && !workload_confirmed {
+                        system_blocker = Some(("shutdown_workload_unknown", "Chưa xác nhận được tác vụ đang chạy"));
+                        transition_interrupted = true;
+                        break;
+                    }
                     if action == IdleAction::TriggerShutdownNonForced && self.ctl.scheduled_wake_takes_priority() {
                         system_blocker = Some(("scheduled_wake", "Đang ưu tiên lịch đánh thức"));
                         transition_interrupted = true;
@@ -1706,7 +1747,17 @@ impl PowerAutomationEngine {
                         break;
                     }
 
-                    match self.ctl.poll_update_installation() {
+                    let direct_shutdown = (action == IdleAction::TriggerShutdownNonForced).then(|| {
+                        self.ctl.preflight_shutdown(&mut |commit_allowed| {
+                            self.ctl.dispatch_idle_shutdown(raw, commit_allowed)
+                        })
+                    });
+                    let update_status = match direct_shutdown {
+                        Some(Ok(_)) => UpdateInstallationCheck::Clear,
+                        Some(Err(status)) => status,
+                        None => self.ctl.poll_update_installation(),
+                    };
+                    match update_status {
                         UpdateInstallationCheck::Checking => {
                             self.idle_engine.wait_for_system_power_check();
                             waiting_for_update_check = true;
@@ -1727,7 +1778,20 @@ impl PowerAutomationEngine {
                         UpdateInstallationCheck::Clear => {}
                     }
 
-                    if system_blocker.is_some() || !self.ctl.can_dispatch_idle_power(raw) {
+                    if system_blocker.is_some() {
+                        transition_interrupted = true;
+                        break;
+                    }
+                    if let Some(result) = direct_shutdown {
+                        transition_interrupted = result != Ok(DispatchResult::Requested);
+                        if !transition_interrupted {
+                            self.add_log("display", "Đã gửi yêu cầu Tắt máy tự động".into());
+                        } else if self.ctl.scheduled_wake_takes_priority() {
+                            system_blocker = Some(("scheduled_wake", "Đang ưu tiên lịch đánh thức"));
+                        }
+                        break;
+                    }
+                    if !self.ctl.can_dispatch_idle_power(raw) {
                         transition_interrupted = true;
                         break;
                     }
@@ -1740,32 +1804,25 @@ impl PowerAutomationEngine {
                         break;
                     }
 
-                    let (requested, log) = if action == IdleAction::TriggerSleep {
-                        let start = if profile.shutdown_enabled && !shutdown_protected
-                            && idle_out.status.sleep_to_shutdown_capability.supported
-                            && !wake_priority && !self.ctl.scheduled_wake_takes_priority()
-                        {
-                            self.ctl.start_sleep_shutdown_timer(raw, profile.shutdown_after_min)
-                        } else {
-                            StartResult::OrdinarySleep
-                        };
-                        match start {
-                            StartResult::Queued => {
-                                self.sleep_timer_profile = Some((profile.clone(), pa.idle_policy.clone()));
-                                (true, "Đã đặt hẹn giờ và đang yêu cầu Ngủ tự động")
-                            }
-                            StartResult::OrdinarySleep => (
-                                self.ctl.can_dispatch_idle_power(raw) && !self.ctl.has_system_power_hold()
-                                    && self.ctl.trigger_sleep(),
-                                "Đã gửi yêu cầu Ngủ tự động",
-                            ),
-                            StartResult::Cancelled => (false, ""),
-                        }
-                    } else if self.ctl.scheduled_wake_takes_priority() {
-                        system_blocker = Some(("scheduled_wake", "Đang ưu tiên lịch đánh thức"));
-                        (false, "")
+                    let start = if profile.shutdown_enabled && !shutdown_protected
+                        && idle_out.status.sleep_to_shutdown_capability.supported
+                        && !wake_priority && !self.ctl.scheduled_wake_takes_priority()
+                    {
+                        self.ctl.start_sleep_shutdown_timer(raw, profile.shutdown_after_min)
                     } else {
-                        (self.ctl.dispatch_idle_shutdown(raw), "Đã gửi yêu cầu Tắt máy tự động")
+                        StartResult::OrdinarySleep
+                    };
+                    let (requested, log) = match start {
+                        StartResult::Queued => {
+                            self.sleep_timer_profile = Some((profile.clone(), pa.idle_policy.clone()));
+                            (true, "Đã đặt hẹn giờ và đang yêu cầu Ngủ tự động")
+                        }
+                        StartResult::OrdinarySleep => (
+                            self.ctl.can_dispatch_idle_power(raw) && !self.ctl.has_system_power_hold()
+                                && self.ctl.trigger_sleep(),
+                            "Đã gửi yêu cầu Ngủ tự động",
+                        ),
+                        StartResult::Cancelled => (false, ""),
                     };
                     transition_interrupted = !requested;
                     if requested {
@@ -1779,7 +1836,7 @@ impl PowerAutomationEngine {
                 } => {
                     if !pa.idle_policy.dry_run {
                         self.ctl
-                            .send_power_countdown_toast(&cd_act, remaining_sec, &headline);
+                            .send_power_countdown_toast(&cd_act, remaining_sec, &headline, None);
                     }
                 }
             }
@@ -2750,7 +2807,10 @@ mod tests {
             })
         }
 
-        fn dispatch_sleep_shutdown(&self, id: u64, _raw: &RawSensorTick) -> DispatchResult {
+        fn dispatch_sleep_shutdown(&self, id: u64, _raw: &RawSensorTick, commit_allowed: &dyn Fn() -> bool) -> DispatchResult {
+            if !commit_allowed() {
+                return DispatchResult::Revoked;
+            }
             let mut timer = self.timed.as_ref().unwrap().lock().unwrap();
             if !matches!(timer.progress, TimerProgress::Ready { id: current, .. } if current == id)
                 || timer.priority || timer.hold || !timer.fresh
@@ -2802,7 +2862,7 @@ mod tests {
         fn compute_power_epoch(&self) -> Option<u64> {
             Some(self.power_epoch.load(std::sync::atomic::Ordering::Relaxed))
         }
-        fn send_power_countdown_toast(&self, action: &str, remaining_sec: u64, _headline: &str) {
+        fn send_power_countdown_toast(&self, action: &str, remaining_sec: u64, _headline: &str, _generation: Option<u64>) {
             self.events
                 .lock()
                 .unwrap()
@@ -2998,6 +3058,7 @@ mod tests {
             "confirmed", "dry run", "unsupported", "arm rejected", "no resume", "early resume",
             "manual cancel", "settings", "exit", "work lease", "protection", "stale input",
             "wake priority", "wake before sleep", "update before sleep", "update busy", "update unknown", "cancel during update",
+            "process enumeration failed", "cpu counter failed", "gpu counter failed",
         ] {
             let (mut ctl, events) = RecordingStubController::new();
             let timer = Arc::new(Mutex::new(FakeSleepTimer {
@@ -3027,6 +3088,11 @@ mod tests {
                         ts: T0 + elapsed * 1_000,
                         idle_sec: 90.0 + elapsed as f64,
                         gpu_video_encode_pct: if protected { 90.0 } else { 0.0 },
+                        shutdown_workload: Some(crate::types::ShutdownWorkloadInputs {
+                            processes: elapsed != 784 || scenario != "process enumeration failed",
+                            cpu_activity: elapsed != 784 || scenario != "cpu counter failed",
+                            gpu_engines: elapsed != 784 || scenario != "gpu counter failed",
+                        }),
                         sleep_to_shutdown_capability: Some(SleepToShutdownCapability {
                             supported: scenario != "unsupported", ..Default::default()
                         }),
@@ -3065,6 +3131,9 @@ mod tests {
                     _ => Clear,
                 };
                 tick(&mut engine, &settings, 784, scenario == "protection");
+                if matches!(scenario, "process enumeration failed" | "cpu counter failed" | "gpu counter failed") {
+                    assert_eq!(timer.lock().unwrap().cancel_reason, Some(TimerCancel::Protection));
+                }
                 if scenario == "cancel during update" {
                     assert!(engine.cancel_sleep_timer());
                     *update.lock().unwrap() = Clear;

@@ -622,6 +622,7 @@ impl TelemetryCollector {
 
         let dc_internal = cpu_w + gpu_w + ram_w + mb_w + storage_w + cooling_w;
         RawSensorTick {
+            shutdown_workload: None,
             thermal_ids: Default::default(),
             ts: now_ms,
             cpu_watts: round1(cpu_w),

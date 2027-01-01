@@ -18,8 +18,9 @@ use ::windows::{
                 COINIT_MULTITHREADED,
             },
             RemoteDesktop::{
-                WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
-                WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_INFO_CLASS,
+                ProcessIdToSessionId, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory,
+                WTSListen, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE,
+                WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTS_SESSION_INFOW,
             },
             SystemInformation::GetSystemDirectoryW,
             TaskScheduler::*,
@@ -33,6 +34,8 @@ use ::windows::{
 };
 use chrono::{Local, SecondsFormat};
 use std::{
+    fs, io,
+    path::PathBuf,
     sync::{mpsc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -50,6 +53,7 @@ const FAILED: &str = "Không xác nhận được lịch trong Windows Task Sche
 const CONFLICT: &str =
     "Lịch trùng tên hoặc đã bị thay đổi bên ngoài WattPulse. Lịch này chưa được xác nhận.";
 const SESSION_UNKNOWN: &str = "Không xác nhận được tài khoản đang đăng nhập vào Windows.";
+const EDIT_UNCERTAIN: &str = "Không xác nhận được lịch sau khi thay đổi. Hãy đặt lại hoặc tắt lịch.";
 
 struct Handle(HANDLE);
 
@@ -110,13 +114,13 @@ fn invalid() -> Error {
     Error::new(E_FAIL, CONFLICT)
 }
 
-fn session_string(class: WTS_INFO_CLASS) -> WinResult<String> {
+fn session_string(session: u32, class: WTS_INFO_CLASS) -> WinResult<String> {
     let mut buffer = PWSTR::null();
     let mut bytes = 0;
     unsafe {
         WTSQuerySessionInformationW(
             WTS_CURRENT_SERVER_HANDLE,
-            WTS_CURRENT_SESSION,
+            session,
             class,
             &mut buffer,
             &mut bytes,
@@ -171,12 +175,88 @@ fn account_sid(account: &str) -> WinResult<String> {
 }
 
 fn verify_interactive_sid(process_sid: &str) -> WinResult<()> {
-    let user = session_string(WTSUserName)?;
-    let domain = session_string(WTSDomainName)?;
+    let user = session_string(WTS_CURRENT_SESSION, WTSUserName)?;
+    let domain = session_string(WTS_CURRENT_SESSION, WTSDomainName)?;
     if user.is_empty() || domain.is_empty() {
         return Err(invalid());
     }
     check(account_sid(&format!("{domain}\\{user}"))? == process_sid)
+}
+
+fn only_current_interactive_session(sid: &str) -> WinResult<bool> {
+    verify_interactive_sid(sid)?;
+    let mut current = 0;
+    let mut sessions = std::ptr::null_mut();
+    let mut count = 0;
+    unsafe {
+        ProcessIdToSessionId(std::process::id(), &mut current)?;
+        WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut sessions, &mut count)?;
+        if sessions.is_null() {
+            return Err(invalid());
+        }
+        let rows = std::slice::from_raw_parts(sessions, count as usize);
+        let result = no_other_interactive_session(current, rows, |session| {
+            session_string(session, WTSUserName).map(|user| !user.is_empty())
+        });
+        WTSFreeMemory(sessions.cast());
+        // A session can be absent from the WTS list if the caller lacks its
+        // Query Information permission. Corroborate with the kernel inventory.
+        result.map(|only_current| only_current
+            && crate::sensors::no_processes_in_other_interactive_sessions(current))
+    }
+}
+
+fn no_other_interactive_session(
+    current: u32,
+    sessions: &[WTS_SESSION_INFOW],
+    signed_in: impl Fn(u32) -> WinResult<bool>,
+) -> WinResult<bool> {
+    if current == 0 || !sessions.iter().any(|row| row.SessionId == current && row.State != WTSListen) {
+        return Err(invalid());
+    }
+    for row in sessions {
+        if row.SessionId != 0 && row.SessionId != current && row.State != WTSListen
+            && signed_in(row.SessionId)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// Remember an in-flight or unconfirmed write across app restarts. All access
+// is under the scheduler's per-user lock and uses a dedicated empty marker.
+struct EditMarker(PathBuf);
+
+impl EditMarker {
+    fn for_current_user() -> Result<Self, String> {
+        std::env::var_os("APPDATA").filter(|path| !path.is_empty())
+            .ok_or_else(|| EDIT_UNCERTAIN.to_string())?;
+        Ok(Self(crate::wattpulse_data_dir().join("wake-edit-pending")))
+    }
+
+    fn pending(&self) -> Result<bool, String> {
+        match fs::symlink_metadata(&self.0) {
+            Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            _ => Err(EDIT_UNCERTAIN.into()),
+        }
+    }
+
+    fn mark(&self) -> Result<(), String> {
+        if !self.pending()? {
+            fs::File::options().write(true).create_new(true).open(&self.0)
+                .and_then(|file| file.sync_all()).map_err(|_| EDIT_UNCERTAIN.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        if self.pending()? {
+            fs::remove_file(&self.0).map_err(|_| EDIT_UNCERTAIN.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 fn process_sid() -> WinResult<String> {
@@ -360,14 +440,16 @@ impl WindowsScheduler {
         }
     }
 
-    fn register(&self, plan: &Plan) -> WinResult<()> {
+    fn register(&self, plan: &Plan, mode: TASK_CREATION) -> WinResult<()> {
         unsafe {
             let user = VARIANT::from(BSTR::from(&self.sid));
             let empty = VARIANT::default();
+            let definition = self.definition(plan)?;
+            check(plan.dates()[0] > Utc::now())?;
             self.folder.RegisterTaskDefinition(
                 &self.name,
-                &self.definition(plan)?,
-                TASK_CREATE.0,
+                &definition,
+                mode.0,
                 &user,
                 &empty,
                 TASK_LOGON_INTERACTIVE_TOKEN,
@@ -475,11 +557,16 @@ impl Scheduler for WindowsScheduler {
                 let never_ran =
                     task.LastTaskResult().map_err(failed)? == SCHED_S_TASK_HAS_NOT_RUN.0;
                 let has_run = !never_ran && task.LastRunTime().map_err(failed)? > NEVER_RUN_DATE;
-                let ready = never_ran
-                    && next.is_some()
-                    && task.State().map_err(failed)? == TASK_STATE_READY
-                    && task.NextRunTime().map_err(failed)? > 0.0;
-                (has_run, next.filter(|_| ready))
+                let next_run = if let Some(due) = next {
+                    (never_ran && task.State().map_err(failed)? == TASK_STATE_READY
+                        && matches_local_run_time(
+                            due.with_timezone(&Local).naive_local(),
+                            task.NextRunTime().map_err(failed)?,
+                        )).then_some(due)
+                } else {
+                    None
+                };
+                (has_run, next_run)
             } else if let Some(due) = next {
                 let ready = matches!(
                     task.State().map_err(failed)?,
@@ -507,8 +594,20 @@ impl Scheduler for WindowsScheduler {
         self.definition(plan).map(|_| ()).map_err(failed)
     }
 
+    fn mark_edit_pending(&self) -> Result<(), String> {
+        EditMarker::for_current_user()?.mark()
+    }
+
     fn create(&self, plan: &Plan) -> Result<(), String> {
-        self.register(plan).map_err(failed)
+        self.register(plan, TASK_CREATE).map_err(failed)
+    }
+
+    fn replace_owned(&self, previous: &Plan, plan: &Plan) -> Result<(), String> {
+        let task = self.lookup().map_err(failed)?.ok_or_else(|| CONFLICT.to_string())?;
+        if &self.owned(&task).map_err(|_| CONFLICT.to_string())? != previous {
+            return Err(CONFLICT.into());
+        }
+        self.register(plan, TASK_UPDATE).map_err(failed)
     }
 
     fn remove_owned(&self, plan: &Plan) -> Result<(), String> {
@@ -532,6 +631,14 @@ pub fn status() -> WakeScheduleStatus {
         return WakeScheduleStatus::unavailable(FAILED);
     };
     let wake = state(&scheduler, Utc::now());
+    if !matches!(EditMarker::for_current_user().and_then(|marker| marker.pending()), Ok(false)) {
+        return WakeScheduleStatus::new(
+            "unconfirmed", None,
+            EDIT_UNCERTAIN,
+            capability.supported && verify_interactive_sid(&scheduler.sid).is_ok(),
+            true,
+        );
+    }
     if verify_interactive_sid(&scheduler.sid).is_err() {
         wake.status(false, SESSION_UNKNOWN)
     } else {
@@ -546,29 +653,40 @@ pub fn set(local: &str, weekdays: Option<u8>) -> Result<(), String> {
     }
     let scheduler = WindowsScheduler::open().map_err(failed)?;
     verify_interactive_sid(&scheduler.sid).map_err(|_| SESSION_UNKNOWN.to_string())?;
-    arm(
+    let marker = EditMarker::for_current_user()?;
+    let was_pending = marker.pending()?;
+    let result = arm(
         &scheduler,
         |now| match weekdays {
             Some(days) => recurrence(&Local, local, days, now),
             None => local_deadline(&Local, local, now).map(Plan::Once),
         },
         Utc::now,
-    )
+    );
+    match result {
+        Ok(()) => marker.clear(),
+        Err(failure) => {
+            if !was_pending && !matches!(failure, ArmFailure::Unchanged(_)) && !failure.uncertainty() {
+                marker.clear()?;
+            }
+            Err(failure.message())
+        }
+    }
 }
 
 pub fn clear() -> Result<(), String> {
     let scheduler = WindowsScheduler::open().map_err(failed)?;
-    if scheduler.lookup().map_err(failed)?.is_none() {
-        return Ok(());
+    let marker = EditMarker::for_current_user()?;
+    if scheduler.lookup().map_err(failed)?.is_some() {
+        verify_interactive_sid(&scheduler.sid).map_err(|_| SESSION_UNKNOWN.to_string())?;
+        marker.mark()?;
+        disable(&scheduler)?;
     }
-    verify_interactive_sid(&scheduler.sid).map_err(|_| SESSION_UNKNOWN.to_string())?;
-    disable(&scheduler)
+    marker.clear()
 }
 
 pub fn blocks_shutdown() -> bool {
-    WindowsScheduler::open().map_or(true, |scheduler| {
-        state(&scheduler, Utc::now()).blocks_shutdown()
-    })
+    with_no_pending_wake(true, || false)
 }
 
 /// Hold the same cross-process lock as edit/disable until dispatch completes.
@@ -576,7 +694,22 @@ pub fn with_no_pending_wake<T>(blocked: T, run: impl FnOnce() -> T) -> T {
     let Ok(scheduler) = WindowsScheduler::open() else {
         return blocked;
     };
-    if state(&scheduler, Utc::now()).blocks_shutdown() {
+    after_wake_checks(
+        blocked,
+        || !matches!(EditMarker::for_current_user().and_then(|marker| marker.pending()), Ok(false))
+            || state(&scheduler, Utc::now()).blocks_shutdown(),
+        || only_current_interactive_session(&scheduler.sid).unwrap_or(false),
+        run,
+    )
+}
+
+fn after_wake_checks<T>(
+    blocked: T,
+    pending_wake: impl FnOnce() -> bool,
+    only_current_session: impl FnOnce() -> bool,
+    run: impl FnOnce() -> T,
+) -> T {
+    if pending_wake() || !only_current_session() {
         return blocked;
     }
     run()
@@ -684,6 +817,79 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_edit_survives_a_reopen_until_explicitly_resolved() {
+        let id = unsafe { ::windows::Win32::System::Com::CoCreateGuid() }.unwrap();
+        let dir = std::env::temp_dir().join(format!("wattpulse-wake-edit-{id:?}"));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("wake-edit-pending");
+        let marker = EditMarker(path.clone());
+        assert!(!marker.pending().unwrap());
+        marker.mark().unwrap();
+        let reopened = EditMarker(path);
+        assert!(reopened.pending().unwrap());
+        reopened.mark().unwrap();
+        reopened.clear().unwrap();
+        assert!(!marker.pending().unwrap());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn both_shutdowns_are_blocked_by_disconnected_sessions_or_unknown_enumeration() {
+        use ::windows::Win32::System::RemoteDesktop::{WTSActive, WTSDisconnected};
+
+        for timed in [false, true] {
+            let rows = [
+                WTS_SESSION_INFOW { SessionId: 1, State: WTSActive, ..Default::default() },
+                WTS_SESSION_INFOW { SessionId: 2, State: WTSDisconnected, ..Default::default() },
+            ];
+            for enumerate_ok in [true, false] {
+                let only_current = || no_other_interactive_session(1, &rows, |_| {
+                    if enumerate_ok { Ok(true) } else { Err(invalid()) }
+                }).unwrap_or(false);
+                assert!(!after_wake_checks(false, || false, only_current, || {
+                    panic!("shutdown dispatch reached, timed={timed}");
+                }));
+            }
+            assert!(after_wake_checks(false, || false, || {
+                no_other_interactive_session(1, &rows, |_| Ok(false)).unwrap()
+            }, || true));
+            assert!(no_other_interactive_session(3, &rows, |_| Ok(false)).is_err());
+        }
+    }
+
+    #[test]
+    fn installer_becoming_busy_during_scheduler_read_blocks_both_shutdowns() {
+        use crate::automation::UpdateInstallationCheck::Busy;
+        use crate::windows_update::WindowsUpdateProbe;
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+        for timed in [false, true] {
+            let installer_busy = Arc::new(AtomicBool::new(false));
+            let (entered, reading) = mpsc::channel();
+            let (release, paused) = mpsc::channel();
+            let busy = installer_busy.clone();
+            let result = thread::spawn(move || {
+                after_wake_checks(Ok(false), || {
+                    entered.send(()).unwrap();
+                    paused.recv().unwrap();
+                    false
+                }, || true, || {
+                    let probe = WindowsUpdateProbe::default();
+                    let evidence = probe.fresh_clear_with(Some(7), move || Some(busy.load(Ordering::Acquire)))?;
+                    if evidence.current(Some(7)) {
+                        panic!("shutdown dispatch reached, timed={timed}");
+                    }
+                    Ok(false)
+                })
+            });
+            reading.recv().unwrap();
+            installer_busy.store(true, Ordering::Release);
+            release.send(()).unwrap();
+            assert_eq!(result.join().unwrap(), Err(Busy));
+        }
+    }
+
+    #[test]
     fn next_run_readback_requires_the_exact_expected_civil_time() {
         use ::windows::Win32::System::Variant::SystemTimeToVariantTime;
 
@@ -697,7 +903,9 @@ mod tests {
         assert_ne!(unsafe { SystemTimeToVariantTime(&time, &mut reported) }, 0);
         let expected = "2027-01-02T00:00:00".parse::<NaiveDateTime>().unwrap();
         assert!(matches_local_run_time(expected, reported));
+        assert!(reported > 0.0);
         assert!(!matches_local_run_time(expected + END_WINDOW, reported));
+        assert!(!matches_local_run_time(expected + TimeDelta::days(1), reported));
         assert!(!matches_local_run_time(expected, f64::NAN));
     }
 

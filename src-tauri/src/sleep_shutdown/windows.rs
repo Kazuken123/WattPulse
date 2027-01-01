@@ -4,6 +4,7 @@ use crate::types::{SleepShutdownTimerStatus, SleepToShutdownCapability};
 use ::windows::core::{w, GUID, PCWSTR};
 use ::windows::Win32::Foundation::*;
 use ::windows::Win32::Security::*;
+use ::windows::Win32::System::Com::CoCreateGuid;
 use ::windows::Win32::System::EventLog::*;
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use ::windows::Win32::System::Power::*;
@@ -231,8 +232,41 @@ fn sample(timer: Option<&Timer>) -> Option<Sample> {
     }
 }
 
+// An even generation is eligible, its odd counterpart is explicitly cancelled,
+// and zero means the permit was consumed or the episode ended.
+#[derive(Clone, Default)]
+struct CommitGate(Arc<AtomicU64>);
+
+impl CommitGate {
+    fn cancel(&self, id: u64) -> bool {
+        id != 0 && id & 1 == 0 && self.transition(id, id | 1)
+    }
+
+    fn transition(&self, from: u64, to: u64) -> bool {
+        self.0.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn cancelled(&self, id: u64) -> bool {
+        self.0.load(Ordering::Acquire) == (id | 1)
+    }
+}
+
+struct Permit {
+    id: u64,
+    gate: CommitGate,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if !self.gate.transition(self.id, 0) {
+            self.gate.transition(self.id | 1, 0);
+        }
+    }
+}
+
 struct Active {
     episode: Episode,
+    permit: Permit,
     context: PowerContext,
     timer: Option<Timer>,
     controllers: [Option<crate::sensors::XInputSnapshot>; 4],
@@ -243,7 +277,6 @@ struct Active {
 
 #[derive(Default)]
 struct State {
-    generation: u64,
     active: Option<Active>,
     status: Option<SleepShutdownTimerStatus>,
     exiting: bool,
@@ -280,6 +313,10 @@ impl State {
 
     fn checked_sample(&mut self) -> Option<Sample> {
         let active = self.active.as_ref()?;
+        if active.permit.gate.cancelled(active.episode.id) {
+            self.cancel(Cancel::Manual);
+            return None;
+        }
         let Some(now) = sample(active.timer.as_ref()) else {
             self.cancel(Cancel::Protection);
             return None;
@@ -343,6 +380,7 @@ impl State {
             state: state.into(),
             message_vi: text.into(),
             can_cancel: true,
+            generation: Some(active.episode.id.to_string()),
             deadline_ts: Some(active.episode.deadline),
             remaining_sec,
         })
@@ -353,12 +391,61 @@ impl State {
 struct Shared {
     inner: Mutex<State>,
     native_veto: AtomicU64,
+    commit: CommitGate,
 }
 
 impl Shared {
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, State>> {
         self.inner.lock()
     }
+}
+
+#[derive(Clone, Default)]
+pub struct SleepShutdownCancel(Arc<Shared>);
+
+impl SleepShutdownCancel {
+    pub fn cancel(&self, generation: &str, publish_status: impl FnOnce()) -> bool {
+        let Ok(id) = generation.parse() else { return false };
+        if !self.0.commit.cancel(id) {
+            return false;
+        }
+        if let Ok(mut state) = self.0.lock() {
+            if state.active.as_ref().is_some_and(|active| active.episode.id == id) {
+                state.cancel(Cancel::Manual);
+            }
+        }
+        publish_status();
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_cancel_wins_during_preflight_and_rejects_stale_or_committed_generations() {
+    let handle = SleepShutdownCancel::default();
+    let gate = handle.0.commit.clone();
+    let core = Mutex::new(());
+    gate.0.store(10, Ordering::Release);
+    thread::scope(|scope| {
+        let telemetry = core.lock().unwrap();
+        let (entered, handler_at_core) = mpsc::channel();
+        let (handle, core) = (&handle, &core);
+        scope.spawn(move || {
+            assert!(handle.cancel("10", || {
+                entered.send(()).unwrap();
+                drop(core.lock().unwrap());
+            }));
+        });
+        handler_at_core.recv().unwrap();
+        // The telemetry owner resumes from the paused scheduler after the handler
+        // has reached its app-core refresh, without any simulated native input.
+        assert!(!gate.transition(10, 0));
+        drop(telemetry);
+    });
+    gate.0.store(12, Ordering::Release);
+    assert!(!handle.cancel("10", || panic!("stale generation")));
+    assert!(gate.transition(12, 0));
+    assert!(!handle.cancel("12", || panic!("already committed")));
 }
 
 /// A private, unnamed timer and a native message pump owned by this process.
@@ -369,6 +456,10 @@ pub struct SleepShutdown {
 }
 
 impl SleepShutdown {
+    pub fn cancel_handle(&self) -> SleepShutdownCancel {
+        SleepShutdownCancel(self.state.clone())
+    }
+
     fn ensure_watcher(&self) -> bool {
         let Ok(mut watcher) = self.watcher.lock() else {
             return false;
@@ -446,10 +537,17 @@ impl SleepShutdown {
                 return StartResult::OrdinarySleep;
             }
         };
-        state.generation = state.generation.wrapping_add(1);
-        let id = state.generation;
+        // Toasts can outlive this process, so each generation is unique across launches.
+        let id = unsafe { CoCreateGuid() }.ok().map(|guid| u64::from_ne_bytes(guid.data4) & !1);
+        let Some(id) = id.filter(|id| *id != 0) else {
+            state.failure("Không tạo được mã hẹn giờ.".into());
+            return StartResult::OrdinarySleep;
+        };
+        let gate = self.state.commit.clone();
+        gate.0.store(id, Ordering::Release);
         state.active = Some(Active {
             episode: Episode::new(id, start, deadline),
+            permit: Permit { id, gate },
             context,
             timer: Some(timer),
             controllers: std::array::from_fn(|index| crate::sensors::read_xinput(index as u32)),
@@ -508,7 +606,7 @@ impl SleepShutdown {
             .active
             .as_ref()
             .is_some_and(|active| capability().ok() == Some(active.context));
-        if !same_policy || !clear_for_shutdown() {
+        if !same_policy {
             state.cancel(Cancel::Protection);
             return DispatchResult::Revoked;
         }
@@ -528,9 +626,17 @@ impl SleepShutdown {
             state.cancel(Cancel::Protection);
             return DispatchResult::Revoked;
         }
+        if !clear_for_shutdown() {
+            state.cancel(Cancel::Protection);
+            return DispatchResult::Revoked;
+        }
         let veto_epoch = state.active.as_ref().map(|active| active.veto_epoch);
         if veto_epoch != Some(self.state.native_veto.load(Ordering::Acquire)) {
             state.cancel(Cancel::Input);
+            return DispatchResult::Revoked;
+        }
+        if !self.state.commit.transition(id, 0) {
+            state.cancel(Cancel::Manual);
             return DispatchResult::Revoked;
         }
         let Some(active) = state.active.take() else {
@@ -620,7 +726,9 @@ fn request_sleep(shared: &Shared, id: u64, clear_for_sleep: impl FnOnce() -> boo
     // SetSuspendState may wait for resume. The Windows message pump and Cancel
     // remain independent of both this thread and the app's telemetry lock.
     let succeeded =
-        veto_epoch == shared.native_veto.load(Ordering::Acquire) && crate::sensors::ctl_sleep();
+        veto_epoch == shared.native_veto.load(Ordering::Acquire)
+            && shared.commit.0.load(Ordering::Acquire) == id
+            && crate::sensors::ctl_sleep();
     let Ok(mut state) = shared.lock() else { return };
     state.sleep_worker = None;
     if state

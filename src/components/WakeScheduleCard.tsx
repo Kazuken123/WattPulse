@@ -82,7 +82,7 @@ export function WakeScheduleCard() {
       <p className="text-sm">Windows giữ lịch khi WattPulse đã thoát. Lịch đánh thức ưu tiên hơn tự động tắt máy.</p>
       <p className="text-xs opacity-80">
         Chọn giờ địa phương cách ít nhất 1 phút. Lịch lặp lưu các lần đánh thức trong 30 ngày tới.
-        Windows không chạy bù. Lịch lặp bỏ qua giờ bị trùng hoặc không tồn tại khi đổi giờ mùa hè.
+        Lịch không tự gia hạn. Windows không chạy bù. Lịch lặp bỏ qua giờ bị trùng hoặc không tồn tại khi đổi giờ mùa hè.
         Đổi múi giờ sau khi lưu không dời các thời điểm đã đặt.
       </p>
       <p className="text-xs opacity-80">
@@ -152,6 +152,10 @@ export function WakeScheduleCard() {
       <p className="text-xs opacity-80">
         Chưa hỗ trợ đánh thức sau một khoảng ngủ. WattPulse không thể xác nhận và lưu lịch kịp
         thời khi Windows bắt đầu ngủ hoặc khi WattPulse đã thoát.
+      </p>
+      <p className="text-xs opacity-80">
+        Tắt lịch trước khi gỡ WattPulse. Khi gỡ, bản NSIS thử xóa lịch của tài khoản thực hiện.
+        Gỡ bản MSI hoặc xóa tệp Portable có thể để lại lịch đánh thức đến khi hết hạn.
       </p>
       {error && <p role="alert" className="text-sm">{error}</p>}
     </SurfaceCard>

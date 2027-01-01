@@ -520,6 +520,7 @@ fn native_notification_dry_run() {
         hud: hud.clone(),
         quitting: Default::default(),
         dashboard_open: Default::default(),
+        sleep_shutdown_cancel: Default::default(),
     };
     let app = mock_builder()
         .manage(state)

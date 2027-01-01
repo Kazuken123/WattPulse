@@ -489,6 +489,7 @@ impl Default for SleepToShutdownCapability {
 #[serde(rename_all = "camelCase", default)]
 pub struct SleepShutdownTimerStatus {
     pub state: String,
+    pub generation: Option<String>,
     pub message_vi: String,
     pub can_cancel: bool,
     pub deadline_ts: Option<i64>,
@@ -990,11 +991,26 @@ pub struct ThermalHistory {
     pub ids: ThermalIds,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownWorkloadInputs {
+    pub processes: bool,
+    pub cpu_activity: bool,
+    pub gpu_engines: bool,
+}
+
+impl ShutdownWorkloadInputs {
+    pub fn confirmed(self) -> bool {
+        self.processes && self.cpu_activity && self.gpu_engines
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RawSensorTick {
     #[serde(skip)]
     pub thermal_ids: ThermalIds,
+    #[serde(skip)]
+    pub shutdown_workload: Option<ShutdownWorkloadInputs>,
     pub ts: i64,
     pub cpu_watts: f64,
     pub cpu_sensor_real: bool,
