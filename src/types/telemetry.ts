@@ -153,6 +153,9 @@ export type IdleBlockerKind =
   | 'ambiguous_workload'
   | 'unsaved_work'
   | 'capability'
+  | 'windows_update'
+  | 'windows_update_unavailable'
+  | 'system_power_hold'
   | 'manual_cancel';
 
 export interface StageProfileConfig {

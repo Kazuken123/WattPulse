@@ -259,6 +259,14 @@ struct MitigatedInfo {
     name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateInstallationCheck {
+    Checking,
+    Clear,
+    Busy,
+    Unavailable,
+}
+
 pub trait SystemController: Send + Sync {
     fn set_power_plan(&self, plan: &str) -> bool;
     fn set_refresh_rate(&self, hz: u32) -> Option<u32>;
@@ -268,6 +276,13 @@ pub trait SystemController: Send + Sync {
     fn trigger_sleep(&self) -> bool;
     fn trigger_shutdown_nonforced(&self) -> bool;
     fn can_dispatch_idle_power(&self, _raw: &RawSensorTick) -> bool { true }
+    fn poll_update_installation(&self) -> UpdateInstallationCheck {
+        UpdateInstallationCheck::Clear
+    }
+    fn revoke_update_check(&self) {}
+    fn has_system_power_hold(&self) -> bool {
+        self.system_keep_awake_active()
+    }
     fn set_display_keep_awake(&self, _required: bool) {}
     fn update_system_keep_awake(&self, _deadline: Option<std::time::Instant>) -> bool { false }
     fn system_keep_awake_active(&self) -> bool { false }
@@ -289,6 +304,8 @@ pub struct WindowsSystemController {
     system_request: std::sync::Arc<crate::system_power_request::SystemPowerRequest>,
     #[cfg(windows)]
     orca_power: std::sync::Mutex<Option<crate::orca_power::OrcaPower>>,
+    #[cfg(windows)]
+    update_probe: crate::windows_update::WindowsUpdateProbe,
 }
 
 impl SystemController for WindowsSystemController {
@@ -312,6 +329,18 @@ impl SystemController for WindowsSystemController {
     }
     fn trigger_shutdown_nonforced(&self) -> bool {
         crate::sensors::ctl_shutdown_nonforced()
+    }
+    #[cfg(windows)]
+    fn poll_update_installation(&self) -> UpdateInstallationCheck {
+        self.update_probe.poll(self.compute_power_epoch())
+    }
+    #[cfg(windows)]
+    fn revoke_update_check(&self) {
+        self.update_probe.revoke();
+    }
+    #[cfg(windows)]
+    fn has_system_power_hold(&self) -> bool {
+        self.system_request.active() || self.system_request.orca_active()
     }
     fn can_dispatch_idle_power(&self, raw: &RawSensorTick) -> bool {
         let age_ms = Local::now().timestamp_millis().saturating_sub(raw.ts);
@@ -944,6 +973,7 @@ impl PowerAutomationEngine {
     }
 
     pub fn cancel_power_countdown(&mut self) -> bool {
+        self.ctl.revoke_update_check();
         let cancelled = self.idle_engine.cancel_countdown();
         if cancelled {
             self.add_log(
@@ -955,6 +985,7 @@ impl PowerAutomationEngine {
     }
 
     pub fn snooze_power_countdown(&mut self, minutes: u32) -> bool {
+        self.ctl.revoke_update_check();
         let mins = minutes.clamp(1, 120);
         let snoozed = self.idle_engine.snooze_countdown(mins);
         if snoozed {
@@ -1010,6 +1041,7 @@ impl PowerAutomationEngine {
     }
 
     pub fn release_keep_awake_on_exit(&mut self) {
+        self.ctl.revoke_update_check();
         self.ctl.configure_orca_power(false);
         self.release_system_keep_awake();
         self.ctl.set_display_keep_awake(false);
@@ -1422,7 +1454,9 @@ impl PowerAutomationEngine {
             self.add_log("display", msg);
         }
         let mut transition_interrupted = false;
-        let mut dispatching_system_power = false;
+        let system_keep_awake_active = self.sync_system_keep_awake(raw, &pa.idle_policy);
+        let mut waiting_for_update_check = false;
+        let mut system_blocker = None;
         for action in idle_out.actions {
             if matches!(action, IdleAction::TriggerMonitorOff | IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced)
                 && (pa.idle_policy.dry_run || !self.ctl.can_dispatch_idle_power(raw))
@@ -1435,15 +1469,59 @@ impl PowerAutomationEngine {
                 IdleAction::TriggerMonitorOff => {
                     transition_interrupted = !self.trigger_monitor_off();
                 }
-                IdleAction::TriggerSleep => {
-                    self.release_system_keep_awake();
-                    dispatching_system_power = true;
-                    transition_interrupted = !self.ctl.trigger_sleep();
-                }
-                IdleAction::TriggerShutdownNonForced => {
-                    self.release_system_keep_awake();
-                    dispatching_system_power = true;
-                    transition_interrupted = !self.ctl.trigger_shutdown_nonforced();
+                action @ (IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced) => {
+                    if system_keep_awake_active || self.ctl.has_system_power_hold() {
+                        system_blocker = Some((
+                            "system_power_hold",
+                            "Đang giữ máy hoạt động cho tác vụ nền",
+                        ));
+                        transition_interrupted = true;
+                        break;
+                    }
+
+                    match self.ctl.poll_update_installation() {
+                        UpdateInstallationCheck::Checking => {
+                            self.idle_engine.wait_for_system_power_check();
+                            waiting_for_update_check = true;
+                            break;
+                        }
+                        UpdateInstallationCheck::Busy => {
+                            system_blocker = Some((
+                                "windows_update",
+                                "Windows Update đang cài đặt hoặc gỡ bản cập nhật",
+                            ));
+                        }
+                        UpdateInstallationCheck::Unavailable => {
+                            system_blocker = Some((
+                                "windows_update_unavailable",
+                                "Chưa xác nhận được trạng thái cài đặt của Windows Update",
+                            ));
+                        }
+                        UpdateInstallationCheck::Clear => {}
+                    }
+
+                    if system_blocker.is_some() || !self.ctl.can_dispatch_idle_power(raw) {
+                        transition_interrupted = true;
+                        break;
+                    }
+                    if self.ctl.has_system_power_hold() {
+                        system_blocker = Some((
+                            "system_power_hold",
+                            "Đang giữ máy hoạt động cho tác vụ nền",
+                        ));
+                        transition_interrupted = true;
+                        break;
+                    }
+
+                    let (requested, log) = if action == IdleAction::TriggerSleep {
+                        (self.ctl.trigger_sleep(), "Đã gửi yêu cầu Ngủ tự động")
+                    } else {
+                        (self.ctl.trigger_shutdown_nonforced(), "Đã gửi yêu cầu Tắt máy tự động")
+                    };
+                    transition_interrupted = !requested;
+                    if requested {
+                        self.add_log("display", log.into());
+                    }
                 }
                 IdleAction::NotifyCountdown {
                     action: cd_act,
@@ -1457,15 +1535,34 @@ impl PowerAutomationEngine {
                 }
             }
         }
+        if !waiting_for_update_check {
+            self.ctl.revoke_update_check();
+        }
         let mut idle_status = if transition_interrupted {
             self.idle_engine.abort_power_transition(now_ms);
-            self.add_log("display", "Đã đặt lại bộ đếm vì không thể xác nhận hành động nguồn".into());
-            self.idle_engine.diagnostic_snapshot(raw, pa, now_ms)
+            let reason = system_blocker.map_or(
+                "Không thể xác nhận hành động nguồn",
+                |(_, reason)| reason,
+            );
+            self.add_log("display", format!("Đã đặt lại bộ đếm. {reason}"));
+            let mut status = self.idle_engine.diagnostic_snapshot(raw, pa, now_ms);
+            if let Some((kind, reason)) = system_blocker {
+                status.system_blockers.push(crate::types::IdleBlockerItem {
+                    kind: kind.into(),
+                    app_key: None,
+                    label_vi: reason.into(),
+                    detail_vi: "Đã hoãn hành động nguồn tự động".into(),
+                });
+            }
+            status
+        } else if waiting_for_update_check {
+            let mut status = self.idle_engine.diagnostic_snapshot(raw, pa, now_ms);
+            status.status_headline_vi = "Đang kiểm tra trạng thái cài đặt của Windows Update".into();
+            status
         } else {
             idle_out.status
         };
-        idle_status.system_keep_awake_active = !dispatching_system_power
-            && self.sync_system_keep_awake(raw, &pa.idle_policy);
+        idle_status.system_keep_awake_active = system_keep_awake_active;
         idle_status.orca_power_status = self.ctl.orca_power_status();
         self.monitor_turned_off_for_idle = !transition_interrupted && idle_out.is_monitor_off_for_idle;
         self.ctl.sync_notifications(
@@ -2295,6 +2392,8 @@ mod tests {
     struct RecordingStubController {
         events: Arc<Mutex<Vec<String>>>,
         system_active: std::sync::atomic::AtomicBool,
+        update_check: Arc<Mutex<UpdateInstallationCheck>>,
+        update_checks: Arc<std::sync::atomic::AtomicUsize>,
         power_epoch: Arc<std::sync::atomic::AtomicU64>,
     }
 
@@ -2305,6 +2404,8 @@ mod tests {
                 Self {
                     events: events.clone(),
                     system_active: Default::default(),
+                    update_check: Arc::new(Mutex::new(UpdateInstallationCheck::Clear)),
+                    update_checks: Default::default(),
                     power_epoch: Default::default(),
                 },
                 events,
@@ -2349,6 +2450,11 @@ mod tests {
                 .unwrap()
                 .push("shutdown_nonforced".into());
             true
+        }
+        fn poll_update_installation(&self) -> UpdateInstallationCheck {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.update_checks.fetch_add(1, Relaxed);
+            *self.update_check.lock().unwrap()
         }
         fn set_display_keep_awake(&self, required: bool) {
             self.events
@@ -2434,7 +2540,7 @@ mod tests {
     }
 
     #[test]
-    fn intentional_system_power_actions_release_the_system_request_before_dispatch() {
+    fn active_compute_hold_blocks_automatic_system_power_but_allows_monitor_off() {
         for action in ["sleep", "shutdown_nonforced"] {
             let (ctl, events) = RecordingStubController::new();
             let mut engine = PowerAutomationEngine::new(Box::new(ctl));
@@ -2466,14 +2572,141 @@ mod tests {
                 let status = engine.process_tick(&raw, &base_snap(), &settings, &HashMap::new(), &mut baseline)
                     .automation.idle_status.unwrap();
                 let events = events.lock().unwrap();
-                if events.last().is_some_and(|event| event == action) {
-                    assert!(events.iter().any(|event| event == "system_request:true"));
-                    assert_eq!(events[events.len() - 2], "system_request:false");
-                    assert!(!status.system_keep_awake_active);
-                    break;
+                assert!(!events.iter().any(|event| event == action));
+                if elapsed >= 4 {
+                    assert!(status.system_keep_awake_active);
                 }
             }
-            assert_eq!(events.lock().unwrap().last().map(String::as_str), Some(action));
+            let events = events.lock().unwrap();
+            assert!(events.iter().any(|event| event == "monitor_off"));
+            assert!(events.iter().any(|event| event == "system_request:true"));
+        }
+    }
+
+    #[test]
+    fn update_preflight_runs_at_the_final_boundary_and_preserves_monitor_off() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use UpdateInstallationCheck::*;
+
+        for (sleep, outcome, cancel) in [
+            (true, Busy, false),
+            (false, Busy, false),
+            (false, Unavailable, false),
+            (false, Clear, true),
+            (false, Clear, false),
+        ] {
+            let (ctl, events) = RecordingStubController::new();
+            let check_count = ctl.update_checks.clone();
+            let check_status = ctl.update_check.clone();
+            let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+            let mut settings = AppSettings::default();
+            let policy = &mut settings.power_automation.idle_policy;
+            policy.use_custom_policy = true;
+            policy.profiles.default = StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 1,
+                sleep_enabled: sleep,
+                sleep_after_min: 1,
+                shutdown_enabled: !sleep,
+                shutdown_after_min: 2,
+            };
+            let action = if sleep { "sleep" } else { "shutdown_nonforced" };
+            let due = if sleep { 64 } else { 124 };
+            let mut baseline = BaselineProfileState::default();
+            let mut tick = |engine: &mut PowerAutomationEngine, elapsed: i64| {
+                engine.process_tick(
+                    &RawSensorTick {
+                        ts: 1_700_000_000_000 + elapsed * 1_000,
+                        idle_sec: 60.0 + elapsed as f64,
+                        display_off_confirmed: elapsed >= 2,
+                        ..Default::default()
+                    },
+                    &base_snap(),
+                    &settings,
+                    &HashMap::new(),
+                    &mut baseline,
+                ).automation.idle_status.unwrap()
+            };
+
+            for elapsed in (0..due).step_by(2) {
+                tick(&mut engine, elapsed);
+            }
+            assert_eq!(check_count.load(Relaxed), 0);
+            assert!(events.lock().unwrap().iter().any(|event| event == "monitor_off"));
+            assert!(!events.lock().unwrap().iter().any(|event| event == action));
+
+            *check_status.lock().unwrap() = Checking;
+            let waiting = tick(&mut engine, due);
+            assert_eq!(check_count.load(Relaxed), 1);
+            assert!(waiting.pending_countdown.unwrap().can_cancel);
+            assert!(!events.lock().unwrap().iter().any(|event| event == action));
+
+            if cancel {
+                assert!(engine.cancel_power_countdown());
+            }
+            *check_status.lock().unwrap() = outcome;
+            let resolved = tick(&mut engine, due + 2);
+            assert_eq!(check_count.load(Relaxed), if cancel { 1 } else { 2 });
+            assert_eq!(
+                events.lock().unwrap().iter().filter(|event| *event == action).count(),
+                usize::from(outcome == Clear && !cancel),
+            );
+            let blocker_kind = match outcome {
+                Busy => Some("windows_update"),
+                Unavailable => Some("windows_update_unavailable"),
+                _ => None,
+            };
+            if let Some(kind) = blocker_kind {
+                assert!(resolved.system_blockers.iter().any(|blocker| blocker.kind == kind));
+                assert!(resolved.pending_countdown.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn sleep_capability_and_telemetry_gaps_cannot_authorize_shutdown() {
+        for (clock_gap, resume_idle) in [(90_000, 220.0), (-60_000, 220.0), (5_000, 0.0)] {
+            let (ctl, events) = RecordingStubController::new();
+            let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+            let mut settings = AppSettings::default();
+            let policy = &mut settings.power_automation.idle_policy;
+            policy.use_custom_policy = true;
+            policy.profiles.default = StageProfileConfig {
+                monitor_off_enabled: false,
+                monitor_off_min: 1,
+                sleep_enabled: true,
+                sleep_after_min: 1,
+                shutdown_enabled: true,
+                shutdown_after_min: 1,
+            };
+            let mut baseline = BaselineProfileState::default();
+            let mut tick = |offset: i64, idle_sec| {
+                engine.process_tick(
+                    &RawSensorTick {
+                        ts: 1_700_000_000_000 + offset,
+                        idle_sec,
+                        sleep_to_shutdown_capability: Some(SleepToShutdownCapability {
+                            supported: true,
+                            code: "supported_s3_rtc".into(),
+                            reason_vi: "Hỗ trợ S3".into(),
+                        }),
+                        ..Default::default()
+                    },
+                    &base_snap(),
+                    &settings,
+                    &HashMap::new(),
+                    &mut baseline,
+                ).automation.idle_status.unwrap()
+            };
+            for offset in (0..=62_000).step_by(2_000) {
+                tick(offset, 60.0 + offset as f64 / 1_000.0);
+            }
+            assert!(events.lock().unwrap().iter().any(|event| event == "sleep"));
+            let status = tick(62_000 + clock_gap, resume_idle);
+            assert_ne!(status.next_action.as_deref(), Some("shutdown"));
+            assert!(!events.lock().unwrap().iter().any(|event| {
+                event == "shutdown_nonforced" || event.starts_with("countdown_toast:shutdown:")
+            }));
         }
     }
 

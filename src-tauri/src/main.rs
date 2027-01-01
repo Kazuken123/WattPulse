@@ -13,6 +13,8 @@ mod orca_power;
 #[cfg(windows)]
 mod windows_idle_timers;
 #[cfg(windows)]
+mod windows_update;
+#[cfg(windows)]
 mod system_power_request;
 mod media_activity;
 mod savings;
