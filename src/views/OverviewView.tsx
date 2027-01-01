@@ -53,6 +53,7 @@ import {
 } from '../components/AppUsageList';
 import { LiveRunningAppsCard } from '../components/LiveRunningAppsCard';
 import { DailyHistoryCard } from '../components/DailyHistoryCard';
+import { HourActivityDetail } from '../components/HourActivityDetail';
 import { DayCalendarPicker } from '../components/DayCalendarPicker';
 import { ForecastCard } from '../components/ForecastCard';
 import { SavingsComparisonCard } from '../components/SavingsComparisonCard';
@@ -101,6 +102,7 @@ export function OverviewView({
   const [appSort, setAppSort] = useState<AppSortMode>('power');
   const [appScope, setAppScope] = useState<OverviewAppScope>('today');
   const [drilledDate, setDrilledDate] = useState<string | null>(null);
+  const [selectedHour, setSelectedHour] = useState<{ date: string; hour: number } | null>(null);
   const [dayPickerOpen, setDayPickerOpen] = useState(false);
   const [syncMenuOpen, setSyncMenuOpen] = useState(false);
   const [syncingMode, setSyncingMode] = useState<'quick' | 'srum' | null>(null);
@@ -108,6 +110,7 @@ export function OverviewView({
 
   const syncTriggerRef = useRef<HTMLButtonElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const hourPickerRef = useRef<HTMLSelectElement>(null);
 
   useEffect(() => {
     if (!syncNotice) return;
@@ -136,8 +139,9 @@ export function OverviewView({
     }
   };
 
-  const todayKey = formatLocalDateKey(new Date());
-  const curHour = new Date().getHours();
+  const now = new Date();
+  const todayKey = formatLocalDateKey(now);
+  const curHour = now.getHours();
   const billingCycle = useMemo(
     () => getCurrentBillingCycle(new Date(), settings.billingStartDay),
     [todayKey, settings.billingStartDay]
@@ -148,6 +152,16 @@ export function OverviewView({
   }, [history.days, todayKey]);
 
   const isViewingPastDay = drilledDate !== null && drilledDate !== todayKey;
+  const showHourPicker = !isViewingPastDay && timeframe === 'today';
+  const activeHour = showHourPicker && selectedHour?.date === todayKey ? selectedHour.hour : null;
+  const closeHourDetail = useCallback(() => {
+    setSelectedHour(null);
+    hourPickerRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    setSelectedHour((selection) => selection?.date === todayKey ? selection : null);
+  }, [todayKey]);
   const drilledRecord: DayRecord | undefined = useMemo(() => {
     if (!isViewingPastDay || !drilledDate) return undefined;
     return history.days.find((d) => d.date === drilledDate);
@@ -160,6 +174,7 @@ export function OverviewView({
   const handleSelectDailyDate = useCallback(
     (dateKey: string) => {
       setDayPickerOpen(false);
+      setSelectedHour(null);
       if (dateKey === todayKey) {
         setDrilledDate(null);
         setTimeframe('today');
@@ -177,16 +192,19 @@ export function OverviewView({
     headingRef.current?.closest('main')?.scrollTo(0, 0);
   }, [handleSelectDailyDate]);
   const showChartDay = useCallback((bar: ChartBarDatum) => {
-    if ((timeframe === 'daily' || timeframe === 'month') && bar.clickable) {
+    if (timeframe === 'today' && !isViewingPastDay && bar.clickable && /^h-\d+$/.test(bar.key)) {
+      setSelectedHour({ date: todayKey, hour: Number(bar.key.slice(2)) });
+    } else if ((timeframe === 'daily' || timeframe === 'month') && bar.clickable) {
       handleSelectDailyDate(bar.key);
     }
-  }, [timeframe, handleSelectDailyDate]);
+  }, [timeframe, isViewingPastDay, todayKey, handleSelectDailyDate]);
 
   const activeDayKeyForStepper = isViewingPastDay && drilledDate ? drilledDate : todayKey;
 
   const handleStepDay = useCallback(
     (delta: -1 | 1) => {
       setDayPickerOpen(false);
+      setSelectedHour(null);
       const next = shiftDateKey(activeDayKeyForStepper, delta);
       if (next >= todayKey) {
         setDrilledDate(null);
@@ -344,7 +362,7 @@ export function OverviewView({
             categoryKwh: cKwh,
             categoryCostVnd: catToCost(cKwh),
             isCurrent: isCur,
-            clickable: false,
+            clickable: !isViewingPastDay && timeframe === 'today',
           });
         }
 
@@ -1172,6 +1190,7 @@ export function OverviewView({
             onChange={(val) => {
               setDayPickerOpen(false);
               setDrilledDate(null);
+              setSelectedHour(null);
               setTimeframe(val);
             }}
             options={[
@@ -1257,8 +1276,9 @@ export function OverviewView({
               viewKey={`${timeframe}-${drilledDate ?? 'root'}`}
               averageValue={avgLineValue}
               unitKind={unitKind}
-              selectedBarKey={drilledDate}
+              selectedBarKey={activeHour === null ? drilledDate : `h-${activeHour}`}
               onBarClick={showChartDay}
+              onEscape={activeHour === null ? undefined : () => setSelectedHour(null)}
             />
         ) : (
           <div className="h-48 rounded-lg bg-[var(--bg-subtle)] flex flex-col items-center justify-center gap-3 text-sm text-[var(--text-secondary)]">
@@ -1276,6 +1296,23 @@ export function OverviewView({
               </Button>
             )}
           </div>
+        )}
+        {activeHour !== null && (
+          <HourActivityDetail key={`${todayKey}-${activeHour}`} dateKey={todayKey} hour={activeHour}
+            currentMinute={activeHour === curHour ? now.getMinutes() : null}
+            minutes={history.recentMinutes} onClose={closeHourDetail} />
+        )}
+        {showHourPicker && (
+          <label className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+            Chọn giờ để xem chi tiết
+            <select ref={hourPickerRef} value={activeHour ?? ''}
+              onChange={(event) => { if (event.target.value !== '') setSelectedHour({ date: todayKey, hour: Number(event.target.value) }); }}
+              onKeyDown={(event) => { if (event.key === 'Escape') setSelectedHour(null); }}
+              className="min-h-10 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 text-sm text-[var(--text-primary)]">
+              <option value="" disabled>Chọn giờ</option>
+              {chartData.slice(0, curHour + 1).map((bar, hour) => <option key={bar.key} value={hour}>{bar.fullTitle}</option>)}
+            </select>
+          </label>
         )}
         {hasReadings && (
           <>

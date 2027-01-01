@@ -457,21 +457,39 @@ fn build_hud_render_data(
 // - Disables unused browser background services (extensions, sync, component updater, SmartScreen, pings).
 const LEAN_WEBVIEW2_ARGS: &str = "--disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --disable-extensions --disable-sync --disable-background-networking --disable-component-update --disable-features=msSmartScreenProtection,BackForwardCache,MediaRouter,OptimizationHints,Translate --no-pings";
 const HISTORY_EMIT_INTERVAL_SECS: u64 = 20;
+static DASHBOARD_REQUEST_PENDING: AtomicBool = AtomicBool::new(false);
+static DASHBOARD_WEBVIEW_LIFECYCLE: Mutex<()> = Mutex::new(());
 
-/// Opens (or focuses) the React WebView2 Dashboard ON DEMAND!
-/// Uses lean, stable WebView2 args, and when user closes to tray,
-/// destroys WebView2 and cleans up any lingering WattPulse-owned WebView2 child processes
-/// so background RAM drops right back to ~35 MB with 0 WebView2 processes!
 fn open_or_focus_dashboard(app: &AppHandle) {
+    // A cold WebView2 build waits for the browser process. Return to the native HUD
+    // message pump immediately and coalesce repeated open requests while it starts.
+    if DASHBOARD_REQUEST_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    if let Err(error) = thread::Builder::new().name("dashboard-open".into()).spawn(move || {
+        open_or_focus_dashboard_blocking(&app);
+        DASHBOARD_REQUEST_PENDING.store(false, Ordering::Release);
+    }) {
+        DASHBOARD_REQUEST_PENDING.store(false, Ordering::Release);
+        eprintln!("Cannot schedule WattPulse dashboard: {error}");
+    }
+}
+
+fn open_or_focus_dashboard_blocking(app: &AppHandle) {
+    // Keep a delayed close cleanup from terminating children of a concurrent reopen.
+    let Ok(_lifecycle) = DASHBOARD_WEBVIEW_LIFECYCLE.lock() else {
+        return;
+    };
+    let state = app.try_state::<SharedState>();
+    if state.as_ref().is_some_and(|st| st.quitting.load(Ordering::Relaxed)) {
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         return;
-    }
-
-    if let Some(st) = app.try_state::<SharedState>() {
-        st.dashboard_open.store(true, Ordering::Relaxed);
     }
 
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -487,33 +505,44 @@ fn open_or_focus_dashboard(app: &AppHandle) {
         builder = builder.additional_browser_args(LEAN_WEBVIEW2_ARGS);
     }
 
-    if let Ok(win) = builder.build() {
-        let app_clone = app.clone();
-        win.on_window_event(move |ev| {
-            if let WindowEvent::Destroyed = ev {
-                let dash_flag = app_clone
-                    .try_state::<SharedState>()
-                    .map(|st| {
-                        st.dashboard_open.store(false, Ordering::Relaxed);
-                        if let Ok(mut c) = st.core.lock() {
-                            c.store.clear_sent_icon_keys();
-                        }
-                        st.dashboard_open.clone()
-                    });
-                sensors::trim_working_set();
-                // After a brief grace window for WebView2 graceful shutdown, reap any lingering
-                // msedgewebview2.exe strictly belonging to WattPulse's own PID tree.
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(1600));
-                    let still_closed = dash_flag
-                        .map(|f| !f.load(Ordering::Relaxed))
-                        .unwrap_or(true);
-                    if still_closed {
-                        sensors::cleanup_own_webview2_children();
+    let win = match builder.build() {
+        Ok(win) => win,
+        Err(error) => {
+            eprintln!("Cannot open WattPulse dashboard: {error}");
+            return;
+        }
+    };
+    let app_clone = app.clone();
+    win.on_window_event(move |ev| {
+        if let WindowEvent::Destroyed = ev {
+            let dash_flag = app_clone
+                .try_state::<SharedState>()
+                .map(|st| {
+                    st.dashboard_open.store(false, Ordering::Relaxed);
+                    if let Ok(mut c) = st.core.lock() {
+                        c.store.clear_sent_icon_keys();
                     }
+                    st.dashboard_open.clone()
                 });
-            }
-        });
+            sensors::trim_working_set();
+            // After graceful shutdown has had time to finish, reap only WebView2 children
+            // belonging to this WattPulse process.
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1600));
+                let Ok(_lifecycle) = DASHBOARD_WEBVIEW_LIFECYCLE.lock() else {
+                    return;
+                };
+                let still_closed = dash_flag
+                    .map(|f| !f.load(Ordering::Relaxed))
+                    .unwrap_or(true);
+                if still_closed {
+                    sensors::cleanup_own_webview2_children();
+                }
+            });
+        }
+    });
+    if let Some(st) = state {
+        st.dashboard_open.store(true, Ordering::Relaxed);
     }
 }
 
