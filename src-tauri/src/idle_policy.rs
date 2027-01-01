@@ -1385,6 +1385,7 @@ impl IdlePolicyEngine {
                     system_blockers: safety.system_blockers,
                     pending_countdown: None,
                     sleep_to_shutdown_capability: cap,
+                    sleep_shutdown_timer: None,
                     status_headline_vi: "Tự động nghỉ màn hình / nguồn đang tắt".into(),
                     observed_media_apps: raw.media_activity.clone(),
                     dry_run_active: policy.dry_run,
@@ -1762,6 +1763,7 @@ impl IdlePolicyEngine {
                 system_blockers: safety.system_blockers,
                 pending_countdown,
                 sleep_to_shutdown_capability: cap,
+                sleep_shutdown_timer: None,
                 status_headline_vi: headline,
                 observed_media_apps: raw.media_activity.clone(),
                 dry_run_active: policy.dry_run,
@@ -1880,6 +1882,7 @@ impl IdlePolicyEngine {
             system_blockers: safety.system_blockers,
             pending_countdown,
             sleep_to_shutdown_capability: cap,
+            sleep_shutdown_timer: None,
             status_headline_vi: headline,
             observed_media_apps: if raw.media_activity.is_empty() {
                 self.last_observed_media.clone()

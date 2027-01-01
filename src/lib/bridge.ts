@@ -83,6 +83,7 @@ export function createTauriBridge(): WattPulseBridge {
         label: opts.label ?? null,
       }),
     cancelPowerCountdown: () => invoke<{ ok: boolean }>('cancel_power_countdown'),
+    cancelSleepShutdownTimer: () => invoke<{ ok: boolean }>('cancel_sleep_shutdown_timer'),
     snoozePowerCountdown: (minutes) =>
       invoke<{ ok: boolean }>('snooze_power_countdown', { minutes: minutes ?? 15 }),
     runIdleRuleDiagnostic: () =>

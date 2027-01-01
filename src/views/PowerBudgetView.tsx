@@ -122,6 +122,38 @@ function timeRemaining(seconds: number) {
     : formatCountdownMmSs(seconds);
 }
 
+function SleepShutdownTimer({ timer }: { timer: NonNullable<IdleAutomationLiveStatus['sleepShutdownTimer']> }) {
+  const [pending, setPending] = useState(false);
+  const [failure, setFailure] = useState('');
+  const cancel = async () => {
+    setPending(true);
+    setFailure('');
+    try {
+      const result = await window.wattpulse?.cancelSleepShutdownTimer?.();
+      if (!result?.ok) setFailure('WattPulse chưa xác nhận đã hủy hẹn giờ.');
+    } catch {
+      setFailure('Không gửi được yêu cầu hủy hẹn giờ. Hãy thao tác chuột hoặc bàn phím.');
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div className="col-span-full flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+      <div>
+        <p role={timer.state === 'error' ? 'alert' : 'status'}>{timer.messageVi}</p>
+        {timer.remainingSec != null && <p role="timer" aria-live="off" className={noteClass}>
+          Còn <strong className="font-mono-num">{timer.remainingSec}</strong> giây
+        </p>}
+        {timer.state === 'armed' && timer.deadlineTs != null && <p className={noteClass}>
+          Hẹn đánh thức lúc {new Date(timer.deadlineTs).toLocaleString('vi-VN')}
+        </p>}
+        {failure && timer.canCancel && <p role="alert" className={errorClass}>{failure}</p>}
+      </div>
+      {timer.canCancel && <Button variant="primary" loading={pending} disabled={pending} onClick={cancel}>Hủy hẹn giờ</Button>}
+    </div>
+  );
+}
+
 function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => void }) {
   const pending = live?.pendingCountdown;
   const action = pending?.action;
@@ -228,6 +260,7 @@ function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => 
             loading={busy === 'snooze'} onClick={() => respond('snooze')}>Hoãn 15 phút</Button>
         </div>
       ) : <Button variant="ghost" leadingIcon="sliders" onClick={onInspect}>Xem quy tắc</Button>}
+      {live?.sleepShutdownTimer && <SleepShutdownTimer timer={live.sleepShutdownTimer} />}
     </div>
   );
 }
@@ -435,6 +468,9 @@ function StageTimeline({ config, supported, invalid }: {
         {blocked && <span className={stageWarningClass}>Ngủ → Tắt máy bị chặn</span>}
       </div>
       {invalid && <p className={noteClass}>Bản nháp có lỗi. Đang hiển thị cấu hình đã lưu.</p>}
+      {config.sleepEnabled && config.shutdownEnabled && supported && (
+        <p className={noteClass}>Mốc Tắt máy là giờ hẹn đánh thức. Sau khi xác nhận lần thức, WattPulse chờ 120 giây và kiểm tra an toàn trước khi yêu cầu tắt máy.</p>
+      )}
       <p className="sr-only">{skipSleep && 'Bỏ qua bước Ngủ. '}{timeline.relativeSummaryVi}</p>
       <ol aria-hidden="true" className="flex flex-wrap items-center gap-2 text-[12px]">
         <li className={nodeClass}>

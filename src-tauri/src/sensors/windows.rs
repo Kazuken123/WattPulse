@@ -105,6 +105,23 @@ pub struct XInputSnapshot {
     pub thumb_ry: i16,
 }
 
+pub fn read_xinput(index: u32) -> Option<XInputSnapshot> {
+    let mut state = XINPUT_STATE::default();
+    if unsafe { XInputGetState(index, &mut state) } != 0 {
+        return None;
+    }
+    let pad = state.Gamepad;
+    Some(XInputSnapshot {
+        buttons: pad.wButtons.0,
+        left_trigger: pad.bLeftTrigger,
+        right_trigger: pad.bRightTrigger,
+        thumb_lx: pad.sThumbLX,
+        thumb_ly: pad.sThumbLY,
+        thumb_rx: pad.sThumbRX,
+        thumb_ry: pad.sThumbRY,
+    })
+}
+
 /// Evaluates whether a controller state change represents real human input vs resting stick/trigger jitter.
 /// Returns `false` on first sighting (`prev == None`) so connecting/polling a resting gamepad never fakes activity.
 pub fn is_meaningful_xinput_change(prev: Option<&XInputSnapshot>, cur: &XInputSnapshot) -> bool {
@@ -2864,7 +2881,6 @@ pub struct TelemetryCollector {
     last_xinput_active: Instant,
     media_monitor: crate::media_activity::MediaActivityMonitor,
     display_watcher: crate::media_activity::DisplayStateWatcher,
-    sleep_to_shutdown_cap: crate::types::SleepToShutdownCapability,
 }
 
 impl TelemetryCollector {
@@ -2899,11 +2915,6 @@ impl TelemetryCollector {
         let monitors = detect_monitors();
         let cached_peripherals = scan_peripherals(true, false);
         let display_watcher = crate::media_activity::DisplayStateWatcher::new();
-        let sleep_to_shutdown_cap = if display_watcher.can_confirm_display_off() {
-            crate::media_activity::probe_sleep_to_shutdown_capability()
-        } else {
-            crate::media_activity::unavailable_display_confirmation()
-        };
 
         let dxgi_gpu = detect_primary_dxgi_gpu();
         let nvml = NvmlReader::new_for_dxgi(&dxgi_gpu);
@@ -2932,7 +2943,6 @@ impl TelemetryCollector {
             last_xinput_active: Instant::now() - std::time::Duration::from_secs(86_400),
             media_monitor: crate::media_activity::MediaActivityMonitor::new(),
             display_watcher,
-            sleep_to_shutdown_cap,
         }
     }
 
@@ -2948,34 +2958,15 @@ impl TelemetryCollector {
 
         // Check XInput controllers with analog deadzone filtering so resting stick drift never resets idle
         let mut xinput_now = false;
-        unsafe {
-            for i in 0..4u32 {
-                let mut st: XINPUT_STATE = zeroed();
-                if XInputGetState(i, &mut st) == 0 {
-                    let gp = &st.Gamepad;
-                    let cur_snap = XInputSnapshot {
-                        buttons: gp.wButtons.0,
-                        left_trigger: gp.bLeftTrigger,
-                        right_trigger: gp.bRightTrigger,
-                        thumb_lx: gp.sThumbLX,
-                        thumb_ly: gp.sThumbLY,
-                        thumb_rx: gp.sThumbRX,
-                        thumb_ry: gp.sThumbRY,
-                    };
-                    if is_meaningful_xinput_change(
-                        self.prev_xinput_states[i as usize].as_ref(),
-                        &cur_snap,
-                    ) {
-                        self.last_xinput_active = Instant::now();
-                    }
-                    self.prev_xinput_states[i as usize] = Some(cur_snap);
-                    if self.last_xinput_active.elapsed().as_secs() < 60 {
-                        xinput_now = true;
-                    }
-                } else {
-                    self.prev_xinput_states[i as usize] = None;
+        for (i, previous) in self.prev_xinput_states.iter_mut().enumerate() {
+            let current = read_xinput(i as u32);
+            if let Some(current) = &current {
+                if is_meaningful_xinput_change(previous.as_ref(), current) {
+                    self.last_xinput_active = Instant::now();
                 }
+                xinput_now |= self.last_xinput_active.elapsed().as_secs() < 60;
             }
+            *previous = current;
         }
         let raw_idle_sec = read_idle_sec();
         let idle_sec = raw_idle_sec.min(self.last_xinput_active.elapsed().as_secs_f64());
@@ -3308,7 +3299,11 @@ impl TelemetryCollector {
             presentation_mode_active,
             media_activity,
             compute_processes,
-            sleep_to_shutdown_capability: Some(self.sleep_to_shutdown_cap.clone()),
+            sleep_to_shutdown_capability: Some(if self.display_watcher.can_confirm_display_off() {
+                crate::media_activity::probe_sleep_to_shutdown_capability()
+            } else {
+                crate::media_activity::unavailable_display_confirmation()
+            }),
             components,
             apps,
         }

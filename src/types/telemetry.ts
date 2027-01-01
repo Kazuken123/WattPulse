@@ -289,6 +289,13 @@ export interface IdleAutomationLiveStatus {
   systemBlockers: IdleBlockerItem[];
   pendingCountdown: PendingPowerCountdown | null;
   sleepToShutdownCapability: SleepToShutdownCapability;
+  sleepShutdownTimer?: {
+    state: 'armed' | 'verifying' | 'grace' | 'checking' | 'cancelled' | 'error' | 'requested';
+    messageVi: string;
+    canCancel: boolean;
+    deadlineTs: number | null;
+    remainingSec: number | null;
+  };
   statusHeadlineVi: string;
   observedMediaApps: AppMediaActivitySample[];
   dryRunActive: boolean;
@@ -778,6 +785,7 @@ export interface WattPulseBridge {
     label?: string | null;
   }) => Promise<AppSettings>;
   cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
+  cancelSleepShutdownTimer?: () => Promise<{ ok: boolean }>;
   snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;
   runIdleRuleDiagnostic?: () => Promise<IdleAutomationLiveStatus>;
   readWindowsIdleTimers?: () => Promise<WindowsIdleTimers | null>;

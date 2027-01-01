@@ -20,6 +20,8 @@ mod media_activity;
 mod savings;
 mod sensors;
 mod sleep;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod sleep_shutdown;
 mod smart_plug;
 mod srum;
 mod tariff;
@@ -106,6 +108,7 @@ impl AppCore {
         until_ms: Option<i64>,
         label: Option<String>,
     ) -> AppSettings {
+        self.automation.invalidate_sleep_timer_settings();
         apply_keep_awake_oneshot_mutation(
             &mut self.store.settings_mut().power_automation.idle_policy,
             now_ms, duration_min, until_ms, label,
@@ -128,7 +131,14 @@ impl AppCore {
         ok
     }
 
+    fn cancel_sleep_timer(&mut self, app: &AppHandle) -> bool {
+        let cancelled = self.automation.cancel_sleep_timer();
+        self.publish_idle_status(app, Local::now().timestamp_millis());
+        cancelled
+    }
+
     fn apply_user_power_mode(&mut self, mode: &str) -> (AppSettings, HudRenderData, Option<LiveSnapshot>) {
+        self.automation.invalidate_sleep_timer_settings();
         self.store.settings_mut().power_automation.active_mode = mode.to_string();
         self.store.save_settings();
         let settings_clone = self.store.settings().clone();
@@ -588,6 +598,12 @@ fn handle_protocol_args(app: &AppHandle, args: &[String]) {
                         core.respond_to_countdown(app, None);
                     }
                 }
+            } else if trimmed.eq_ignore_ascii_case("cancel-sleep-timer") {
+                if let Some(st) = app.try_state::<SharedState>() {
+                    if let Ok(mut core) = st.core.lock() {
+                        core.cancel_sleep_timer(app);
+                    }
+                }
             } else if trimmed.eq_ignore_ascii_case("snooze-power") {
                 if let Some(st) = app.try_state::<SharedState>() {
                     if let Ok(mut core) = st.core.lock() {
@@ -665,6 +681,7 @@ fn update_settings(
     let startup_changed = patch.get("launchAtStartup").is_some();
     let (saved, hud_data) = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+        core.automation.invalidate_sleep_timer_settings();
         let saved = merge_dashboard_settings(&mut core.store, patch);
         core.automation.configure_orca_power(&saved.power_automation.idle_policy);
         if !system_keep_awake::policy_enabled(&saved.power_automation.idle_policy) {
@@ -676,6 +693,7 @@ fn update_settings(
                 idle_status.system_keep_awake_active = false;
             }
         }
+        core.publish_idle_status(&app, Local::now().timestamp_millis());
         let hud_data = core.build_hud();
         let _ = app.emit("wattpulse:settings", &saved);
         (saved, hud_data)
@@ -792,6 +810,7 @@ fn toggle_protect_app(
     let saved = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         let low = app_key.to_lowercase();
+        core.automation.invalidate_sleep_timer_settings();
         let list = &mut core.store.settings_mut().power_automation.protected_app_keys;
         if let Some(pos) = list.iter().position(|k| k.eq_ignore_ascii_case(&low)) {
             list.remove(pos);
@@ -814,6 +833,7 @@ fn toggle_boost_app(
     let saved = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         let low = app_key.to_lowercase();
+        core.automation.invalidate_sleep_timer_settings();
         let list = &mut core.store.settings_mut().power_automation.custom_boost_app_keys;
         if let Some(pos) = list.iter().position(|k| k.eq_ignore_ascii_case(&low)) {
             list.remove(pos);
@@ -896,6 +916,12 @@ fn cancel_power_countdown(app: AppHandle, state: tauri::State<'_, SharedState>) 
 }
 
 #[tauri::command]
+fn cancel_sleep_shutdown_timer(app: AppHandle, state: tauri::State<'_, SharedState>) -> Result<OkResult, String> {
+    let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
+    Ok(OkResult { ok: core.cancel_sleep_timer(&app) })
+}
+
+#[tauri::command]
 fn snooze_power_countdown(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
@@ -961,6 +987,7 @@ async fn run_baseline_calibration(
             let orig = core.store.settings().power_automation.active_mode.clone();
             let comp = if orig == "freedom" { "eco".to_string() } else { orig.clone() };
             let settings_c = core.store.settings().clone();
+            core.automation.invalidate_sleep_timer_settings();
             core.automation.calibrating = true;
             core.automation.calibration_phase = 1;
             core.automation.calibration_step_label =
@@ -1780,6 +1807,10 @@ fn main() {
     let init_settings = store.settings().clone();
     sync_startup(init_settings.launch_at_startup);
 
+    let quitting = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let controller = WindowsSystemController::with_exit_signal(quitting.clone());
+    #[cfg(not(windows))]
     let controller = WindowsSystemController::default();
     #[cfg(windows)]
     let notices = controller.notices.clone();
@@ -1795,7 +1826,6 @@ fn main() {
         latest_smart_plug: None,
     }));
 
-    let quitting = Arc::new(AtomicBool::new(false));
     let dashboard_open = Arc::new(AtomicBool::new(false));
 
     let core_for_setup = core.clone();
@@ -2205,6 +2235,7 @@ fn main() {
 
                             let mut settings_emit = None;
                             if let Some(new_mode) = auto_out.auto_switched_mode {
+                                automation.invalidate_sleep_timer_settings();
                                 store.settings_mut().power_automation.active_mode = new_mode;
                                 store.save_settings();
                                 settings_emit = Some(store.settings().clone());
@@ -2398,6 +2429,7 @@ fn main() {
             trigger_monitor_off,
             set_keep_awake_oneshot,
             cancel_power_countdown,
+            cancel_sleep_shutdown_timer,
             snooze_power_countdown,
             run_idle_rule_diagnostic,
             read_windows_idle_timers,

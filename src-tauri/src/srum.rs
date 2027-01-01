@@ -708,7 +708,7 @@ fn build_backfill_days_from_events(
 }
 
 #[cfg(target_os = "windows")]
-fn extract_event_data_field(s: &str, field_name: &str) -> Option<String> {
+pub fn extract_event_data_field(s: &str, field_name: &str) -> Option<String> {
     for quote in ['\'', '"'] {
         let pat = format!("Name={quote}{field_name}{quote}");
         if let Some(idx) = s.find(&pat) {

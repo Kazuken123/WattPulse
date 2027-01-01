@@ -39,10 +39,20 @@ trait RequestApi {
 
 struct WindowsRequest(&'static str);
 
-impl RequestApi for WindowsRequest {
-    type Handle = HANDLE;
+// Win32 power requests are process handles and can be released by whichever
+// thread cancels the episode.
+struct PowerRequestHandle(usize);
 
-    fn open(&self) -> Option<HANDLE> {
+impl PowerRequestHandle {
+    fn native(&self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
+    }
+}
+
+impl RequestApi for WindowsRequest {
+    type Handle = PowerRequestHandle;
+
+    fn open(&self) -> Option<PowerRequestHandle> {
         let mut reason: Vec<u16> = self.0.encode_utf16().chain(std::iter::once(0)).collect();
         let context = REASON_CONTEXT {
             Version: POWER_REQUEST_CONTEXT_VERSION,
@@ -51,22 +61,22 @@ impl RequestApi for WindowsRequest {
                 SimpleReasonString: PWSTR(reason.as_mut_ptr()),
             },
         };
-        unsafe { PowerCreateRequest(&context).ok() }
+        unsafe { PowerCreateRequest(&context).ok().map(|handle| PowerRequestHandle(handle.0 as usize)) }
     }
 
-    fn set(&self, handle: &HANDLE) -> bool {
-        unsafe { PowerSetRequest(*handle, PowerRequestSystemRequired).is_ok() }
+    fn set(&self, handle: &PowerRequestHandle) -> bool {
+        unsafe { PowerSetRequest(handle.native(), PowerRequestSystemRequired).is_ok() }
     }
 
-    fn clear(&self, handle: &HANDLE) {
+    fn clear(&self, handle: &PowerRequestHandle) {
         unsafe {
-            let _ = PowerClearRequest(*handle, PowerRequestSystemRequired);
+            let _ = PowerClearRequest(handle.native(), PowerRequestSystemRequired);
         }
     }
 
-    fn close(&self, handle: HANDLE) {
+    fn close(&self, handle: PowerRequestHandle) {
         unsafe {
-            let _ = CloseHandle(handle);
+            let _ = CloseHandle(handle.native());
         }
     }
 }
@@ -104,6 +114,23 @@ impl<A: RequestApi> Request<A> {
 impl<A: RequestApi> Drop for Request<A> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Keeps the verified wake awake long enough to show the full cancellation
+/// grace even with an unattended Windows sleep timeout. The timer watchdog
+/// owns its expiry. It is separate from work leases and never holds the display.
+pub struct ShutdownGraceHold {
+    _request: Request<WindowsRequest>,
+}
+
+impl ShutdownGraceHold {
+    pub fn acquire() -> Option<Self> {
+        let mut request = Request {
+            api: WindowsRequest("WattPulse đang chờ hủy tắt máy sau Ngủ S3"),
+            handle: None,
+        };
+        request.acquire().then_some(Self { _request: request })
     }
 }
 
