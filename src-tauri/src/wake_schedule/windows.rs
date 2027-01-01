@@ -5,7 +5,7 @@ use ::windows::{
     Win32::{
         Foundation::{
             CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, E_FAIL, HANDLE, HLOCAL,
-            RPC_E_CHANGED_MODE, SCHED_S_TASK_HAS_NOT_RUN, VARIANT_FALSE, VARIANT_TRUE,
+            RPC_E_CHANGED_MODE, SCHED_S_TASK_HAS_NOT_RUN, SYSTEMTIME, VARIANT_FALSE, VARIANT_TRUE,
             WAIT_ABANDONED, WAIT_OBJECT_0,
         },
         Security::{
@@ -27,6 +27,7 @@ use ::windows::{
                 CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex,
                 WaitForSingleObject,
             },
+            Variant::VariantTimeToSystemTime,
         },
     },
 };
@@ -39,6 +40,7 @@ use std::{
 
 const PREFIX: &str = "WattPulse.WakeOnce.v1.";
 const SOURCE: &str = "com.wattpulse.pcenergy/wake-once/v1";
+const RECURRING_SOURCE: &str = "com.wattpulse.pcenergy/wake-recurring/v1";
 const NO_OP_ARGS: &str = "/D /Q /C exit 0";
 const EXECUTION_LIMIT: &str = "PT1M";
 const EXPIRY_DELAY: &str = "PT0S";
@@ -247,11 +249,19 @@ impl WindowsScheduler {
         }
     }
 
-    fn definition(&self, due: DateTime<Utc>) -> WinResult<ITaskDefinition> {
+    fn definition(&self, plan: &Plan) -> WinResult<ITaskDefinition> {
         unsafe {
             let def = self.service.NewTask(0)?;
             let info = def.RegistrationInfo()?;
-            info.SetSource(&BSTR::from(SOURCE))?;
+            info.SetSource(&BSTR::from(match plan {
+                Plan::Once(_) => SOURCE,
+                Plan::Recurring(dates) => {
+                    let signature = recurrence_signature(dates);
+                    check_recurrence(dates, &signature)?;
+                    info.SetDescription(&BSTR::from(signature))?;
+                    RECURRING_SOURCE
+                }
+            }))?;
             info.SetURI(&BSTR::from(&self.path))?;
             let principal = def.Principal()?;
             principal.SetUserId(&BSTR::from(&self.sid))?;
@@ -272,10 +282,13 @@ impl WindowsScheduler {
             settings.SetExecutionTimeLimit(&BSTR::from(EXECUTION_LIMIT))?;
             settings.SetDeleteExpiredTaskAfter(&BSTR::from(EXPIRY_DELAY))?;
 
-            let trigger = def.Triggers()?.Create(TASK_TRIGGER_TIME)?;
-            trigger.SetEnabled(VARIANT_TRUE)?;
-            trigger.SetStartBoundary(&boundary(due))?;
-            trigger.SetEndBoundary(&boundary(due + END_WINDOW))?;
+            let triggers = def.Triggers()?;
+            for &due in plan.dates() {
+                let trigger = triggers.Create(TASK_TRIGGER_TIME)?;
+                trigger.SetEnabled(VARIANT_TRUE)?;
+                trigger.SetStartBoundary(&boundary(due))?;
+                trigger.SetEndBoundary(&boundary(due + END_WINDOW))?;
+            }
 
             let action: IExecAction = def.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
             action.SetPath(&BSTR::from(&self.action))?;
@@ -285,12 +298,13 @@ impl WindowsScheduler {
         }
     }
 
-    fn owned(&self, task: &IRegisteredTask) -> WinResult<DateTime<Utc>> {
+    fn owned(&self, task: &IRegisteredTask) -> WinResult<Plan> {
         unsafe {
             check(task.Path()?.to_string().eq_ignore_ascii_case(&self.path))?;
             let def = task.Definition()?;
             let info = def.RegistrationInfo()?;
-            check(string(|s| info.Source(s))? == SOURCE)?;
+            let source = string(|s| info.Source(s))?;
+            check(matches!(source.as_str(), SOURCE | RECURRING_SOURCE))?;
             check(string(|s| info.URI(s))?.eq_ignore_ascii_case(&self.path))?;
             let principal = def.Principal()?;
             check(account_sid(&string(|s| principal.UserId(s))?)? == self.sid)?;
@@ -322,18 +336,19 @@ impl WindowsScheduler {
             ))?;
 
             let triggers = def.Triggers()?;
-            check(property(|v| triggers.Count(v))? == 1)?;
-            let trigger = triggers.get_Item(1)?;
-            check(property(|v| trigger.Type(v))? == TASK_TRIGGER_TIME)?;
-            check(property(|v| trigger.Enabled(v))? == VARIANT_TRUE)?;
-            let time: ITimeTrigger = trigger.cast()?;
-            check(no_interval(&string(|v| time.RandomDelay(v))?))?;
-            let repetition = trigger.Repetition()?;
-            check(no_interval(&string(|v| repetition.Interval(v))?))?;
-            check(no_interval(&string(|v| repetition.Duration(v))?))?;
-            let due = parse_boundary(&string(|v| trigger.StartBoundary(v))?)?;
-            let end = parse_boundary(&string(|v| trigger.EndBoundary(v))?)?;
-            check(due.checked_add_signed(END_WINDOW) == Some(end))?;
+            let count = property(|v| triggers.Count(v))?;
+            check((1..=(RECURRENCE_DAYS as i32 + 1)).contains(&count))?;
+            let mut dates = Vec::with_capacity(count as usize);
+            for index in 1..=count {
+                dates.push(read_trigger(&triggers.get_Item(index)?)?);
+            }
+            let plan = if source == SOURCE {
+                check(count == 1)?;
+                Plan::Once(dates[0])
+            } else {
+                check_recurrence(&dates, &string(|s| info.Description(s))?)?;
+                Plan::Recurring(dates)
+            };
 
             let actions = def.Actions()?;
             check(property(|v| actions.Count(v))? == 1)?;
@@ -341,18 +356,18 @@ impl WindowsScheduler {
             check(string(|v| action.Path(v))?.eq_ignore_ascii_case(&self.action))?;
             check(string(|v| action.Arguments(v))? == NO_OP_ARGS)?;
             check(string(|v| action.WorkingDirectory(v))?.eq_ignore_ascii_case(&self.directory))?;
-            Ok(due)
+            Ok(plan)
         }
     }
 
-    fn register(&self, due: DateTime<Utc>, flags: TASK_CREATION) -> WinResult<()> {
+    fn register(&self, plan: &Plan) -> WinResult<()> {
         unsafe {
             let user = VARIANT::from(BSTR::from(&self.sid));
             let empty = VARIANT::default();
             self.folder.RegisterTaskDefinition(
                 &self.name,
-                &self.definition(due)?,
-                flags.0,
+                &self.definition(plan)?,
+                TASK_CREATE.0,
                 &user,
                 &empty,
                 TASK_LOGON_INTERACTIVE_TOKEN,
@@ -361,6 +376,42 @@ impl WindowsScheduler {
         }
         Ok(())
     }
+}
+
+fn read_trigger(trigger: &ITrigger) -> WinResult<DateTime<Utc>> {
+    unsafe {
+        check(property(|v| trigger.Type(v))? == TASK_TRIGGER_TIME)?;
+        check(property(|v| trigger.Enabled(v))? == VARIANT_TRUE)?;
+        let time: ITimeTrigger = trigger.cast()?;
+        check(no_interval(&string(|v| time.RandomDelay(v))?))?;
+        let repetition = trigger.Repetition()?;
+        check(no_interval(&string(|v| repetition.Interval(v))?))?;
+        check(no_interval(&string(|v| repetition.Duration(v))?))?;
+        let due = parse_boundary(&string(|v| trigger.StartBoundary(v))?)?;
+        let end = parse_boundary(&string(|v| trigger.EndBoundary(v))?)?;
+        check(due.checked_add_signed(END_WINDOW) == Some(end))?;
+        Ok(due)
+    }
+}
+
+// Duplicate the UTC boundaries in the owner metadata so a changed trigger
+// cannot be mistaken for the registration we read before editing or deleting.
+fn recurrence_signature(dates: &[DateTime<Utc>]) -> String {
+    dates
+        .iter()
+        .map(|due| due.timestamp().to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn check_recurrence(dates: &[DateTime<Utc>], signature: &str) -> WinResult<()> {
+    check(
+        !dates.is_empty()
+            && dates.len() <= RECURRENCE_DAYS as usize + 1
+            && dates.windows(2).all(|pair| pair[1] - pair[0] >= END_WINDOW)
+            && dates[dates.len() - 1] - dates[0] <= MAX_LEAD
+            && recurrence_signature(dates) == signature,
+    )
 }
 
 fn boundary(utc: DateTime<Utc>) -> BSTR {
@@ -395,25 +446,56 @@ fn no_interval(value: &str) -> bool {
     matches!(value, "" | "PT0S" | "PT0M")
 }
 
+// NextRunTime is the local OLE Automation DATE. Compare against the expected
+// UTC trigger projected into Windows local time, even in a repeated hour.
+fn matches_local_run_time(expected: NaiveDateTime, reported: f64) -> bool {
+    let mut time = SYSTEMTIME::default();
+    if !reported.is_finite() || unsafe { VariantTimeToSystemTime(reported, &mut time) } == 0 {
+        return false;
+    }
+    chrono::NaiveDate::from_ymd_opt(time.wYear.into(), time.wMonth.into(), time.wDay.into())
+        .and_then(|date| {
+            date.and_hms_opt(time.wHour.into(), time.wMinute.into(), time.wSecond.into())
+        })
+        == Some(expected)
+}
+
 impl Scheduler for WindowsScheduler {
     fn read(&self) -> Result<Option<Registration>, String> {
         let Some(task) = self.lookup().map_err(failed)? else {
             return Ok(None);
         };
-        let due = self.owned(&task).map_err(|_| CONFLICT.to_string())?;
+        let plan = self.owned(&task).map_err(|_| CONFLICT.to_string())?;
         unsafe {
             let enabled = task.Enabled().map_err(failed)? == VARIANT_TRUE;
-            let never_ran =
-                enabled && task.LastTaskResult().map_err(failed)? == SCHED_S_TASK_HAS_NOT_RUN.0;
-            let has_run =
-                enabled && !never_ran && task.LastRunTime().map_err(failed)? > NEVER_RUN_DATE;
-            let next_run = enabled
-                && never_ran
-                && due > Utc::now()
-                && task.State().map_err(failed)? == TASK_STATE_READY
-                && task.NextRunTime().map_err(failed)? > 0.0;
+            let next = plan.next(Utc::now());
+            let (has_run, next_run) = if !enabled {
+                (false, None)
+            } else if matches!(&plan, Plan::Once(_)) {
+                let never_ran =
+                    task.LastTaskResult().map_err(failed)? == SCHED_S_TASK_HAS_NOT_RUN.0;
+                let has_run = !never_ran && task.LastRunTime().map_err(failed)? > NEVER_RUN_DATE;
+                let ready = never_ran
+                    && next.is_some()
+                    && task.State().map_err(failed)? == TASK_STATE_READY
+                    && task.NextRunTime().map_err(failed)? > 0.0;
+                (has_run, next.filter(|_| ready))
+            } else if let Some(due) = next {
+                let ready = matches!(
+                    task.State().map_err(failed)?,
+                    TASK_STATE_READY | TASK_STATE_RUNNING | TASK_STATE_QUEUED
+                );
+                let verified = ready
+                    && matches_local_run_time(
+                        due.with_timezone(&Local).naive_local(),
+                        task.NextRunTime().map_err(failed)?,
+                    );
+                (false, verified.then_some(due))
+            } else {
+                (false, None)
+            };
             Ok(Some(Registration {
-                due,
+                plan,
                 enabled,
                 has_run,
                 next_run,
@@ -421,19 +503,19 @@ impl Scheduler for WindowsScheduler {
         }
     }
 
-    fn validate(&self, due: DateTime<Utc>) -> Result<(), String> {
-        self.definition(due).map(|_| ()).map_err(failed)
+    fn validate(&self, plan: &Plan) -> Result<(), String> {
+        self.definition(plan).map(|_| ()).map_err(failed)
     }
 
-    fn create(&self, due: DateTime<Utc>) -> Result<(), String> {
-        self.register(due, TASK_CREATE).map_err(failed)
+    fn create(&self, plan: &Plan) -> Result<(), String> {
+        self.register(plan).map_err(failed)
     }
 
-    fn remove_owned(&self, due: DateTime<Utc>) -> Result<(), String> {
+    fn remove_owned(&self, plan: &Plan) -> Result<(), String> {
         let Some(task) = self.lookup().map_err(failed)? else {
             return Ok(());
         };
-        if self.owned(&task).map_err(|_| CONFLICT.to_string())? != due {
+        if &self.owned(&task).map_err(|_| CONFLICT.to_string())? != plan {
             return Err(CONFLICT.into());
         }
         match unsafe { self.folder.DeleteTask(&self.name, 0) } {
@@ -457,14 +539,21 @@ pub fn status() -> WakeScheduleStatus {
     }
 }
 
-pub fn set(local: &str) -> Result<(), String> {
+pub fn set(local: &str, weekdays: Option<u8>) -> Result<(), String> {
     let capability = crate::sleep_shutdown::windows::probe_capability();
     if !capability.supported {
         return Err(capability.reason_vi);
     }
     let scheduler = WindowsScheduler::open().map_err(failed)?;
     verify_interactive_sid(&scheduler.sid).map_err(|_| SESSION_UNKNOWN.to_string())?;
-    arm(&scheduler, &Local, local, Utc::now)
+    arm(
+        &scheduler,
+        |now| match weekdays {
+            Some(days) => recurrence(&Local, local, days, now),
+            None => local_deadline(&Local, local, now).map(Plan::Once),
+        },
+        Utc::now,
+    )
 }
 
 pub fn clear() -> Result<(), String> {
@@ -575,6 +664,42 @@ impl WakePriorityProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recurring_metadata_rejects_changed_duplicated_or_reordered_triggers() {
+        let first = "2027-01-01T17:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let dates = [first, first + TimeDelta::days(1)];
+        let signature = recurrence_signature(&dates);
+        assert!(check_recurrence(&dates, &signature).is_ok());
+        for changed in [
+            [dates[0], dates[1] + END_WINDOW],
+            [dates[0]; 2],
+            [dates[1], dates[0]],
+        ] {
+            assert!(check_recurrence(&changed, &signature).is_err());
+        }
+        assert!(check_recurrence(&[dates[0]; 2], &recurrence_signature(&[dates[0]; 2])).is_err());
+        assert!(parse_boundary("2027-01-01T17:00:00").is_err());
+        assert_eq!(parse_boundary(&boundary(first).to_string()).unwrap(), first);
+    }
+
+    #[test]
+    fn next_run_readback_requires_the_exact_expected_civil_time() {
+        use ::windows::Win32::System::Variant::SystemTimeToVariantTime;
+
+        let time = SYSTEMTIME {
+            wYear: 2027,
+            wMonth: 1,
+            wDay: 2,
+            ..Default::default()
+        };
+        let mut reported = 0.0;
+        assert_ne!(unsafe { SystemTimeToVariantTime(&time, &mut reported) }, 0);
+        let expected = "2027-01-02T00:00:00".parse::<NaiveDateTime>().unwrap();
+        assert!(matches_local_run_time(expected, reported));
+        assert!(!matches_local_run_time(expected + END_WINDOW, reported));
+        assert!(!matches_local_run_time(expected, f64::NAN));
+    }
 
     #[test]
     fn priority_probe_ignores_readback_from_before_an_edit_or_a_stalled_query() {

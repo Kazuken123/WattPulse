@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { WakeScheduleStatus } from '../types/telemetry';
-import { SurfaceCard } from '../ui';
+import { SegmentedControl, SurfaceCard } from '../ui';
+
+type Frequency = 'once' | 'daily' | 'weekdays';
+const days = ['Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy', 'Chủ nhật'];
+const everyDay = 0x7f;
 
 const unavailable: WakeScheduleStatus = {
   state: 'unavailable',
@@ -8,11 +12,14 @@ const unavailable: WakeScheduleStatus = {
   messageVi: 'Chưa xác nhận được trạng thái lịch trong Windows Task Scheduler.',
   canArm: false,
   canDisable: false,
+  recurringUntilTs: null,
 };
 
 export function WakeScheduleCard() {
   const [status, setStatus] = useState<WakeScheduleStatus | null>(null);
   const [localTime, setLocalTime] = useState('');
+  const [frequency, setFrequency] = useState<Frequency>('once');
+  const [weekdays, setWeekdays] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef({ editing: false, generation: 0 });
@@ -42,7 +49,7 @@ export function WakeScheduleCard() {
     };
   }, []);
 
-  async function update(value: string | null) {
+  async function update(value: string | null, repeatDays?: number) {
     const bridge = window.wattpulse;
     if (!bridge?.updateWakeSchedule || request.current.editing) return;
     request.current.editing = true;
@@ -50,7 +57,7 @@ export function WakeScheduleCard() {
     setBusy(true);
     setError('');
     try {
-      const next = await bridge.updateWakeSchedule(value);
+      const next = await bridge.updateWakeSchedule(value, repeatDays);
       setStatus(next);
       setLocalTime('');
     } catch (failure) {
@@ -63,15 +70,20 @@ export function WakeScheduleCard() {
   }
 
   const due = status?.dueTs == null ? null : new Date(status.dueTs);
+  const last = status?.recurringUntilTs == null ? null : new Date(status.recurringUntilTs);
   const armed = status?.state === 'armed' || status?.state === 'limited';
+  const locked = busy || !status?.canArm;
+  const repeatDays = frequency === 'daily' ? everyDay : frequency === 'weekdays' ? weekdays : undefined;
+  const canSubmit = !locked && localTime !== '' && repeatDays !== 0;
   const buttonClass = 'rounded-lg border border-white/15 px-3 py-2 text-sm disabled:opacity-40';
   return (
     <SurfaceCard padding="md" className="space-y-3">
       <h2 className="font-semibold">Lịch đánh thức máy</h2>
-      <p className="text-sm">Một lịch, chạy một lần. Windows giữ lịch khi WattPulse đã thoát.</p>
+      <p className="text-sm">Windows giữ lịch khi WattPulse đã thoát. Lịch đánh thức ưu tiên hơn tự động tắt máy.</p>
       <p className="text-xs opacity-80">
-        Chọn giờ địa phương hiện tại, cách ít nhất 1 phút và tối đa 30 ngày. Giờ đã lưu giữ nguyên
-        thời điểm khi đổi múi giờ hoặc khi bạn tự đánh thức rồi cho máy ngủ lại.
+        Chọn giờ địa phương cách ít nhất 1 phút. Lịch lặp lưu các lần đánh thức trong 30 ngày tới.
+        Windows không chạy bù. Lịch lặp bỏ qua giờ bị trùng hoặc không tồn tại khi đổi giờ mùa hè.
+        Đổi múi giờ sau khi lưu không dời các thời điểm đã đặt.
       </p>
       <p className="text-xs opacity-80">
         Cần tài khoản còn đăng nhập, chế độ ngủ và hẹn giờ đánh thức được Windows cho phép trên nguồn điện hiện tại.
@@ -81,22 +93,53 @@ export function WakeScheduleCard() {
         {status?.messageVi ?? 'Đang kiểm tra lịch đánh thức…'}
         {due && <> <time dateTime={due.toISOString()}>{due.toLocaleString('vi-VN')}</time></>}
       </p>
+      {last && <p className="text-xs opacity-80">
+        Lần cuối trong lịch lặp <time dateTime={last.toISOString()}>{last.toLocaleString('vi-VN')}</time>
+      </p>}
+      <SegmentedControl<Frequency>
+        value={frequency}
+        onChange={(value) => {
+          setFrequency(value);
+          if (value === 'once' || frequency === 'once') setLocalTime('');
+        }}
+        options={[
+          { value: 'once', label: 'Một lần' },
+          { value: 'daily', label: 'Hằng ngày' },
+          { value: 'weekdays', label: 'Chọn ngày' },
+        ]}
+        disabled={locked}
+      />
       <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
         event.preventDefault();
-        if (status?.canArm && localTime) void update(localTime);
+        if (canSubmit) void update(localTime, repeatDays);
       }}>
+        {frequency === 'weekdays' && <fieldset disabled={locked} className="basis-full text-sm">
+          <legend>Ngày đánh thức</legend>
+          <div className="flex flex-wrap gap-3">
+            {days.map((day, index) => (
+              <label key={day} className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={(weekdays & (1 << index)) !== 0}
+                  onChange={() => setWeekdays((selected) => selected ^ (1 << index))}
+                />
+                {day}
+              </label>
+            ))}
+          </div>
+        </fieldset>}
         <label className="grid gap-1 text-sm">
-          Ngày và giờ đánh thức
+          {frequency === 'once' ? 'Ngày và giờ đánh thức' : 'Giờ đánh thức'}
           <input
             className="rounded-lg border border-white/15 bg-transparent px-3 py-2"
-            type="datetime-local"
+            type={frequency === 'once' ? 'datetime-local' : 'time'}
             required
             value={localTime}
-            disabled={busy || !status?.canArm}
+            disabled={locked}
             onChange={(event) => setLocalTime(event.target.value)}
           />
         </label>
-        <button className={buttonClass} type="submit" disabled={busy || !status?.canArm || !localTime}>
+        <button className={buttonClass} type="submit" disabled={!canSubmit}>
           {armed ? 'Thay lịch' : 'Đặt lịch'}
         </button>
         {status?.canDisable && <button
@@ -106,6 +149,10 @@ export function WakeScheduleCard() {
           onClick={() => void update(null)}
         >Tắt lịch</button>}
       </form>
+      <p className="text-xs opacity-80">
+        Chưa hỗ trợ đánh thức sau một khoảng ngủ. WattPulse không thể xác nhận và lưu lịch kịp
+        thời khi Windows bắt đầu ngủ hoặc khi WattPulse đã thoát.
+      </p>
       {error && <p role="alert" className="text-sm">{error}</p>}
     </SurfaceCard>
   );

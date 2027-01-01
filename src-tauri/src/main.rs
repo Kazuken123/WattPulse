@@ -937,8 +937,12 @@ async fn get_wake_schedule() -> Result<wake_schedule::WakeScheduleStatus, String
 #[tauri::command]
 async fn update_wake_schedule(
     local_time: Option<String>,
+    weekdays: Option<u8>,
     state: tauri::State<'_, SharedState>,
 ) -> Result<wake_schedule::WakeScheduleStatus, String> {
+    if local_time.is_none() && weekdays.is_some() {
+        return Err("Nhập giờ cho lịch đánh thức lặp.".into());
+    }
     #[cfg(windows)]
     {
         let shared = state.core.clone();
@@ -952,7 +956,7 @@ async fn update_wake_schedule(
             // Keep telemetry and work holds running during the COM operation.
             // Idle automation vetoes shutdown until the edit finishes.
             let result = match local_time {
-                Some(local) => wake_schedule::windows::set(&local),
+                Some(local) => wake_schedule::windows::set(&local, weekdays),
                 None => wake_schedule::windows::clear(),
             };
             shared.lock().map_err(|_| "Không thể mở trạng thái WattPulse.")?

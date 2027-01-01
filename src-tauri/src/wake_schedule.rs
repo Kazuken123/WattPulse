@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 #[cfg(any(test, windows))]
-use chrono::{NaiveDateTime, TimeDelta, TimeZone};
+use chrono::{Datelike, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
 use serde::Serialize;
 
 #[cfg(windows)]
@@ -14,6 +14,7 @@ pub struct WakeScheduleStatus {
     pub message_vi: String,
     pub can_arm: bool,
     pub can_disable: bool,
+    pub recurring_until_ts: Option<i64>,
 }
 
 impl WakeScheduleStatus {
@@ -34,6 +35,7 @@ impl WakeScheduleStatus {
             message_vi: message.into(),
             can_arm,
             can_disable,
+            recurring_until_ts: None,
         }
     }
 }
@@ -44,6 +46,10 @@ const MIN_LEAD: TimeDelta = TimeDelta::minutes(1);
 const MAX_LEAD: TimeDelta = TimeDelta::days(30);
 #[cfg(any(test, windows))]
 const END_WINDOW: TimeDelta = TimeDelta::minutes(1);
+#[cfg(any(test, windows))]
+const ALL_WEEKDAYS: u8 = 0x7f;
+#[cfg(any(test, windows))]
+const RECURRENCE_DAYS: u64 = 30;
 
 #[cfg(any(test, windows))]
 fn local_deadline<Zone: TimeZone>(
@@ -68,12 +74,70 @@ fn local_deadline<Zone: TimeZone>(
 }
 
 #[cfg(any(test, windows))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Plan {
+    Once(DateTime<Utc>),
+    Recurring(Vec<DateTime<Utc>>),
+}
+
+#[cfg(any(test, windows))]
+impl Plan {
+    fn dates(&self) -> &[DateTime<Utc>] {
+        match self {
+            Self::Once(due) => std::slice::from_ref(due),
+            Self::Recurring(dates) => dates,
+        }
+    }
+
+    fn next(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.dates().iter().copied().find(|due| *due > now)
+    }
+
+    fn last(&self) -> DateTime<Utc> {
+        *self
+            .dates()
+            .last()
+            .expect("plans have at least one trigger")
+    }
+}
+
+#[cfg(any(test, windows))]
+fn recurrence(
+    zone: &impl TimeZone,
+    local: &str,
+    weekdays: u8,
+    now: DateTime<Utc>,
+) -> Result<Plan, &'static str> {
+    let time = NaiveTime::parse_from_str(local, "%H:%M")
+        .ok()
+        .filter(|time| time.format("%H:%M").to_string() == local)
+        .ok_or("Nhập giờ đánh thức hợp lệ.")?;
+    if weekdays == 0 || weekdays & !ALL_WEEKDAYS != 0 {
+        return Err("Chọn ít nhất một ngày trong tuần.");
+    }
+    let today = now.with_timezone(zone).date_naive();
+    // Resolve each civil date separately. Only a single unambiguous instant
+    // becomes a one-time trigger, even across a change in the UTC offset.
+    let dates: Vec<_> = (0..=RECURRENCE_DAYS)
+        .filter_map(|offset| today.checked_add_days(chrono::Days::new(offset)))
+        .filter(|date| weekdays & (1 << date.weekday().num_days_from_monday()) != 0)
+        .filter_map(|date| zone.from_local_datetime(&date.and_time(time)).single())
+        .map(|due| due.with_timezone(&Utc))
+        .filter(|due| (MIN_LEAD..=MAX_LEAD).contains(&(*due - now)))
+        .collect();
+    if dates.is_empty() {
+        return Err("Không có thời điểm hợp lệ trong 30 ngày tới.");
+    }
+    Ok(Plan::Recurring(dates))
+}
+
+#[cfg(any(test, windows))]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Registration {
-    due: DateTime<Utc>,
+    plan: Plan,
     enabled: bool,
     has_run: bool,
-    next_run: bool,
+    next_run: Option<DateTime<Utc>>,
 }
 
 #[cfg(any(test, windows))]
@@ -81,6 +145,7 @@ struct Registration {
 enum WakeState {
     Off,
     Pending(DateTime<Utc>),
+    Recurring(DateTime<Utc>, DateTime<Utc>),
     Elapsed(DateTime<Utc>),
     Unconfirmed,
 }
@@ -88,7 +153,10 @@ enum WakeState {
 #[cfg(any(test, windows))]
 impl WakeState {
     fn blocks_shutdown(self) -> bool {
-        matches!(self, Self::Pending(_) | Self::Unconfirmed)
+        matches!(
+            self,
+            Self::Pending(_) | Self::Recurring(..) | Self::Unconfirmed
+        )
     }
 
     fn status(self, available: bool, reason_vi: &str) -> WakeScheduleStatus {
@@ -102,6 +170,13 @@ impl WakeState {
                 true,
             ),
             Self::Pending(due) => ("limited", Some(due), reason_vi, true),
+            Self::Recurring(next, _) if available => (
+                "armed",
+                Some(next),
+                "Windows đã xác nhận lịch lặp. Lần tiếp theo",
+                true,
+            ),
+            Self::Recurring(next, _) => ("limited", Some(next), reason_vi, true),
             Self::Elapsed(due) => (
                 "elapsed",
                 Some(due),
@@ -115,22 +190,26 @@ impl WakeState {
                 true,
             ),
         };
-        WakeScheduleStatus::new(
+        let mut status = WakeScheduleStatus::new(
             state,
             due,
             message,
             available && self != Self::Unconfirmed,
             can_disable,
-        )
+        );
+        if let Self::Recurring(_, last) = self {
+            status.recurring_until_ts = Some(last.timestamp_millis());
+        }
+        status
     }
 }
 
 #[cfg(any(test, windows))]
 trait Scheduler {
     fn read(&self) -> Result<Option<Registration>, String>;
-    fn validate(&self, due: DateTime<Utc>) -> Result<(), String>;
-    fn create(&self, due: DateTime<Utc>) -> Result<(), String>;
-    fn remove_owned(&self, due: DateTime<Utc>) -> Result<(), String>;
+    fn validate(&self, plan: &Plan) -> Result<(), String>;
+    fn create(&self, plan: &Plan) -> Result<(), String>;
+    fn remove_owned(&self, plan: &Plan) -> Result<(), String>;
 }
 
 #[cfg(any(test, windows))]
@@ -138,51 +217,80 @@ fn state(scheduler: &impl Scheduler, now: DateTime<Utc>) -> WakeState {
     match scheduler.read() {
         Ok(None) => WakeState::Off,
         Ok(Some(task)) if !task.enabled => WakeState::Off,
-        Ok(Some(task)) if task.has_run || task.due <= now => WakeState::Elapsed(task.due),
-        Ok(Some(task)) if task.next_run => WakeState::Pending(task.due),
-        Ok(Some(_)) | Err(_) => WakeState::Unconfirmed,
+        Ok(Some(task)) => registration_state(&task, now),
+        Err(_) => WakeState::Unconfirmed,
+    }
+}
+
+#[cfg(any(test, windows))]
+fn registration_state(task: &Registration, now: DateTime<Utc>) -> WakeState {
+    match (&task.plan, task.plan.next(now), task.next_run) {
+        (Plan::Once(due), _, _) if task.has_run => WakeState::Elapsed(*due),
+        (_, None, _) => WakeState::Elapsed(task.plan.last()),
+        (Plan::Once(_), Some(expected), Some(next)) if expected == next => WakeState::Pending(next),
+        (Plan::Recurring(_), Some(expected), Some(next)) if expected == next => {
+            WakeState::Recurring(next, task.plan.last())
+        }
+        _ => WakeState::Unconfirmed,
     }
 }
 
 #[cfg(any(test, windows))]
 fn arm(
     scheduler: &impl Scheduler,
-    zone: &impl TimeZone,
-    local: &str,
+    resolve: impl Fn(DateTime<Utc>) -> Result<Plan, &'static str>,
     now: impl Fn() -> DateTime<Utc>,
 ) -> Result<(), String> {
-    let due = local_deadline(zone, local, now())?;
-    scheduler.validate(due)?;
+    let plan = resolve(now())?;
+    scheduler.validate(&plan)?;
     let existing = scheduler.read()?;
-    if local_deadline(zone, local, now())? != due {
-        return Err("Múi giờ đã đổi khi lưu. Hãy kiểm tra ngày và giờ rồi thử lại.".into());
+    let checked_at = now();
+    if resolve(checked_at)? != plan {
+        return Err("Giờ hoặc múi giờ đã đổi khi lưu. Hãy kiểm tra lịch rồi thử lại.".into());
     }
     if existing
-        .is_some_and(|task| task.due == due && task.enabled && !task.has_run && task.next_run)
+        .as_ref()
+        .is_some_and(|task| task.plan == plan && task.enabled && confirmed(task, checked_at))
     {
         return Ok(());
     }
-    if let Some(task) = existing {
-        scheduler.remove_owned(task.due)?;
+    if let Some(task) = &existing {
+        scheduler.remove_owned(&task.plan)?;
     }
-    scheduler.create(due).map_err(|error| {
+    scheduler.create(&plan).map_err(|error| {
         if existing.is_some() {
             format!("Đã xóa lịch cũ. Không tạo được lịch thay thế. {error}")
         } else {
             error
         }
     })?;
-    if state(scheduler, now()) == WakeState::Pending(due) {
+    let verified = scheduler.read();
+    let verified_at = now();
+    if plan.next(verified_at) == plan.next(checked_at)
+        && verified.is_ok_and(|task| {
+            task.is_some_and(|task| {
+                task.enabled && task.plan == plan && confirmed(&task, verified_at)
+            })
+        })
+    {
         return Ok(());
     }
-    scheduler.remove_owned(due)?;
+    scheduler.remove_owned(&plan)?;
     Err("Windows chưa xác nhận lịch mới. WattPulse đã xóa lịch chưa xác nhận.".into())
+}
+
+#[cfg(any(test, windows))]
+fn confirmed(task: &Registration, now: DateTime<Utc>) -> bool {
+    matches!(
+        registration_state(task, now),
+        WakeState::Pending(_) | WakeState::Recurring(..)
+    )
 }
 
 #[cfg(any(test, windows))]
 fn disable(scheduler: &impl Scheduler) -> Result<(), String> {
     if let Some(task) = scheduler.read()? {
-        scheduler.remove_owned(task.due)?;
+        scheduler.remove_owned(&task.plan)?;
     }
     if scheduler.read()?.is_some() {
         return Err("Windows chưa xác nhận đã tắt lịch đánh thức.".into());
@@ -200,9 +308,22 @@ mod tests {
         time.parse().unwrap()
     }
 
+    fn arm(
+        scheduler: &impl Scheduler,
+        zone: &impl TimeZone,
+        local: &str,
+        now: impl Fn() -> DateTime<Utc>,
+    ) -> Result<(), String> {
+        super::arm(
+            scheduler,
+            |at| local_deadline(zone, local, at).map(Plan::Once),
+            now,
+        )
+    }
+
     #[derive(Default)]
     struct FakeScheduler {
-        task: Cell<Option<Registration>>,
+        task: RefCell<Option<Registration>>,
         operations: RefCell<Vec<&'static str>>,
         conflict: Cell<bool>,
         fail_create: Cell<bool>,
@@ -215,34 +336,40 @@ mod tests {
             if self.conflict.get() {
                 return Err("foreign or unreadable task".into());
             }
-            Ok(self.task.get())
+            Ok(self.task.borrow().clone())
         }
 
-        fn validate(&self, _: DateTime<Utc>) -> Result<(), String> {
+        fn validate(&self, _: &Plan) -> Result<(), String> {
             self.operations.borrow_mut().push("validate");
             Ok(())
         }
 
-        fn create(&self, due: DateTime<Utc>) -> Result<(), String> {
+        fn create(&self, plan: &Plan) -> Result<(), String> {
             self.operations.borrow_mut().push("create");
-            if self.task.get().is_some() || self.fail_create.get() {
+            if self.task.borrow().is_some() || self.fail_create.get() {
                 return Err("create failed".into());
             }
-            self.task.set(Some(Registration {
-                due,
+            self.task.replace(Some(Registration {
+                plan: plan.clone(),
                 enabled: true,
                 has_run: false,
-                next_run: !self.delay_verification.get(),
+                next_run: (!self.delay_verification.get()).then_some(plan.dates()[0]),
             }));
             Ok(())
         }
 
-        fn remove_owned(&self, due: DateTime<Utc>) -> Result<(), String> {
+        fn remove_owned(&self, plan: &Plan) -> Result<(), String> {
             self.operations.borrow_mut().push("remove");
-            if self.fail_remove.get() || self.task.get().is_some_and(|task| task.due != due) {
+            if self.fail_remove.get()
+                || self
+                    .task
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|task| &task.plan != plan)
+            {
                 return Err("remove failed".into());
             }
-            self.task.set(None);
+            self.task.replace(None);
             Ok(())
         }
     }
@@ -263,12 +390,12 @@ mod tests {
         assert!(!state(&backend, due + TimeDelta::days(1)).blocks_shutdown());
 
         // Windows can report an action run even if the machine was already awake.
-        let mut consumed = backend.task.get().unwrap();
+        let mut consumed = backend.read().unwrap().unwrap();
         consumed.has_run = true;
-        consumed.next_run = false;
-        backend.task.set(Some(consumed));
+        consumed.next_run = None;
+        backend.task.replace(Some(consumed));
         assert_eq!(state(&backend, now), WakeState::Elapsed(due));
-        backend.task.set(None);
+        backend.task.replace(None);
         assert_eq!(state(&backend, due + TimeDelta::days(1)), WakeState::Off);
         assert_eq!(&*backend.operations.borrow(), &["validate", "create"]);
     }
@@ -281,7 +408,7 @@ mod tests {
         arm(&backend, &Utc, "2027-01-01T12:00", now).unwrap();
         arm(&backend, &Utc, "2027-01-01T12:00", now).unwrap();
         assert!(arm(&backend, &Utc, "2027-01-01T10:00", now).is_err());
-        assert_eq!(backend.task.get().unwrap().due, original);
+        assert_eq!(backend.read().unwrap().unwrap().plan, Plan::Once(original));
         assert_eq!(
             &*backend.operations.borrow(),
             &["validate", "create", "validate"]
@@ -291,7 +418,10 @@ mod tests {
         assert!(arm(&backend, &Utc, "2027-01-01T12:30", now).is_err());
         assert!(disable(&backend).is_err());
         assert!(state(&backend, now()).blocks_shutdown());
-        assert_eq!(backend.task.get().unwrap().due, original);
+        assert_eq!(
+            backend.task.borrow().as_ref().unwrap().plan,
+            Plan::Once(original)
+        );
 
         backend.conflict.set(false);
         backend.fail_remove.set(true);
@@ -328,14 +458,14 @@ mod tests {
             assert!(armed.blocks_shutdown());
         }
         assert_eq!(&*backend.operations.borrow(), &["validate", "create"]);
-        let mut task = backend.task.get().unwrap();
-        task.next_run = false;
-        backend.task.set(Some(task));
+        let mut task = backend.read().unwrap().unwrap();
+        task.next_run = None;
+        backend.task.replace(Some(task.clone()));
         assert_eq!(state(&backend, now()), WakeState::Unconfirmed);
         assert!(state(&backend, now()).blocks_shutdown());
         assert!(!state(&backend, now()).status(true, "").can_arm);
         task.enabled = false;
-        backend.task.set(Some(task));
+        backend.task.replace(Some(task));
         assert!(!state(&backend, now()).blocks_shutdown());
     }
 
@@ -362,7 +492,9 @@ mod tests {
             match time.format("%m-%dT%H").to_string().as_str() {
                 "03-14T02" => MappedLocalTime::None,
                 "11-07T01" => MappedLocalTime::Ambiguous(daylight, standard),
-                "03-14T03" => MappedLocalTime::Single(daylight),
+                hour if ("03-14T03".."11-07T01").contains(&hour) => {
+                    MappedLocalTime::Single(daylight)
+                }
                 _ => MappedLocalTime::Single(standard),
             }
         }
@@ -371,8 +503,10 @@ mod tests {
             unreachable!("tests start from a civil time")
         }
 
-        fn offset_from_utc_datetime(&self, _: &NaiveDateTime) -> Self::Offset {
-            unreachable!("tests start from a civil time")
+        fn offset_from_utc_datetime(&self, time: &NaiveDateTime) -> Self::Offset {
+            let spring = instant("2027-03-14T07:00:00Z").naive_utc();
+            let fall = instant("2027-11-07T06:00:00Z").naive_utc();
+            FixedOffset::west_opt(if (spring..fall).contains(time) { 4 } else { 5 } * 3600).unwrap()
         }
     }
 
@@ -386,7 +520,7 @@ mod tests {
         assert!(local_deadline(&zone, "2027-11-07T01:30", before_fall).is_err());
         arm(&backend, &zone, "2027-03-14T03:30", before_spring).unwrap();
         let due = instant("2027-03-14T07:30:00Z");
-        assert_eq!(backend.task.get().unwrap().due, due);
+        assert_eq!(backend.read().unwrap().unwrap().plan, Plan::Once(due));
         let other_zone = FixedOffset::east_opt(7 * 3600).unwrap();
         assert_eq!(
             due.with_timezone(&other_zone).format("%H:%M").to_string(),
@@ -404,7 +538,110 @@ mod tests {
         assert!(arm(&backend, &Utc, "2027-01-01T13:00", || now
             .replace(instant("2027-01-01T13:00:01Z")))
         .is_err());
-        assert_eq!(backend.task.get().unwrap().due, due);
+        assert_eq!(backend.read().unwrap().unwrap().plan, Plan::Once(due));
         assert!(local_deadline(&Utc, "2027-02-01T11:00", instant("2027-01-01T11:00:00Z")).is_err());
+    }
+
+    #[test]
+    fn recurrence_uses_selected_local_days_and_skips_missing_or_repeated_minutes() {
+        let zone = FixedOffset::east_opt(7 * 3600).unwrap();
+        let now = instant("2027-01-03T16:58:00Z"); // Sunday, 23:58 locally
+        let monday_and_sunday = 0b1000001;
+        let daily = recurrence(&zone, "00:00", ALL_WEEKDAYS, now).unwrap();
+        let selected = recurrence(&zone, "00:00", monday_and_sunday, now).unwrap();
+        assert_eq!(daily.dates().len(), 30);
+        assert_eq!(
+            selected.dates()[..3],
+            [
+                instant("2027-01-03T17:00:00Z"),
+                instant("2027-01-09T17:00:00Z"),
+                instant("2027-01-10T17:00:00Z"),
+            ]
+        );
+        for (time, days) in [
+            ("24:00", 1),
+            ("1:00", 1),
+            ("00:00:01", 1),
+            ("00:00", 0),
+            ("00:00", 128),
+        ] {
+            assert!(recurrence(&zone, time, days, now).is_err());
+        }
+        let spring = recurrence(
+            &TransitionZone,
+            "02:30",
+            ALL_WEEKDAYS,
+            instant("2027-03-13T17:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(spring.dates()[0], instant("2027-03-15T06:30:00Z"));
+        let fall = recurrence(
+            &TransitionZone,
+            "01:30",
+            ALL_WEEKDAYS,
+            instant("2027-11-06T17:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(fall.dates()[0], instant("2027-11-08T06:30:00Z"));
+        assert!(fall.dates().windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn recurrence_remains_owned_after_exit_and_never_rearms_elapsed_occurrences() {
+        let backend = FakeScheduler::default();
+        let now = instant("2027-01-01T11:00:00Z");
+        let daily = |at| recurrence(&Utc, "12:00", ALL_WEEKDAYS, at);
+        super::arm(&backend, daily, || now).unwrap();
+        super::arm(&backend, daily, || now).unwrap();
+        let saved = backend.read().unwrap().unwrap().plan;
+        let first = saved.dates()[0];
+        let last = saved.last();
+        for at in [
+            now,
+            first - TimeDelta::minutes(2),
+            first - TimeDelta::minutes(1),
+        ] {
+            assert_eq!(state(&backend, at), WakeState::Recurring(first, last));
+            assert!(state(&backend, at).blocks_shutdown());
+        }
+
+        // Windows reports the next registered time after a missed run or reboot.
+        // The app reads the same task without rescheduling any missed time.
+        let after_reboot = instant("2027-01-05T11:00:00Z");
+        let next = saved.next(after_reboot).unwrap();
+        backend.task.borrow_mut().as_mut().unwrap().next_run = Some(next);
+        assert_eq!(
+            state(&backend, after_reboot),
+            WakeState::Recurring(next, last)
+        );
+        assert_eq!(state(&backend, now), WakeState::Unconfirmed); // clock rolled back
+        assert_eq!(state(&backend, last), WakeState::Elapsed(last));
+        assert!(!state(&backend, last).blocks_shutdown());
+        assert_eq!(
+            &*backend.operations.borrow(),
+            &["validate", "create", "validate"]
+        );
+
+        let replacement = |at| recurrence(&Utc, "00:00", 0b1000001, at);
+        let clock = Cell::new(after_reboot);
+        assert!(super::arm(&backend, replacement, || clock.replace(last)).is_err());
+        assert_eq!(backend.read().unwrap().unwrap().plan, saved);
+
+        backend.fail_remove.set(true);
+        assert!(super::arm(&backend, replacement, || after_reboot).is_err());
+        assert_eq!(backend.read().unwrap().unwrap().plan, saved);
+        backend.fail_remove.set(false);
+        super::arm(&backend, replacement, || after_reboot).unwrap();
+        assert_eq!(
+            backend.read().unwrap().unwrap().plan,
+            replacement(after_reboot).unwrap()
+        );
+        assert!(backend.remove_owned(&saved).is_err());
+        disable(&backend).unwrap();
+        assert_eq!(state(&backend, after_reboot), WakeState::Off);
+
+        backend.delay_verification.set(true);
+        assert!(super::arm(&backend, daily, || after_reboot).is_err());
+        assert_eq!(state(&backend, after_reboot), WakeState::Off);
     }
 }

@@ -157,10 +157,15 @@ function renderView(action?: 'sleep' | 'shutdown', editor?: {
 }
 
 describe('PowerBudgetView idle section', () => {
-  it('renders the independent one-time wake schedule with safe initial controls', () => {
+  it('renders one-time and recurring wake choices with safe initial controls', () => {
     const html = renderView();
     expect(html).toContain('Lịch đánh thức máy');
-    expect(html).toContain('Một lịch, chạy một lần');
+    const disabledButtons = html.match(/<button[^>]*disabled=""[^>]*>[\s\S]*?<\/button>/g) ?? [];
+    for (const label of ['Một lần', 'Hằng ngày', 'Chọn ngày']) {
+      expect(disabledButtons.some((button) => button.includes(label))).toBe(true);
+    }
+    expect(html).toContain('Lịch lặp lưu các lần đánh thức trong 30 ngày tới.');
+    expect(html).toContain('Chưa hỗ trợ đánh thức sau một khoảng ngủ.');
     expect(html).toContain('Windows giữ lịch khi WattPulse đã thoát.');
     expect(html).toMatch(/<input[^>]*type="datetime-local"[^>]*disabled=""/);
     expect(html).toMatch(/<button[^>]*type="submit"[^>]*disabled="">Đặt lịch/);

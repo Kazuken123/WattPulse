@@ -760,6 +760,7 @@ export interface WakeScheduleStatus {
   messageVi: string;
   canArm: boolean;
   canDisable: boolean;
+  recurringUntilTs: number | null;
 }
 
 export interface WattPulseBridge {
@@ -795,7 +796,7 @@ export interface WattPulseBridge {
   cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
   cancelSleepShutdownTimer?: () => Promise<{ ok: boolean }>;
   getWakeSchedule?: () => Promise<WakeScheduleStatus>;
-  updateWakeSchedule?: (localTime: string | null) => Promise<WakeScheduleStatus>;
+  updateWakeSchedule?: (localTime: string | null, weekdays?: number) => Promise<WakeScheduleStatus>;
   snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;
   runIdleRuleDiagnostic?: () => Promise<IdleAutomationLiveStatus>;
   readWindowsIdleTimers?: () => Promise<WindowsIdleTimers | null>;
