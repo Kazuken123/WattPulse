@@ -58,6 +58,8 @@ Bản công khai hiện tại: **v2.2.0**.
 
 Khi cập nhật Windows, hãy thoát WattPulse từ khay hệ thống trước khi cài đè bản mới. Các tệp Windows hiện chưa có chữ ký số; mã [SHA-256](https://github.com/Kazuken123/WattPulse/releases/download/v2.2.0/SHA256SUMS.txt) giúp đối chiếu tệp tải về, không thay thế chữ ký số. Microsoft Store chưa có bản công khai được xác nhận.
 
+Người dùng GitHub v2.2.0 cần tự cài một lần khi bản đầu tiên có trình cập nhật được phát hành. Sau đó, bản NSIS và AppImage đủ điều kiện có mục kiểm tra cập nhật trong **Cài đặt → Hệ thống**. [Kênh cập nhật WattPulse](docs/updater-release.md)
+
 [Ghi chú v2.2.0](https://github.com/Kazuken123/WattPulse/releases/tag/v2.2.0) · [Các bản phát hành](https://github.com/Kazuken123/WattPulse/releases) · [Nhật ký thay đổi](CHANGELOG.md)
 
 ## Bắt đầu sử dụng

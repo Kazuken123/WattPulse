@@ -24,6 +24,7 @@ import { ActivityArt, ActivityIcon } from '../components/ActivityArt';
 import { formatVnd } from '../lib/format';
 import { SelectDropdown } from '../components/SelectDropdown';
 import { EnterpriseUnenrollModal } from '../components/EnterpriseUnenrollModal';
+import { UpdateSettings, type Updates } from '../components/UpdateSettings';
 import {
   Button,
   ChoiceChip,
@@ -40,10 +41,12 @@ import {
 export type SettingsSectionId = 'tariff' | 'hud' | 'devices' | 'system' | 'data' | 'account' | 'guide';
 
 interface SettingsViewProps {
+  updates?: Updates;
   section: SettingsSectionId;
   onSectionChange: (section: SettingsSectionId) => void;
   onReplayGuide: (index: number) => void;
   previewScene?: HudPreviewId | null;
+  isPackagedStore?: boolean;
   settings: AppSettings;
   history: HistoryPayload;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
@@ -145,10 +148,12 @@ function FixedPrice({
 }
 
 export function SettingsView({
+  updates,
   section,
   onSectionChange,
   onReplayGuide,
   previewScene,
+  isPackagedStore = false,
   settings,
   history,
   onUpdateSettings,
@@ -304,8 +309,8 @@ export function SettingsView({
   const hasTiers = settings.tariffMode !== 'fixed';
   const genericPlug = smartPlug.provider === 'generic-http';
   const enterprise = settings.enterprise;
-  const isEnterpriseEmployee = enterprise?.appMode === 'enterprise_employee';
-  const tariffLocked = isEmployeeTariffLocked(enterprise);
+  const isEnterpriseEmployee = !isPackagedStore && enterprise?.appMode === 'enterprise_employee';
+  const tariffLocked = !isPackagedStore && isEmployeeTariffLocked(enterprise);
   const privacyInfo = describePrivacyTier(enterprise?.policy?.privacyTier);
   const showSmartPlugForm = smartPlug.enabled || plugConfigOpen;
 
@@ -692,15 +697,44 @@ export function SettingsView({
                   />
                 </div>
               </div>
-              <div className="flex flex-wrap items-end justify-between gap-3">
-                <label className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
-                  {genericPlug ? 'Bearer token của Home Assistant (tùy chọn)' : 'Mã xác thực (tùy chọn)'}
-                  <TextInput type="password" autoComplete="off" {...plugField('password')} />
-                </label>
-                <Button variant="secondary" size="md" leadingIcon="sync" disabled={plugTesting || !smartPlug.host.trim()} onClick={handleTestSmartPlug}>
-                  {plugTesting ? 'Đang kiểm tra…' : 'Kiểm tra kết nối'}
-                </Button>
-              </div>
+              {isPackagedStore ? (
+                <div className="space-y-2 rounded-[var(--ui-radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-[12px] text-[var(--text-secondary)]">
+                  <p>
+                    Bản Microsoft Store chỉ hỗ trợ ổ cắm LAN nội bộ không cần mật khẩu/token qua HTTP để tuân thủ bảo mật.
+                  </p>
+                  {Boolean(smartPlug.password?.trim() || smartPlug.username?.trim()) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[var(--accent-warn)] font-medium">
+                        Đang có thông tin xác thực cũ nên việc đọc ổ cắm đang tạm khóa.
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => updateSmartPlug({ username: '', password: '' })}
+                      >
+                        Xóa mật khẩu đã lưu
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <label className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                    {genericPlug ? 'Bearer token của Home Assistant (tùy chọn)' : 'Mã xác thực (tùy chọn)'}
+                    <TextInput type="password" autoComplete="off" {...plugField('password')} />
+                  </label>
+                  <Button variant="secondary" size="md" leadingIcon="sync" disabled={plugTesting || !smartPlug.host.trim()} onClick={handleTestSmartPlug}>
+                    {plugTesting ? 'Đang kiểm tra…' : 'Kiểm tra kết nối'}
+                  </Button>
+                </div>
+              )}
+              {isPackagedStore && (
+                <div className="flex justify-end">
+                  <Button variant="secondary" size="md" leadingIcon="sync" disabled={plugTesting || !smartPlug.host.trim() || Boolean(smartPlug.password?.trim() || smartPlug.username?.trim())} onClick={handleTestSmartPlug}>
+                    {plugTesting ? 'Đang kiểm tra…' : 'Kiểm tra kết nối'}
+                  </Button>
+                </div>
+              )}
               {!smartPlug.host.trim() && smartPlug.enabled && <p role="status" className={hint}>Nhập địa chỉ ổ cắm để bắt đầu đo.</p>}
             </fieldset>
           </Collapsible>
@@ -851,6 +885,7 @@ export function SettingsView({
       )}
 
       {section === 'system' && (
+      <div className="space-y-4">
       <SurfaceCard padding="md" className="space-y-4">
         <h2 className={heading}>Giao diện và hệ thống</h2>
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -868,16 +903,28 @@ export function SettingsView({
           <p className={hint}>WattPulse chạy gọn dưới khay hệ thống và chỉ hiện HUD nếu bạn đã bật.</p>
         </div>
       </SurfaceCard>
+      {updates && <UpdateSettings updates={updates} automatic={Boolean(settings.automaticUpdateChecks)}
+        onAutomatic={(automaticUpdateChecks) => onUpdateSettings({ automaticUpdateChecks })} />}
+      </div>
       )}
 
       {section === 'data' && (
       <div className="space-y-4">
+        {isPackagedStore && (
+          <SurfaceCard padding="md" className="border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
+            <p className={hint}>
+              Bản Microsoft Store dành cho máy cá nhân. Dữ liệu và cài đặt lưu riêng; không tự chuyển lịch sử từ bản GitHub. Không hỗ trợ Enterprise.
+            </p>
+          </SurfaceCard>
+        )}
         <SurfaceCard padding="md" className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className={heading}>Lịch sử nhập từ Windows</h2>
               <p className={hint}>
-                Đồng bộ nhanh lấy lịch bật, tắt máy 30 ngày từ nhật ký Windows. Đồng bộ SRUM bổ sung lịch sử ứng dụng (cần quyền quản trị viên).
+                {isPackagedStore
+                  ? 'Đồng bộ nhanh lấy lịch bật, tắt máy 30 ngày từ nhật ký Windows (bản Microsoft Store dùng quyền chuẩn nên không mở SRUM UAC).'
+                  : 'Đồng bộ nhanh lấy lịch bật, tắt máy 30 ngày từ nhật ký Windows. Đồng bộ SRUM bổ sung lịch sử ứng dụng (cần quyền quản trị viên).'}
               </p>
             </div>
             {history.taskManagerSync && (
@@ -890,9 +937,11 @@ export function SettingsView({
             <Button variant="secondary" size="sm" leadingIcon="sync" disabled={syncBusy !== null || dataBusy !== null} onClick={() => runSync('quick')}>
               {syncBusy === 'quick' ? 'Đang đồng bộ…' : 'Đồng bộ nhanh'}
             </Button>
-            <Button variant="secondary" size="sm" leadingIcon="shield" disabled={syncBusy !== null || dataBusy !== null} onClick={() => runSync('srum')}>
-              {syncBusy === 'srum' ? 'Đang đồng bộ SRUM…' : 'Đồng bộ SRUM'}
-            </Button>
+            {!isPackagedStore && (
+              <Button variant="secondary" size="sm" leadingIcon="shield" disabled={syncBusy !== null || dataBusy !== null} onClick={() => runSync('srum')}>
+                {syncBusy === 'srum' ? 'Đang đồng bộ SRUM…' : 'Đồng bộ SRUM'}
+              </Button>
+            )}
           </div>
           {!syncBusy && (syncMsg || history.taskManagerSync?.message) && (
             <p role="status" className={`${hint} select-text [overflow-wrap:anywhere]`}>{syncMsg || history.taskManagerSync?.message}</p>
@@ -972,7 +1021,7 @@ export function SettingsView({
               </Button>
             </div>
           ) : (
-            onOpenModeSelector && (
+            !isPackagedStore && onOpenModeSelector && (
               <Button
                 variant="secondary"
                 size="sm"
@@ -984,6 +1033,12 @@ export function SettingsView({
             )
           )}
         </div>
+
+        {isPackagedStore && (
+          <p className="rounded-[var(--ui-radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+            Bản Microsoft Store dành cho máy cá nhân. Dữ liệu và cài đặt lưu riêng; không tự chuyển lịch sử từ bản GitHub. Không hỗ trợ Enterprise.
+          </p>
+        )}
 
         {isEnterpriseEmployee && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">

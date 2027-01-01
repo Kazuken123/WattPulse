@@ -682,6 +682,7 @@ pub struct AppSettings {
     pub hud_width: i32,
     pub hud_position: Option<HudPosition>,
     pub launch_at_startup: bool,
+    pub automatic_update_checks: bool,
     pub power_automation: PowerAutomationSettings,
     pub budget: BudgetSettings,
     pub component_overrides: HashMap<String, ComponentOverride>,
@@ -714,6 +715,7 @@ impl Default for AppSettings {
             hud_width: 412,
             hud_position: None,
             launch_at_startup: true,
+            automatic_update_checks: false,
             power_automation: PowerAutomationSettings::default(),
             budget: BudgetSettings::default(),
             component_overrides: HashMap::new(),
@@ -1091,6 +1093,8 @@ pub struct LiveSnapshot {
     pub smart_plug: Option<SmartPlugLiveStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery: Option<BatteryTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_packaged_store: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1223,6 +1227,8 @@ pub struct InitialStatePayload {
     pub settings: AppSettings,
     pub snapshot: Option<LiveSnapshot>,
     pub history: HistoryPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_packaged_store: Option<bool>,
 }
 
 #[cfg(test)]

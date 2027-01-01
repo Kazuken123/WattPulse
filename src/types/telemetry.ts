@@ -585,6 +585,7 @@ export interface LiveSnapshot {
   budget?: BudgetProgressSummary;
   smartPlug?: SmartPlugLiveStatus | null;
   battery?: BatteryTelemetry | null;
+  isPackagedStore?: boolean;
 }
 
 export type HistoryDataSource = 'live' | 'windows-eventlog' | 'srum-taskmgr' | 'mixed';
@@ -709,6 +710,7 @@ export interface HudPosition {
 }
 
 export interface AppSettings {
+  automaticUpdateChecks?: boolean;
   tariffMode: TariffMode;
   fixedRateVnd: number;
   vatPercent: number;
@@ -749,6 +751,7 @@ export interface WattPulseBridge {
     settings: AppSettings;
     snapshot: LiveSnapshot | null;
     history: HistoryPayload;
+    isPackagedStore?: boolean;
   }>;
   onTick: (cb: (snapshot: LiveSnapshot) => void) => () => void;
   onHistoryUpdate: (cb: (history: HistoryPayload) => void) => () => void;

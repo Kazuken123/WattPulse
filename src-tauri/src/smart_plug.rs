@@ -51,11 +51,14 @@ fn normalize_http_base(host: &str, port: Option<u16>) -> String {
 }
 
 fn http_get_json(url: &str, bearer_or_pass: Option<&str>) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(1800))
         .timeout_read(Duration::from_millis(2200))
-        .timeout(Duration::from_millis(3200))
-        .build();
+        .timeout(Duration::from_millis(3200));
+    if crate::msix::is_packaged_msix() {
+        builder = builder.redirects(0);
+    }
+    let agent = builder.build();
 
     let mut req = agent.get(url);
     if let Some(tok) = bearer_or_pass {
@@ -194,7 +197,171 @@ pub fn parse_tapo_json(v: &Value) -> Option<(f64, Option<f64>, Option<f64>)> {
     parse_tapo_reading(v).map(|r| (r.watts, r.voltage_v, r.current_a))
 }
 
+fn is_lan_or_local_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost")
+        || h.to_ascii_lowercase().ends_with(".local")
+        || (!h.contains('.') && !h.contains(':'))
+    {
+        return !h.is_empty();
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                    || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+            }
+        };
+    }
+    false
+}
+
+/// Validates Smart Plug host/URL for Microsoft Store builds:
+/// rejects embedded userinfo (`user:pass@`), obvious query/fragment auth tokens,
+/// and non-LAN hosts so unauthenticated local LAN polling stays safe.
+pub fn validate_store_smart_plug_host(is_packaged: bool, host: &str) -> Result<(), String> {
+    if !is_packaged {
+        return Ok(());
+    }
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let after_scheme = if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if trimmed.contains("://") {
+        return Err("Bản Microsoft Store chỉ hỗ trợ http:// hoặc https:// cho ổ cắm LAN.".into());
+    } else {
+        trimmed
+    };
+
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.contains('@') {
+        return Err(
+            "Bản Microsoft Store không cho phép nhúng tên đăng nhập/mật khẩu trong URL ổ cắm."
+                .into(),
+        );
+    }
+
+    let lower = after_scheme.to_ascii_lowercase();
+    if let Some(q_idx) = lower.find(['?', '#']) {
+        let query_frag = &lower[q_idx..];
+        const TOKEN_KEYS: &[&str] = &[
+            "token=",
+            "auth=",
+            "password=",
+            "pass=",
+            "passwd=",
+            "secret=",
+            "key=",
+            "api_key=",
+            "apikey=",
+            "access_token=",
+            "bearer=",
+        ];
+        if TOKEN_KEYS.iter().any(|k| query_frag.contains(k)) {
+            return Err(
+                "Bản Microsoft Store không cho phép nhúng mã xác thực/token trong URL ổ cắm."
+                    .into(),
+            );
+        }
+    }
+
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+
+    if !is_lan_or_local_host(host_only) {
+        return Err(
+            "Bản Microsoft Store chỉ cho phép địa chỉ ổ cắm trong mạng LAN nội bộ (ví dụ 192.168.x.x, 10.x.x.x, localhost hoặc .local)."
+                .into(),
+        );
+    }
+
+    Ok(())
+}
+
+/// Store MSIX policy 10.5.4 guard: refuse sending non-empty username/password/bearer tokens
+/// over plaintext HTTP or persisting unencrypted plug credentials in Store builds.
+pub fn validate_store_smart_plug_config(
+    is_packaged: bool,
+    cfg: &SmartPlugSettings,
+) -> Result<(), String> {
+    if !is_packaged {
+        return Ok(());
+    }
+    let has_user = !cfg.username.as_deref().unwrap_or("").trim().is_empty();
+    let has_pass = !cfg.password.as_deref().unwrap_or("").trim().is_empty();
+    if has_user || has_pass {
+        return Err(
+            "Bản Microsoft Store tạm tắt chế độ ổ cắm thông minh có mật khẩu/token qua HTTP. Hãy xóa mật khẩu/token để dùng ổ cắm LAN không xác thực."
+                .into(),
+        );
+    }
+    validate_store_smart_plug_host(true, &cfg.host)
+}
+
+/// Pre-persistence guard for `update_settings` IPC patches in Microsoft Store builds.
+pub fn validate_store_smart_plug_patch(is_packaged: bool, patch: &Value) -> Result<(), String> {
+    if !is_packaged {
+        return Ok(());
+    }
+    let Some(sp) = patch.get("smartPlug").and_then(|v| v.as_object()) else {
+        return Ok(());
+    };
+    if let Some(u) = sp.get("username").and_then(|v| v.as_str()) {
+        if !u.trim().is_empty() {
+            return Err(
+                "Bản Microsoft Store không cho phép lưu tên đăng nhập ổ cắm thông minh."
+                    .into(),
+            );
+        }
+    }
+    if let Some(p) = sp.get("password").and_then(|v| v.as_str()) {
+        if !p.trim().is_empty() {
+            return Err(
+                "Bản Microsoft Store không cho phép lưu mật khẩu/token ổ cắm thông minh."
+                    .into(),
+            );
+        }
+    }
+    if let Some(h) = sp.get("host").and_then(|v| v.as_str()) {
+        validate_store_smart_plug_host(true, h)?;
+    }
+    Ok(())
+}
+
 pub fn poll_smart_plug(cfg: &SmartPlugSettings) -> SmartPlugTestResult {
+    if let Err(msg) = validate_store_smart_plug_config(crate::msix::is_packaged_msix(), cfg) {
+        return SmartPlugTestResult {
+            ok: false,
+            watts: None,
+            voltage_v: None,
+            current_a: None,
+            energy_kwh: None,
+            energy_counter_kind: None,
+            month_energy_kwh: None,
+            provider_label: None,
+            error: Some(msg),
+        };
+    }
+
     let host = cfg.host.trim();
     if host.is_empty() {
         return SmartPlugTestResult {
@@ -457,5 +624,51 @@ mod tests {
         let ha = json!({ "entity_id": "sensor.pc_power", "state": "139.2" });
         let w_ha = extract_json_number_by_path(&ha, "state").unwrap();
         assert!((w_ha - 139.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn store_build_blocks_authenticated_smart_plug_and_allows_unauthenticated_lan() {
+        let mut cfg = SmartPlugSettings {
+            enabled: true,
+            provider: "shelly".into(),
+            host: "192.168.1.50".into(),
+            port: Some(80),
+            ..SmartPlugSettings::default()
+        };
+        assert!(validate_store_smart_plug_config(true, &cfg).is_ok());
+
+        cfg.password = Some("ha_secret_token".into());
+        assert!(validate_store_smart_plug_config(true, &cfg).is_err());
+        assert!(validate_store_smart_plug_config(false, &cfg).is_ok());
+
+        cfg.password = None;
+        cfg.username = Some("admin".into());
+        assert!(validate_store_smart_plug_config(true, &cfg).is_err());
+
+        // URL userinfo, query tokens, and public hosts must be rejected in Store builds
+        cfg.username = None;
+        cfg.host = "http://user:pass@192.168.1.50".into();
+        assert!(validate_store_smart_plug_config(true, &cfg).is_err());
+
+        cfg.host = "http://192.168.1.50/rpc?token=secret123".into();
+        assert!(validate_store_smart_plug_config(true, &cfg).is_err());
+
+        cfg.host = "https://plug.example.com".into();
+        assert!(validate_store_smart_plug_config(true, &cfg).is_err());
+
+        cfg.host = "shelly-desk.local".into();
+        assert!(validate_store_smart_plug_config(true, &cfg).is_ok());
+
+        // Pre-persistence IPC patch guard must reject non-empty credentials & unsafe URLs,
+        // while allowing clearing credentials (empty strings) and LAN hosts
+        let bad_patch = json!({ "smartPlug": { "password": "secret" } });
+        assert!(validate_store_smart_plug_patch(true, &bad_patch).is_err());
+        assert!(validate_store_smart_plug_patch(false, &bad_patch).is_ok());
+
+        let bad_host_patch = json!({ "smartPlug": { "host": "http://192.168.1.50/?api_key=abc" } });
+        assert!(validate_store_smart_plug_patch(true, &bad_host_patch).is_err());
+
+        let clear_patch = json!({ "smartPlug": { "username": "", "password": "", "host": "192.168.1.50" } });
+        assert!(validate_store_smart_plug_patch(true, &clear_patch).is_ok());
     }
 }

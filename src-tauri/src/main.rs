@@ -15,6 +15,8 @@ mod windows_idle_timers;
 #[cfg(windows)]
 mod system_power_request;
 mod media_activity;
+#[allow(dead_code)]
+mod msix;
 mod savings;
 mod sensors;
 mod sleep;
@@ -25,6 +27,7 @@ mod tariff;
 mod thermal;
 mod thermal_history;
 mod types;
+mod updater;
 
 #[cfg(target_os = "windows")]
 use std::ffi::OsString;
@@ -110,7 +113,7 @@ impl AppCore {
         );
         self.store.save_settings();
         let saved = self.store.settings().clone();
-        let _ = app.emit("wattpulse:settings", &saved);
+        emit_settings(&app, &saved);
         self.publish_idle_status(app, now_ms);
         saved
     }
@@ -175,40 +178,47 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-fn wattpulse_data_dir() -> PathBuf {
+fn wattpulse_data_dir() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
-        // Keep 100% identical data path `%APPDATA%\wattpulse\data` so existing history migrates automatically!
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join("wattpulse").join("data");
-        }
+        let local_appdata = std::env::var("LOCALAPPDATA").ok();
+        let appdata = std::env::var("APPDATA").ok();
+        return msix::resolve_windows_data_dir(
+            msix::is_packaged_msix(),
+            msix::current_package_family_name().as_deref(),
+            local_appdata.as_deref(),
+            appdata.as_deref(),
+        );
     }
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
+            return Ok(PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
                 .join("wattpulse")
-                .join("data");
+                .join("data"));
         }
     }
     #[cfg(target_os = "linux")]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("wattpulse").join("data");
+                return Ok(PathBuf::from(xdg).join("wattpulse").join("data"));
             }
         }
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
+            return Ok(PathBuf::from(home)
                 .join(".local")
                 .join("share")
                 .join("wattpulse")
-                .join("data");
+                .join("data"));
         }
     }
-    PathBuf::from("data")
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(PathBuf::from("data"))
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -266,6 +276,11 @@ const LEGACY_ELECTRON_STARTUP_VALUES: &[&str] = &[
 
 #[cfg(target_os = "windows")]
 fn sync_startup(enabled: bool) {
+    if msix::is_packaged_msix() {
+        let _ = msix::sync_packaged_startup(msix::STORE_STARTUP_TASK_ID, enabled);
+        return;
+    }
+
     let run_key = r"Software\Microsoft\Windows\CurrentVersion\Run";
     let approved_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
@@ -330,6 +345,9 @@ fn sync_startup(enabled: bool) {
 
 #[cfg(target_os = "windows")]
 fn register_protocol_and_aumid() {
+    if msix::is_packaged_msix() {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         let exe_s = exe.to_string_lossy().into_owned();
         // Register wattpulse:// protocol for Windows 11 Toast Dismiss button
@@ -577,7 +595,7 @@ fn handle_protocol_args(app: &AppHandle, args: &[String]) {
                         None
                     };
                     if let Some(s) = saved {
-                        let _ = app.emit("wattpulse:settings", &s);
+                        emit_settings(&app, &s);
                     }
                 }
             } else if trimmed.eq_ignore_ascii_case("cancel-power") {
@@ -623,6 +641,49 @@ fn url_decode_simple(s: &str) -> String {
 // Tauri v2 Commands (1:1 parity with src/lib/bridge.ts)
 // ============================================================================
 
+fn sanitize_settings_for_store(
+    is_packaged: bool,
+    settings: &AppSettings,
+    packaged_startup_enabled: bool,
+) -> AppSettings {
+    let mut out = settings.clone();
+    if is_packaged {
+        out.launch_at_startup = packaged_startup_enabled;
+        out.enterprise.app_mode = msix::effective_app_mode_for_ui(true, &out.enterprise.app_mode);
+        if out
+            .smart_plug
+            .username
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        {
+            out.smart_plug.username = Some("[REDACTED]".to_string());
+        }
+        if out
+            .smart_plug
+            .password
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            out.smart_plug.password = Some("[REDACTED]".to_string());
+        }
+    }
+    out
+}
+
+fn ui_settings_snapshot(settings: &AppSettings) -> AppSettings {
+    let packaged = msix::is_packaged_msix();
+    let startup_enabled = if packaged {
+        msix::query_packaged_startup_state(msix::STORE_STARTUP_TASK_ID).is_enabled()
+    } else {
+        settings.launch_at_startup
+    };
+    sanitize_settings_for_store(packaged, settings, startup_enabled)
+}
+
+fn emit_settings(app: &AppHandle, settings: &AppSettings) {
+    let _ = app.emit("wattpulse:settings", &ui_settings_snapshot(settings));
+}
+
 #[tauri::command]
 fn get_initial_state(state: tauri::State<'_, SharedState>) -> Result<InitialStatePayload, String> {
     let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
@@ -632,9 +693,14 @@ fn get_initial_state(state: tauri::State<'_, SharedState>) -> Result<InitialStat
         core.store.strip_sent_icons_from_snapshot(snap);
     }
     Ok(InitialStatePayload {
-        settings: core.store.settings().clone(),
+        settings: ui_settings_snapshot(core.store.settings()),
         snapshot,
         history,
+        is_packaged_store: if msix::is_packaged_msix() {
+            Some(true)
+        } else {
+            None
+        },
     })
 }
 
@@ -658,10 +724,18 @@ fn open_windows_power_settings() -> bool {
 fn update_settings(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
-    patch: serde_json::Value,
+    mut patch: serde_json::Value,
 ) -> Result<AppSettings, String> {
     let startup_changed = patch.get("launchAtStartup").is_some();
-    let (saved, hud_data) = {
+    if msix::is_packaged_msix() {
+        smart_plug::validate_store_smart_plug_patch(true, &patch)?;
+        if !startup_changed {
+            if let Some(obj) = patch.as_object_mut() {
+                obj.remove("launchAtStartup");
+            }
+        }
+    }
+    let (mut saved, hud_data) = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         let saved = merge_dashboard_settings(&mut core.store, patch);
         core.automation.configure_orca_power(&saved.power_automation.idle_policy);
@@ -675,12 +749,42 @@ fn update_settings(
             }
         }
         let hud_data = core.build_hud();
-        let _ = app.emit("wattpulse:settings", &saved);
         (saved, hud_data)
     };
-    if startup_changed {
+    if msix::is_packaged_msix() {
+        if startup_changed {
+            match msix::sync_packaged_startup(
+                msix::STORE_STARTUP_TASK_ID,
+                saved.launch_at_startup,
+            ) {
+                Ok(actual) => {
+                    if actual != saved.launch_at_startup {
+                        saved.launch_at_startup = actual;
+                        if let Ok(mut core) = state.core.lock() {
+                            core.store.settings_mut().launch_at_startup = actual;
+                            core.store.save_settings();
+                        }
+                    }
+                }
+                Err(err) => {
+                    let actual = msix::query_packaged_startup_state(msix::STORE_STARTUP_TASK_ID)
+                        .is_enabled();
+                    saved.launch_at_startup = actual;
+                    if let Ok(mut core) = state.core.lock() {
+                        core.store.settings_mut().launch_at_startup = actual;
+                        core.store.save_settings();
+                    }
+                    let snap = ui_settings_snapshot(&saved);
+                    emit_settings(&app, &snap);
+                    return Err(err);
+                }
+            }
+        }
+        saved = ui_settings_snapshot(&saved);
+    } else if startup_changed {
         sync_startup(saved.launch_at_startup);
     }
+    emit_settings(&app, &saved);
     state.hud.update(hud_data);
     Ok(saved)
 }
@@ -712,7 +816,7 @@ fn apply_power_mode(
         core.apply_user_power_mode(&mode)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     if let Some(s) = snap_emit {
         let _ = app.emit("wattpulse:tick", &s);
     }
@@ -799,8 +903,9 @@ fn toggle_protect_app(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
-    Ok(saved)
+    let snap = ui_settings_snapshot(&saved);
+    emit_settings(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -821,8 +926,9 @@ fn toggle_boost_app(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
-    Ok(saved)
+    let snap = ui_settings_snapshot(&saved);
+    emit_settings(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -883,7 +989,8 @@ fn set_keep_awake_oneshot(
     label: Option<String>,
 ) -> Result<AppSettings, String> {
     let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-    Ok(core.update_keep_awake_oneshot(&app, Local::now().timestamp_millis(), duration_min, until_ms, label))
+    let saved = core.update_keep_awake_oneshot(&app, Local::now().timestamp_millis(), duration_min, until_ms, label);
+    Ok(ui_settings_snapshot(&saved))
 }
 
 #[tauri::command]
@@ -1080,8 +1187,9 @@ fn dismiss_alert(
         }
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
-    Ok(saved)
+    let snap = ui_settings_snapshot(&saved);
+    emit_settings(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1096,8 +1204,9 @@ fn restore_dismissed_alerts(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
-    Ok(saved)
+    let snap = ui_settings_snapshot(&saved);
+    emit_settings(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1153,6 +1262,13 @@ async fn sync_task_manager_srum(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
 ) -> Result<SrumCmdResult, String> {
+    if !msix::srum_uac_allowed(msix::is_packaged_msix()) {
+        return Ok(SrumCmdResult {
+            ok: false,
+            status: None,
+            error: Some(msix::store_srum_blocked_message().into()),
+        });
+    }
     let core_arc = state.core.clone();
     let app_clone = app.clone();
 
@@ -1216,7 +1332,7 @@ fn toggle_hud(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(saved.hud_visible)
 }
 
@@ -1232,7 +1348,7 @@ fn snap_hud_top_right(app: AppHandle, state: tauri::State<'_, SharedState>) -> R
     };
     state.hud.update(hud_data);
     state.hud.snap_top_right();
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(())
 }
 
@@ -1268,7 +1384,7 @@ fn hud_drag_end(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(Some(pos))
 }
 
@@ -1288,7 +1404,7 @@ fn set_hud_width(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(clamped)
 }
 
@@ -1307,7 +1423,7 @@ fn set_hud_click_through(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(())
 }
 
@@ -1326,7 +1442,7 @@ fn set_hud_expanded(
         (s, hd)
     };
     state.hud.update(hud_data);
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(())
 }
 
@@ -1420,12 +1536,14 @@ fn set_app_mode_personal(
 ) -> Result<EnterpriseActionResult, String> {
     let saved = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-        if core.store.settings().enterprise.app_mode == "enterprise_employee"
+        if msix::is_enterprise_allowed(msix::is_packaged_msix())
+            && core.store.settings().enterprise.app_mode == "enterprise_employee"
             && core.store.settings().enterprise.policy.require_admin_to_unenroll
         {
+            let snap = ui_settings_snapshot(core.store.settings());
             return Ok(EnterpriseActionResult {
                 ok: false,
-                settings: Some(core.store.settings().clone()),
+                settings: Some(snap),
                 error: Some(
                     "Máy đang thuộc quản lý Doanh nghiệp. Cần xác thực Quản trị viên hoặc Mã gỡ (Unenroll OTP) để đổi chế độ."
                         .into(),
@@ -1437,10 +1555,11 @@ fn set_app_mode_personal(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
+    let snap = ui_settings_snapshot(&saved);
+    emit_settings(&app, &snap);
     Ok(EnterpriseActionResult {
         ok: true,
-        settings: Some(saved),
+        settings: Some(snap),
         error: None,
         requires_totp: None,
     })
@@ -1451,6 +1570,14 @@ fn open_mode_selector(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
 ) -> Result<EnterpriseActionResult, String> {
+    if !msix::is_enterprise_allowed(msix::is_packaged_msix()) {
+        return Ok(EnterpriseActionResult {
+            ok: false,
+            settings: None,
+            error: Some(msix::store_enterprise_disabled_message().into()),
+            requires_totp: None,
+        });
+    }
     let saved = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         if core.store.settings().enterprise.app_mode == "enterprise_employee"
@@ -1470,7 +1597,7 @@ fn open_mode_selector(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(EnterpriseActionResult {
         ok: true,
         settings: Some(saved),
@@ -1485,6 +1612,14 @@ fn set_app_mode_admin_portal(
     state: tauri::State<'_, SharedState>,
     server_url: Option<String>,
 ) -> Result<EnterpriseActionResult, String> {
+    if !msix::is_enterprise_allowed(msix::is_packaged_msix()) {
+        return Ok(EnterpriseActionResult {
+            ok: false,
+            settings: None,
+            error: Some(msix::store_enterprise_disabled_message().into()),
+            requires_totp: None,
+        });
+    }
     let saved = {
         let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
         if core.store.settings().enterprise.app_mode == "enterprise_employee"
@@ -1509,7 +1644,7 @@ fn set_app_mode_admin_portal(
         core.store.save_settings();
         core.store.settings().clone()
     };
-    let _ = app.emit("wattpulse:settings", &saved);
+    emit_settings(&app, &saved);
     Ok(EnterpriseActionResult {
         ok: true,
         settings: Some(saved),
@@ -1524,6 +1659,14 @@ async fn enterprise_enroll(
     state: tauri::State<'_, SharedState>,
     req: EnrollRequest,
 ) -> Result<EnterpriseActionResult, String> {
+    if !msix::is_enterprise_allowed(msix::is_packaged_msix()) {
+        return Ok(EnterpriseActionResult {
+            ok: false,
+            settings: None,
+            error: Some(msix::store_enterprise_disabled_message().into()),
+            requires_totp: None,
+        });
+    }
     let core_arc = state.core.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1579,7 +1722,7 @@ async fn enterprise_enroll(
                     let _ = send_heartbeat(&base_url, &resp.device_token, &hb);
                 }
 
-                let _ = app_clone.emit("wattpulse:settings", &saved);
+                emit_settings(&app_clone, &saved);
                 EnterpriseActionResult {
                     ok: true,
                     settings: Some(saved),
@@ -1605,6 +1748,14 @@ async fn enterprise_unenroll(
     state: tauri::State<'_, SharedState>,
     req: UnenrollRequest,
 ) -> Result<EnterpriseActionResult, String> {
+    if !msix::is_enterprise_allowed(msix::is_packaged_msix()) {
+        return Ok(EnterpriseActionResult {
+            ok: false,
+            settings: None,
+            error: Some(msix::store_enterprise_disabled_message().into()),
+            requires_totp: None,
+        });
+    }
     let core_arc = state.core.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1654,7 +1805,7 @@ async fn enterprise_unenroll(
                     core.store.save_settings();
                     core.store.settings().clone()
                 };
-                let _ = app_clone.emit("wattpulse:settings", &saved);
+                emit_settings(&app_clone, &saved);
                 EnterpriseActionResult {
                     ok: true,
                     settings: Some(saved),
@@ -1679,6 +1830,14 @@ async fn enterprise_sync_now(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
 ) -> Result<EnterpriseActionResult, String> {
+    if !msix::is_enterprise_allowed(msix::is_packaged_msix()) {
+        return Ok(EnterpriseActionResult {
+            ok: false,
+            settings: None,
+            error: Some(msix::store_enterprise_disabled_message().into()),
+            requires_totp: None,
+        });
+    }
     let core_arc = state.core.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1716,7 +1875,7 @@ async fn enterprise_sync_now(
                     core.store.save_settings();
                     core.store.settings().clone()
                 };
-                let _ = app_clone.emit("wattpulse:settings", &saved);
+                emit_settings(&app_clone, &saved);
                 EnterpriseActionResult {
                     ok: true,
                     settings: Some(saved),
@@ -1731,7 +1890,7 @@ async fn enterprise_sync_now(
                     core.store.save_settings();
                     core.store.settings().clone()
                 };
-                let _ = app_clone.emit("wattpulse:settings", &saved);
+                emit_settings(&app_clone, &saved);
                 EnterpriseActionResult {
                     ok: false,
                     settings: Some(saved),
@@ -1757,9 +1916,10 @@ fn main() {
     register_protocol_and_aumid();
 
     let args: Vec<String> = std::env::args().collect();
-    let is_autostart = args.iter().any(|a| a.eq_ignore_ascii_case("--autostart"));
+    let is_autostart = msix::is_startup_activated(&args, msix::is_winrt_startup_activation());
 
-    let data_dir = wattpulse_data_dir();
+    let data_dir = wattpulse_data_dir()
+        .expect("Failed to resolve WattPulse data directory");
     let mut store =
         EnergyStore::open(&data_dir).expect("Failed to open WattPulse SQLite database");
     let startup_now_ms = Local::now().timestamp_millis();
@@ -1776,7 +1936,9 @@ fn main() {
         store.save_settings();
     }
     let init_settings = store.settings().clone();
-    sync_startup(init_settings.launch_at_startup);
+    if msix::should_sync_startup_on_boot(msix::is_packaged_msix()) {
+        sync_startup(init_settings.launch_at_startup);
+    }
 
     let controller = WindowsSystemController::default();
     #[cfg(windows)]
@@ -1801,7 +1963,10 @@ fn main() {
     let dash_for_setup = dashboard_open.clone();
     let init_args = args.clone();
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "github-updater")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let has_proto = argv.iter().any(|a| a.to_lowercase().contains("wattpulse://"));
@@ -1838,7 +2003,7 @@ fn main() {
                             c.store.settings_mut().hud_position = Some(HudPosition { x, y });
                             c.store.save_settings();
                             let s = c.store.settings().clone();
-                            let _ = app_hud_cb.emit("wattpulse:settings", &s);
+                            emit_settings(&app_hud_cb, &s);
                         }
                     }
                     HudEvent::WidthChanged(w) => {
@@ -1846,7 +2011,7 @@ fn main() {
                             c.store.settings_mut().hud_width = w;
                             c.store.save_settings();
                             let s = c.store.settings().clone();
-                            let _ = app_hud_cb.emit("wattpulse:settings", &s);
+                            emit_settings(&app_hud_cb, &s);
                         }
                     }
                     HudEvent::ToggleExpanded(exp) => {
@@ -1859,7 +2024,7 @@ fn main() {
                             if let Some(st) = app_hud_cb.try_state::<SharedState>() {
                                 st.hud.update(hd);
                             }
-                            let _ = app_hud_cb.emit("wattpulse:settings", &s);
+                            emit_settings(&app_hud_cb, &s);
                         }
                     }
                     HudEvent::ToggleVisibleHotkey => {
@@ -1873,7 +2038,7 @@ fn main() {
                             if let Some(st) = app_hud_cb.try_state::<SharedState>() {
                                 st.hud.update(hd);
                             }
-                            let _ = app_hud_cb.emit("wattpulse:settings", &s);
+                            emit_settings(&app_hud_cb, &s);
                         }
                     }
                 }
@@ -1886,6 +2051,7 @@ fn main() {
                 quitting: quitting_for_setup.clone(),
                 dashboard_open: dash_for_setup.clone(),
             });
+            updater::setup(&app_handle);
 
             // 2. System Tray Icon & Context Menu
             let mi_open = MenuItem::with_id(app, "open", "Mở WattPulse Dashboard", true, None::<&str>)?;
@@ -1926,7 +2092,7 @@ fn main() {
                                 c.apply_user_power_mode(&mode)
                             };
                             st.hud.update(hd);
-                            let _ = app.emit("wattpulse:settings", &saved);
+                            emit_settings(&app, &saved);
                             if let Some(s) = snap_emit {
                                 let _ = app.emit("wattpulse:tick", &s);
                             }
@@ -1944,7 +2110,7 @@ fn main() {
                                 (sc, hd)
                             };
                             st.hud.update(hd);
-                            let _ = app.emit("wattpulse:settings", &saved);
+                            emit_settings(&app, &saved);
                         }
                     }
                     "snap_hud" => {
@@ -1959,7 +2125,7 @@ fn main() {
                             };
                             st.hud.update(hd);
                             st.hud.snap_top_right();
-                            let _ = app.emit("wattpulse:settings", &saved);
+                            emit_settings(&app, &saved);
                         }
                     }
                     "keep_awake_30m" | "keep_awake_60m" | "keep_awake_off" => {
@@ -2034,7 +2200,7 @@ fn main() {
             }
 
             // 3b. Dedicated Enterprise Employee Telemetry Heartbeat Thread (Zero UI blocking!)
-            {
+            if msix::is_enterprise_allowed(msix::is_packaged_msix()) {
                 let core_ent = core_for_setup.clone();
                 let quit_ent = quitting_for_setup.clone();
                 let app_ent = app_handle.clone();
@@ -2065,7 +2231,7 @@ fn main() {
                                         }
                                         c.store.save_settings();
                                         let sc = c.store.settings().clone();
-                                        let _ = app_ent.emit("wattpulse:settings", &sc);
+                                        emit_settings(&app_ent, &sc);
                                     }
                                 }
                                 Err(err) => {
@@ -2074,7 +2240,7 @@ fn main() {
                                             Some(err);
                                         c.store.save_settings();
                                         let sc = c.store.settings().clone();
-                                        let _ = app_ent.emit("wattpulse:settings", &sc);
+                                        emit_settings(&app_ent, &sc);
                                     }
                                 }
                             }
@@ -2296,7 +2462,7 @@ fn main() {
                                     let _ = app_t.emit("wattpulse:history", &history);
                                 }
                                 if let Some(settings) = settings_emit {
-                                    let _ = app_t.emit("wattpulse:settings", &settings);
+                                    emit_settings(&app_t, &settings);
                                 }
                             }
                             (hd, backfill_meta, wake_ctx)
@@ -2362,7 +2528,7 @@ fn main() {
                                         let _ = app_wk.emit("wattpulse:history", &h);
                                         if settings_changed {
                                             let sc = c.store.settings().clone();
-                                            let _ = app_wk.emit("wattpulse:settings", &sc);
+                                            emit_settings(&app_wk, &sc);
                                         }
                                     }
                                 }
@@ -2386,6 +2552,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updater::updater_status,
+            updater::updater_action,
             get_initial_state,
             update_settings,
             apply_power_mode,
@@ -2504,6 +2672,28 @@ mod tests {
         super::apply_keep_awake_oneshot_mutation(&mut pol, now_ms, None, None, None);
         assert_eq!(pol.one_shot_until_ms, None);
         assert_eq!(pol.one_shot_label, None);
+    }
+
+    #[test]
+    fn store_sanitizer_redacts_smart_plug_and_forces_personal_mode() {
+        let mut raw = crate::types::AppSettings::default();
+        raw.launch_at_startup = true;
+        raw.enterprise.app_mode = "enterprise_employee".into();
+        raw.smart_plug.username = Some("admin".into());
+        raw.smart_plug.password = Some("secret-token".into());
+
+        let sanitized = super::sanitize_settings_for_store(true, &raw, false);
+        assert!(!sanitized.launch_at_startup);
+        assert_eq!(sanitized.enterprise.app_mode, "personal");
+        assert_eq!(sanitized.smart_plug.username.as_deref(), Some("[REDACTED]"));
+        assert_eq!(sanitized.smart_plug.password.as_deref(), Some("[REDACTED]"));
+
+        // Non-packaged desktop keeps raw settings untouched
+        let unpackaged = super::sanitize_settings_for_store(false, &raw, false);
+        assert!(unpackaged.launch_at_startup);
+        assert_eq!(unpackaged.enterprise.app_mode, "enterprise_employee");
+        assert_eq!(unpackaged.smart_plug.username.as_deref(), Some("admin"));
+        assert_eq!(unpackaged.smart_plug.password.as_deref(), Some("secret-token"));
     }
 
     #[test]
