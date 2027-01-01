@@ -54,11 +54,11 @@ jobs:
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           tag="$INPUT_TAG"
-          if [[ "$REF_TYPE" == tag }}; then tag="$REF_NAME"; fi
+          if [[ "$REF_TYPE" == tag ]]; then tag="$REF_NAME"; fi
           node scripts/release-update.mjs validate "$tag"
           test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)"
           git merge-base --is-ancestor HEAD origin/main
-          if [[ "$SIGNED_UPDATER" == true }}; then node scripts/release-update.mjs validate-notes; fi
+          if [[ "$SIGNED_UPDATER" == true ]]; then node scripts/release-update.mjs validate-notes; fi
           if gh release view "$tag" >/dev/null 2>&1; then
             echo 'A release already exists for this tag' >&2
             exit 1
@@ -150,7 +150,7 @@ jobs:
         if: runner.os != 'macOS' && !inputs.signed_updater
         run: |
           bundle=appimage
-          if [[ "$RUNNER_OS" == Windows }}; then bundle=nsis; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then bundle=nsis; fi
           npm run tauri -- build --bundles "$bundle" --config tauri.ci.conf.json
       - name: Test updater runtime
         if: runner.os != 'macOS' && inputs.signed_updater
@@ -169,12 +169,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" || -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" }}; then
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" || -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]]; then
             echo 'Updater signing configuration is incomplete' >&2
             exit 1
           fi
           bundle=appimage
-          if [[ "$RUNNER_OS" == Windows }}; then bundle=nsis; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then bundle=nsis; fi
           npm run tauri -- bundle --features github-updater --bundles "$bundle" --config tauri.updater.conf.json
       - name: Stage NSIS
         if: runner.os == 'Windows'
@@ -218,7 +218,7 @@ jobs:
           SIGNED_UPDATER: ${{ inputs.signed_updater || false }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          if [[ "$SIGNED_UPDATER" == true }}; then
+          if [[ "$SIGNED_UPDATER" == true ]]; then
             gh release create "$RELEASE_TAG" release-staging/* --verify-tag --draft --notes "$RELEASE_NOTES" --title "WattPulse $RELEASE_TAG"
           else
             gh release create "$RELEASE_TAG" release-staging/* --verify-tag --draft --generate-notes --title "WattPulse $RELEASE_TAG"

@@ -251,6 +251,13 @@ impl SystemPowerRequest {
         false
     }
 
+    // A pending request matters even if Windows has not acknowledged it yet.
+    #[cfg(feature = "github-updater")]
+    pub fn blocks_update(&self) -> bool {
+        let Ok(sources) = self.0.try_lock() else { return true };
+        sources.compute.max(sources.orca).is_some_and(|until| until > Instant::now())
+    }
+
     pub fn active(&self) -> bool {
         self.source_active(false)
     }
@@ -377,6 +384,26 @@ mod tests {
             received.into_iter().collect::<Vec<_>>(),
             ["open", "set", "clear-failed", "close"]
         );
+    }
+
+    #[cfg(feature = "github-updater")]
+    #[test]
+    fn updater_defers_for_pending_native_requests_even_before_acknowledgement() {
+        let request = SystemPowerRequest::default();
+        assert!(!request.blocks_update());
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut sources = request.0.lock().unwrap();
+        assert!(request.blocks_update());
+        sources.compute = Some(until);
+        drop(sources);
+        assert!(request.blocks_update());
+        let mut sources = request.0.lock().unwrap();
+        sources.compute = None;
+        sources.orca = Some(until);
+        drop(sources);
+        assert!(request.blocks_update());
+        request.0.lock().unwrap().orca = Some(Instant::now());
+        assert!(!request.blocks_update());
     }
 
     #[test]
