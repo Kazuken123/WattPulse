@@ -22,6 +22,7 @@ mod sensors;
 mod sleep;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sleep_shutdown;
+mod wake_schedule;
 mod smart_plug;
 mod srum;
 mod tariff;
@@ -922,6 +923,52 @@ fn cancel_sleep_shutdown_timer(app: AppHandle, state: tauri::State<'_, SharedSta
 }
 
 #[tauri::command]
+async fn get_wake_schedule() -> Result<wake_schedule::WakeScheduleStatus, String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(wake_schedule::windows::status)
+        .await
+        .map_err(|error| error.to_string());
+    #[cfg(not(windows))]
+    Ok(wake_schedule::WakeScheduleStatus::unavailable(
+        "Lịch đánh thức hiện chỉ hỗ trợ Windows.",
+    ))
+}
+
+#[tauri::command]
+async fn update_wake_schedule(
+    local_time: Option<String>,
+    state: tauri::State<'_, SharedState>,
+) -> Result<wake_schedule::WakeScheduleStatus, String> {
+    #[cfg(windows)]
+    {
+        let shared = state.core.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            {
+                let mut core = shared.lock().map_err(|_| "Không thể mở trạng thái WattPulse.")?;
+                if !core.automation.begin_wake_edit(Local::now().timestamp_millis()) {
+                    return Err("WattPulse đang cập nhật lịch đánh thức.".into());
+                }
+            }
+            // Keep telemetry and work holds running during the COM operation.
+            // Idle automation vetoes shutdown until the edit finishes.
+            let result = match local_time {
+                Some(local) => wake_schedule::windows::set(&local),
+                None => wake_schedule::windows::clear(),
+            };
+            shared.lock().map_err(|_| "Không thể mở trạng thái WattPulse.")?
+                .automation.finish_wake_edit();
+            result?;
+            Ok(wake_schedule::windows::status())
+        }).await.map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (local_time, state);
+        Err("Lịch đánh thức hiện chỉ hỗ trợ Windows.".into())
+    }
+}
+
+#[tauri::command]
 fn snooze_power_countdown(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
@@ -1779,6 +1826,11 @@ async fn enterprise_sync_now(
 // ============================================================================
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().skip(1).eq(["--remove-wake-schedule"].into_iter()) {
+        std::process::exit(if wake_schedule::windows::clear().is_ok() { 0 } else { 1 });
+    }
+
     // Ensure WebView2 inherits lean browser flags even before first window creation (Windows only)
     #[cfg(target_os = "windows")]
     std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", LEAN_WEBVIEW2_ARGS);
@@ -2430,6 +2482,8 @@ fn main() {
             set_keep_awake_oneshot,
             cancel_power_countdown,
             cancel_sleep_shutdown_timer,
+            get_wake_schedule,
+            update_wake_schedule,
             snooze_power_countdown,
             run_idle_rule_diagnostic,
             read_windows_idle_timers,

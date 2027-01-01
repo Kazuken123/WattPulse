@@ -589,6 +589,9 @@ impl Drop for SleepShutdown {
 }
 
 fn request_sleep(shared: &Shared, id: u64, clear_for_sleep: impl FnOnce() -> bool) {
+    // Task Scheduler lookup takes the scheduler mutex. Keep it outside the
+    // native timer lock, as final shutdown dispatch acquires the locks in that order.
+    let scheduled_wake = crate::wake_schedule::windows::blocks_shutdown();
     let veto_epoch = {
         let Ok(mut state) = shared.lock() else { return };
         let result = (|| {
@@ -597,7 +600,7 @@ fn request_sleep(shared: &Shared, id: u64, clear_for_sleep: impl FnOnce() -> boo
                 .as_ref()
                 .filter(|active| active.episode.id == id)
                 .ok_or(Cancel::Protection)?;
-            if capability().ok() != Some(active.context) || !clear_for_sleep() {
+            if scheduled_wake || capability().ok() != Some(active.context) || !clear_for_sleep() {
                 return Err(Cancel::Protection);
             }
             let now = state.checked_sample().ok_or(Cancel::Protection)?;

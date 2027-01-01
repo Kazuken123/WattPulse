@@ -1132,6 +1132,14 @@ impl IdlePolicyEngine {
         self.stage = IdleStage::CountingToMonitorOff;
     }
 
+    pub fn reset_after_wake_schedule_change(&mut self, now_ms: i64) {
+        let cancelled = self.cancelled_action_this_episode.take();
+        let manual_display = self.manual_monitor_off_latched;
+        self.abort_power_transition(now_ms);
+        self.cancelled_action_this_episode = cancelled;
+        self.manual_monitor_off_latched = manual_display;
+    }
+
     fn system_target(
         &self,
         profile: &StageProfileConfig,
@@ -1295,6 +1303,16 @@ impl IdlePolicyEngine {
         self.tick_at_local_time(raw, power_auto, now_ms, wd, sec)
     }
 
+    pub fn tick_with_wake_priority(
+        &mut self,
+        raw: &RawSensorTick,
+        power_auto: &PowerAutomationSettings,
+        now_ms: i64,
+    ) -> IdleTickOutput {
+        let (wd, sec) = local_weekday_and_sec(now_ms);
+        self.tick_with_shutdown_permission(raw, power_auto, now_ms, wd, sec, false)
+    }
+
     pub fn tick_at_local_time(
         &mut self,
         raw: &RawSensorTick,
@@ -1302,6 +1320,18 @@ impl IdlePolicyEngine {
         now_ms: i64,
         weekday_iso: u8,
         sec_of_day: u32,
+    ) -> IdleTickOutput {
+        self.tick_with_shutdown_permission(raw, power_auto, now_ms, weekday_iso, sec_of_day, true)
+    }
+
+    fn tick_with_shutdown_permission(
+        &mut self,
+        raw: &RawSensorTick,
+        power_auto: &PowerAutomationSettings,
+        now_ms: i64,
+        weekday_iso: u8,
+        sec_of_day: u32,
+        allow_shutdown: bool,
     ) -> IdleTickOutput {
         let policy: &IdleAutomationPolicy = &power_auto.idle_policy;
         let cap = default_capability(raw);
@@ -1475,7 +1505,8 @@ impl IdlePolicyEngine {
         let t_mon_sec = clamp_stage_minutes(resolved.config.monitor_off_min) as f64 * 60.0;
         let t_mon_enabled = resolved.config.monitor_off_enabled;
 
-        let target_stage2 = self.system_target(&resolved.config, &safety);
+        let target_stage2 = self.system_target(&resolved.config, &safety)
+            .filter(|(action, ..)| allow_shutdown || *action != "shutdown");
 
         // Main FSM transitions
         if matches!(

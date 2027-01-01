@@ -52,6 +52,7 @@ import { getHudMascot } from '../lib/hudMascot';
 import { ActivityArt, ActivityIcon } from '../components/ActivityArt';
 import { formatDurationVi, formatKwh, formatVnd, formatWatts } from '../lib/format';
 import { SavingsComparisonCard } from '../components/SavingsComparisonCard';
+import { WakeScheduleCard } from '../components/WakeScheduleCard';
 import { KeepAwakeTimetable, getTimetableColor } from '../components/KeepAwakeTimetable';
 import {
   TIMETABLE_PRESETS,
@@ -2097,6 +2098,8 @@ export function PowerBudgetView({
           </div>
         )}
       </SurfaceCard>
+
+      <WakeScheduleCard />
 
       <IdlePolicySection
         policy={idlePolicy}

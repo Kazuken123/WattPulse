@@ -277,6 +277,9 @@ pub trait SystemController: Send + Sync {
     fn trigger_monitor_off(&self) -> bool;
     fn trigger_sleep(&self) -> bool;
     fn trigger_shutdown_nonforced(&self) -> bool;
+    fn dispatch_idle_shutdown(&self, raw: &RawSensorTick) -> bool {
+        self.can_dispatch_idle_power(raw) && !self.has_system_power_hold() && self.trigger_shutdown_nonforced()
+    }
     fn start_sleep_shutdown_timer(&self, _raw: &RawSensorTick, _minutes: u32) -> StartResult {
         StartResult::OrdinarySleep
     }
@@ -286,9 +289,10 @@ pub trait SystemController: Send + Sync {
     fn dispatch_sleep_shutdown(&self, _id: u64, _raw: &RawSensorTick) -> DispatchResult {
         DispatchResult::Revoked
     }
-    /// The wake-only scheduler must veto both new timers and final dispatch
-    /// when a wake reservation takes priority. There are no reservations yet.
+    /// A wake reservation takes priority over automatic shutdown.
     fn scheduled_wake_takes_priority(&self) -> bool { false }
+    #[cfg(windows)]
+    fn invalidate_wake_priority(&self) {}
     fn can_dispatch_idle_power(&self, _raw: &RawSensorTick) -> bool { true }
     fn poll_update_installation(&self) -> UpdateInstallationCheck {
         UpdateInstallationCheck::Clear
@@ -324,6 +328,8 @@ pub struct WindowsSystemController {
     update_probe: crate::windows_update::WindowsUpdateProbe,
     #[cfg(windows)]
     sleep_shutdown: crate::sleep_shutdown::windows::SleepShutdown,
+    #[cfg(windows)]
+    wake_priority: crate::wake_schedule::windows::WakePriorityProbe,
 }
 
 #[cfg(windows)]
@@ -356,6 +362,23 @@ impl SystemController for WindowsSystemController {
         crate::sensors::ctl_shutdown_nonforced()
     }
     #[cfg(windows)]
+    fn dispatch_idle_shutdown(&self, raw: &RawSensorTick) -> bool {
+        crate::wake_schedule::windows::with_no_pending_wake(false, || {
+            !self.exit_requested.load(std::sync::atomic::Ordering::Acquire)
+                && self.can_dispatch_idle_power(raw)
+                && !self.has_system_power_hold()
+                && self.trigger_shutdown_nonforced()
+        })
+    }
+    #[cfg(windows)]
+    fn scheduled_wake_takes_priority(&self) -> bool {
+        self.wake_priority.priority()
+    }
+    #[cfg(windows)]
+    fn invalidate_wake_priority(&self) {
+        self.wake_priority.invalidate();
+    }
+    #[cfg(windows)]
     fn start_sleep_shutdown_timer(&self, raw: &RawSensorTick, minutes: u32) -> StartResult {
         let holds = self.system_request.clone();
         let exit = self.exit_requested.clone();
@@ -377,10 +400,11 @@ impl SystemController for WindowsSystemController {
     }
     #[cfg(windows)]
     fn dispatch_sleep_shutdown(&self, id: u64, raw: &RawSensorTick) -> DispatchResult {
-        self.sleep_shutdown.dispatch(id, || {
-            !self.exit_requested.load(std::sync::atomic::Ordering::Acquire)
-                && !self.has_system_power_hold() && !self.scheduled_wake_takes_priority()
-                && self.can_dispatch_idle_power(raw)
+        crate::wake_schedule::windows::with_no_pending_wake(DispatchResult::Revoked, || {
+            self.sleep_shutdown.dispatch(id, || {
+                !self.exit_requested.load(std::sync::atomic::Ordering::Acquire)
+                    && !self.has_system_power_hold() && self.can_dispatch_idle_power(raw)
+            })
         })
     }
     #[cfg(windows)]
@@ -799,6 +823,8 @@ pub struct PowerAutomationEngine {
     recent_logs: Vec<AutomationLogItem>,
     idle_engine: IdlePolicyEngine,
     sleep_timer_profile: Option<(StageProfileConfig, IdleAutomationPolicy)>,
+    wake_had_priority: bool,
+    editing_wake_schedule: bool,
     sleep_timer_notice: Option<u64>,
     last_keep_awake_set: bool,
     system_keep_awake: crate::system_keep_awake::SystemKeepAwakePolicy,
@@ -846,6 +872,8 @@ impl PowerAutomationEngine {
             recent_logs: Vec::new(),
             idle_engine: IdlePolicyEngine::new(),
             sleep_timer_profile: None,
+            wake_had_priority: false,
+            editing_wake_schedule: false,
             sleep_timer_notice: None,
             last_keep_awake_set: false,
             system_keep_awake: Default::default(),
@@ -1062,6 +1090,25 @@ impl PowerAutomationEngine {
         if self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Settings) {
             self.ctl.revoke_update_check();
         }
+    }
+
+    #[cfg(windows)]
+    pub fn begin_wake_edit(&mut self, now_ms: i64) -> bool {
+        if self.editing_wake_schedule {
+            return false;
+        }
+        self.editing_wake_schedule = true;
+        self.ctl.invalidate_wake_priority();
+        self.ctl.cancel_sleep_shutdown_timer(TimerCancel::WakePriority);
+        self.ctl.revoke_update_check();
+        self.idle_engine.reset_after_wake_schedule_change(now_ms);
+        true
+    }
+
+    #[cfg(windows)]
+    pub fn finish_wake_edit(&mut self) {
+        self.ctl.invalidate_wake_priority();
+        self.editing_wake_schedule = false;
     }
 
     pub fn snooze_power_countdown(&mut self, minutes: u32) -> bool {
@@ -1365,7 +1412,21 @@ impl PowerAutomationEngine {
         // Evaluate Plan v2 Smart Display Keep-Awake & Staged Power Idle FSM first so
         // `freeze_blocked_app_keys` protects active/ambiguous Render & AI workloads in Section 3,
         // while keeping Auto-Boost completely independent of Display Idle (AC-07).
-        let idle_out = self.idle_engine.tick(raw, pa, now_ms);
+        let profile = crate::idle_policy::resolve_effective_profile(
+            pa, &raw.foreground_app_key, &raw.apps, raw.gpu_video_encode_pct,
+        ).config;
+        let wake_priority = pa.idle_policy.enabled && profile.shutdown_enabled
+            && (self.editing_wake_schedule || self.ctl.scheduled_wake_takes_priority());
+        if self.wake_had_priority && !wake_priority {
+            self.idle_engine.reset_after_wake_schedule_change(now_ms);
+            self.ctl.revoke_update_check();
+        }
+        self.wake_had_priority = wake_priority;
+        let idle_out = if wake_priority {
+            self.idle_engine.tick_with_wake_priority(raw, pa, now_ms)
+        } else {
+            self.idle_engine.tick(raw, pa, now_ms)
+        };
         self.configure_orca_power(&pa.idle_policy);
         let freeze_blocked: HashSet<String> = idle_out
             .freeze_blocked_app_keys
@@ -1548,9 +1609,6 @@ impl PowerAutomationEngine {
         let mut system_blocker = None;
         let mut timer_progress = self.ctl.sleep_shutdown_progress();
         let owns_power_transition = self.sleep_timer_profile.is_some() || timer_progress != TimerProgress::Inactive;
-        let profile = crate::idle_policy::resolve_effective_profile(
-            pa, &raw.foreground_app_key, &raw.apps, raw.gpu_video_encode_pct,
-        ).config;
         let shutdown_protected = self.calibrating || !idle_out.status.system_blockers.is_empty()
             || !idle_out.status.display_blockers.is_empty();
         if owns_power_transition {
@@ -1561,7 +1619,7 @@ impl PowerAutomationEngine {
                 saved_profile != &profile || saved_policy != &pa.idle_policy
             }) {
                 Some(TimerCancel::Settings)
-            } else if self.ctl.scheduled_wake_takes_priority() {
+            } else if wake_priority || self.ctl.scheduled_wake_takes_priority() {
                 Some(TimerCancel::WakePriority)
             } else if shutdown_protected || system_keep_awake_active || self.ctl.has_system_power_hold() {
                 Some(TimerCancel::Protection)
@@ -1588,9 +1646,15 @@ impl PowerAutomationEngine {
                         match self.ctl.poll_update_installation() {
                             UpdateInstallationCheck::Checking => waiting_for_update_check = true,
                             UpdateInstallationCheck::Clear => {
-                                if self.ctl.dispatch_sleep_shutdown(id, raw) == DispatchResult::Requested {
-                                    timer_committed = true;
-                                    self.add_log("display", "Windows đã nhận yêu cầu tắt máy sau Ngủ S3".into());
+                                match self.ctl.dispatch_sleep_shutdown(id, raw) {
+                                    DispatchResult::Requested => {
+                                        timer_committed = true;
+                                        self.add_log("display", "Windows đã nhận yêu cầu tắt máy sau Ngủ S3".into());
+                                    }
+                                    DispatchResult::Revoked => {
+                                        self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Protection);
+                                    }
+                                    DispatchResult::Failed => {}
                                 }
                             }
                             UpdateInstallationCheck::Busy => {
@@ -1679,7 +1743,7 @@ impl PowerAutomationEngine {
                     let (requested, log) = if action == IdleAction::TriggerSleep {
                         let start = if profile.shutdown_enabled && !shutdown_protected
                             && idle_out.status.sleep_to_shutdown_capability.supported
-                            && !self.ctl.scheduled_wake_takes_priority()
+                            && !wake_priority && !self.ctl.scheduled_wake_takes_priority()
                         {
                             self.ctl.start_sleep_shutdown_timer(raw, profile.shutdown_after_min)
                         } else {
@@ -1697,8 +1761,11 @@ impl PowerAutomationEngine {
                             ),
                             StartResult::Cancelled => (false, ""),
                         }
+                    } else if self.ctl.scheduled_wake_takes_priority() {
+                        system_blocker = Some(("scheduled_wake", "Đang ưu tiên lịch đánh thức"));
+                        (false, "")
                     } else {
-                        (self.ctl.trigger_shutdown_nonforced(), "Đã gửi yêu cầu Tắt máy tự động")
+                        (self.ctl.dispatch_idle_shutdown(raw), "Đã gửi yêu cầu Tắt máy tự động")
                     };
                     transition_interrupted = !requested;
                     if requested {
@@ -1747,6 +1814,14 @@ impl PowerAutomationEngine {
         idle_status.system_keep_awake_active = system_keep_awake_active;
         idle_status.orca_power_status = self.ctl.orca_power_status();
         self.attach_sleep_timer_status(&mut idle_status);
+        if wake_priority && profile.shutdown_enabled {
+            idle_status.system_blockers.push(crate::types::IdleBlockerItem {
+                kind: "scheduled_wake".into(),
+                app_key: None,
+                label_vi: "Đang ưu tiên lịch đánh thức".into(),
+                detail_vi: "Tạm dừng tắt máy tự động khi có lịch hoặc chưa xác nhận được trạng thái lịch.".into(),
+            });
+        }
         self.monitor_turned_off_for_idle = !transition_interrupted && idle_out.is_monitor_off_for_idle;
         self.ctl.sync_notifications(
             settings.budget.notify_enabled,
@@ -2580,6 +2655,7 @@ mod tests {
         update_checks: Arc<std::sync::atomic::AtomicUsize>,
         power_epoch: Arc<std::sync::atomic::AtomicU64>,
         timed: Option<Arc<Mutex<FakeSleepTimer>>>,
+        wake_on_update_poll: bool,
     }
 
     struct FakeSleepTimer {
@@ -2602,6 +2678,7 @@ mod tests {
                     update_checks: Default::default(),
                     power_epoch: Default::default(),
                     timed: None,
+                    wake_on_update_poll: false,
                 },
                 events,
             )
@@ -2700,6 +2777,9 @@ mod tests {
         fn poll_update_installation(&self) -> UpdateInstallationCheck {
             use std::sync::atomic::Ordering::Relaxed;
             self.update_checks.fetch_add(1, Relaxed);
+            if self.wake_on_update_poll {
+                self.timed.as_ref().unwrap().lock().unwrap().priority = true;
+            }
             *self.update_check.lock().unwrap()
         }
         fn set_display_keep_awake(&self, required: bool) {
@@ -2917,13 +2997,13 @@ mod tests {
         for scenario in [
             "confirmed", "dry run", "unsupported", "arm rejected", "no resume", "early resume",
             "manual cancel", "settings", "exit", "work lease", "protection", "stale input",
-            "wake priority", "update before sleep", "update busy", "update unknown", "cancel during update",
+            "wake priority", "wake before sleep", "update before sleep", "update busy", "update unknown", "cancel during update",
         ] {
             let (mut ctl, events) = RecordingStubController::new();
             let timer = Arc::new(Mutex::new(FakeSleepTimer {
                 progress: TimerProgress::Inactive,
                 arm_result: if scenario == "arm rejected" { StartResult::OrdinarySleep } else { StartResult::Queued },
-                priority: false, hold: false, fresh: true, cancel_reason: None,
+                priority: scenario == "wake before sleep", hold: false, fresh: true, cancel_reason: None,
             }));
             ctl.timed = Some(timer.clone());
             let update = ctl.update_check.clone();
@@ -2958,7 +3038,7 @@ mod tests {
             for elapsed in (0..=62).step_by(2) {
                 tick(&mut engine, &settings, elapsed, false);
             }
-            let started = !matches!(scenario, "dry run" | "unsupported" | "arm rejected" | "update before sleep");
+            let started = !matches!(scenario, "dry run" | "unsupported" | "arm rejected" | "update before sleep" | "wake before sleep");
             assert_eq!(timer.lock().unwrap().progress == TimerProgress::Armed, started, "{scenario}");
             if started && !matches!(scenario, "no resume" | "early resume") {
                 timer.lock().unwrap().progress = TimerProgress::Grace { id: 7, remaining_sec: 120 };
@@ -3003,9 +3083,73 @@ mod tests {
                 let sleep = events.iter().position(|e| e == "timed_sleep").unwrap();
                 assert!(arm < sleep, "{scenario}: {events:?}");
             }
-            if matches!(scenario, "arm rejected" | "unsupported") {
+            if matches!(scenario, "arm rejected" | "unsupported" | "wake before sleep") {
                 assert!(events.iter().any(|event| event == "sleep"), "{scenario}: {events:?}");
             }
+        }
+    }
+
+    #[test]
+    fn pending_wake_drops_existing_shutdown_warning_and_never_resumes_it() {
+        for during_final_preflight in [false, true] {
+            let (mut ctl, events) = RecordingStubController::new();
+            let timer = Arc::new(Mutex::new(FakeSleepTimer {
+                progress: TimerProgress::Inactive,
+                arm_result: StartResult::Queued,
+                priority: false,
+                hold: false,
+                fresh: true,
+                cancel_reason: None,
+            }));
+            ctl.timed = Some(timer.clone());
+            ctl.wake_on_update_poll = during_final_preflight;
+            let update = ctl.update_check.clone();
+            let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+            let mut settings = AppSettings::default();
+            let policy = &mut settings.power_automation.idle_policy;
+            policy.use_custom_policy = true;
+            policy.profiles.default = StageProfileConfig {
+                monitor_off_enabled: false, monitor_off_min: 1,
+                sleep_enabled: false, sleep_after_min: 1,
+                shutdown_enabled: true, shutdown_after_min: 1,
+            };
+            let mut baseline = BaselineProfileState::default();
+            let mut tick = |elapsed: i64| {
+                engine.process_tick(
+                    &RawSensorTick {
+                        ts: 1_700_000_000_000 + elapsed * 1_000,
+                        idle_sec: 90.0 + elapsed as f64,
+                        ..Default::default()
+                    },
+                    &base_snap(), &settings, &HashMap::new(), &mut baseline,
+                ).automation.idle_status.unwrap()
+            };
+            tick(0);
+            assert!(tick(2).pending_countdown.is_some());
+            for elapsed in (4..=100).step_by(2) {
+                tick(elapsed);
+            }
+            if !during_final_preflight {
+                timer.lock().unwrap().priority = true;
+            }
+            *update.lock().unwrap() = if during_final_preflight {
+                UpdateInstallationCheck::Clear
+            } else {
+                UpdateInstallationCheck::Busy
+            };
+            for elapsed in (102..=240).step_by(2) {
+                let idle = tick(elapsed);
+                if elapsed >= 124 || !during_final_preflight {
+                    assert!(idle.pending_countdown.is_none(), "at {elapsed}");
+                    assert!(idle.system_blockers.iter().any(|blocker| blocker.kind == "scheduled_wake"));
+                }
+            }
+            assert!(timer.lock().unwrap().priority);
+            timer.lock().unwrap().priority = false;
+            *update.lock().unwrap() = UpdateInstallationCheck::Unavailable;
+            assert!(tick(242).pending_countdown.is_none());
+            assert_eq!(tick(244).pending_countdown.unwrap().remaining_sec, 120);
+            assert!(!events.lock().unwrap().contains(&"shutdown_nonforced".into()));
         }
     }
 

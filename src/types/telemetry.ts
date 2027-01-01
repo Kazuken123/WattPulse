@@ -754,6 +754,14 @@ export interface HistoryPayload {
   taskManagerSync?: TaskManagerSyncStatus | null;
 }
 
+export interface WakeScheduleStatus {
+  state: 'off' | 'armed' | 'limited' | 'elapsed' | 'unconfirmed' | 'unavailable';
+  dueTs: number | null;
+  messageVi: string;
+  canArm: boolean;
+  canDisable: boolean;
+}
+
 export interface WattPulseBridge {
   getInitialState: () => Promise<{
     settings: AppSettings;
@@ -786,6 +794,8 @@ export interface WattPulseBridge {
   }) => Promise<AppSettings>;
   cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
   cancelSleepShutdownTimer?: () => Promise<{ ok: boolean }>;
+  getWakeSchedule?: () => Promise<WakeScheduleStatus>;
+  updateWakeSchedule?: (localTime: string | null) => Promise<WakeScheduleStatus>;
   snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;
   runIdleRuleDiagnostic?: () => Promise<IdleAutomationLiveStatus>;
   readWindowsIdleTimers?: () => Promise<WindowsIdleTimers | null>;

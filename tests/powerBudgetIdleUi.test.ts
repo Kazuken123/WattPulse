@@ -157,6 +157,15 @@ function renderView(action?: 'sleep' | 'shutdown', editor?: {
 }
 
 describe('PowerBudgetView idle section', () => {
+  it('renders the independent one-time wake schedule with safe initial controls', () => {
+    const html = renderView();
+    expect(html).toContain('Lịch đánh thức máy');
+    expect(html).toContain('Một lịch, chạy một lần');
+    expect(html).toContain('Windows giữ lịch khi WattPulse đã thoát.');
+    expect(html).toMatch(/<input[^>]*type="datetime-local"[^>]*disabled=""/);
+    expect(html).toMatch(/<button[^>]*type="submit"[^>]*disabled="">Đặt lịch/);
+  });
+
   it('keeps legacy controls and reset explanation available before the first tick', () => {
     const html = renderView();
     expect(html).toContain('Tự tắt màn hình');
