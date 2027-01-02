@@ -217,6 +217,80 @@ describe('WattPulse Plan v2 — Idle Policy Acceptance Criteria (AC-01..AC-15)',
     expect(union.matchedScheduleNames).toEqual(['Ca 1', 'Ca 2']);
   });
 
+  it('legacy mitigation lists never imply media consent; null and malformed rules fail closed', () => {
+    const legacyLists = [
+      DEFAULT_POWER_AUTOMATION.protectedAppKeys,
+      ['opera', 'chrome'],
+      ['operagx', 'spotify', 'vlc'],
+    ];
+    for (const protectedAppKeys of legacyLists) {
+      const legacy = { protectedAppKeys, activeMode: 'eco' as const, autoMonitorOffEnabled: false };
+      for (const raw of [undefined, null, { keepAwakeApps: null }, { keepAwakeApps: [] }]) {
+        const policy = normalizeIdlePolicy(raw, legacy);
+        expect(policy.keepAwakeApps).toEqual([]);
+        expect(policy.profiles.default.monitorOffEnabled).toBe(false);
+      }
+      for (const raw of [false, [], { keepAwakeApps: {} }, { keepAwakeApps: [null] },
+        { keepAwakeApps: [{ appKey: 'opera', enabled: 'false' }] }]) {
+        const policy = normalizeIdlePolicy(raw as Parameters<typeof normalizeIdlePolicy>[0], legacy);
+        expect(policy.keepAwakeApps).toEqual([]);
+        expect(policy.profiles.default.monitorOffEnabled).toBe(false);
+      }
+      const disabled = makeRule('opera', 'Opera GX', { enabled: false });
+      expect(normalizeIdlePolicy({ enabled: false, keepAwakeApps: [disabled] }, legacy).keepAwakeApps).toEqual([disabled]);
+      const nullDisabled = normalizeIdlePolicy({ enabled: false, useCustomPolicy: true,
+        profiles: { ...DEFAULT_IDLE_PROFILE_SET, default: { ...DEFAULT_IDLE_PROFILE_SET.default, monitorOffMin: 7 } },
+        keepAwakeApps: null }, legacy);
+      expect(nullDisabled.enabled).toBe(false);
+      expect(nullDisabled.profiles.default.monitorOffMin).toBe(7);
+      expect(nullDisabled.keepAwakeApps).toEqual([]);
+    }
+
+    const legacy = { protectedAppKeys: ['opera'] };
+    const partialRule = (rule: Partial<KeepAwakeAppRule>) =>
+      normalizeIdlePolicy({ keepAwakeApps: [{ appKey: 'opera', ...rule }] }, legacy).keepAwakeApps[0];
+    const flags = (rule: KeepAwakeAppRule) =>
+      [rule.enabled, rule.allowAudio, rule.allowVideo, rule.allowPresentation];
+    expect(flags(partialRule({}))).toEqual([false, false, false, false]);
+    expect(flags(partialRule({ allowAudio: false }))).toEqual([false, false, false, false]);
+    expect(flags(partialRule({ enabled: true }))).toEqual([true, false, false, false]);
+    expect(flags(partialRule({ enabled: true, allowAudio: true }))).toEqual([true, true, false, false]);
+    expect(flags(partialRule({ enabled: false, allowVideo: true }))).toEqual([false, false, true, false]);
+    expect(flags(partialRule({ allowVideo: true }))).toEqual([false, false, true, false]);
+    const audio = makeMediaSample('opera', 'Opera GX', { audioActive: true, audioPeak: 0.04 });
+    const mutedVideo = makeMediaSample('opera', 'Opera GX', { audioMuted: true, gsmtcPlaying: true, gsmtcIsVideo: true });
+    const gpuVideo = makeMediaSample('opera', 'Opera GX', { audioMuted: true, videoDecodePct: 9, videoDecodeAttributed: true });
+    const explicitRules = normalizeIdlePolicy({ keepAwakeApps: [makeRule('opera', 'Opera GX')] }, legacy).keepAwakeApps;
+    const blockers = (mediaActivity: AppMediaActivitySample[], rules = explicitRules) =>
+      evaluateSafetyDominance({
+        profile: DEFAULT_STAGE_PROFILE_CONFIG,
+        keepAwakeWindow: INACTIVE_KEEP_AWAKE_WINDOW,
+        keepAwakeApps: rules,
+        mediaActivity,
+        presentationModeActive: false,
+        foregroundAppKey: 'opera',
+        apps: [],
+        gpuVideoEncodePct: 0,
+        protectUnsavedWork: true,
+        blockOnAmbiguousWorkload: true,
+        sleepToShutdownCapability: SUPPORTED_S3_CAPABILITY,
+      }).displayBlockers.map(blocker => blocker.kind);
+    expect(blockers([audio], normalizeIdlePolicy(undefined, legacy).keepAwakeApps)).toEqual([]);
+    expect(blockers([audio], [partialRule({})])).toEqual([]);
+    expect(blockers([mutedVideo], [partialRule({ allowAudio: false })])).toEqual([]);
+    expect(blockers([mutedVideo], [partialRule({ enabled: true })])).toEqual([]);
+    expect(blockers([audio], [partialRule({ enabled: true, allowAudio: true })])).toEqual(['media_audio']);
+    expect(blockers([mutedVideo], [partialRule({ enabled: true, allowAudio: true })])).toEqual([]);
+    expect(blockers([mutedVideo], [partialRule({ enabled: false, allowVideo: true })])).toEqual([]);
+    expect(blockers([audio])).toEqual(['media_audio']);
+    expect(blockers([mutedVideo])).toEqual(['media_video']);
+    expect(blockers([gpuVideo])).toEqual(['media_video']);
+    expect(blockers([makeMediaSample('opera', 'Opera GX')])).toEqual([]);
+    expect(blockers([makeMediaSample('opera', 'Opera GX', { gsmtcPlaying: true, gsmtcIsVideo: false, audioMuted: true })])).toEqual([]);
+    expect(blockers([makeMediaSample('opera', 'Opera GX', { videoDecodePct: 20, videoDecodeAttributed: false })])).toEqual([]);
+    expect(blockers([makeMediaSample('opera', 'Opera GX'), makeMediaSample('unselected-player', 'Other', { videoDecodePct: 20, videoDecodeAttributed: true })])).toEqual([]);
+  });
+
   it('AC-02: Per-app audio keep-awake holds display for unmuted active audio even when minimized, and releases when muted/silent', () => {
     const spotifyRule = makeRule('spotify', 'Spotify', {
       allowAudio: true,

@@ -26,6 +26,7 @@ import {
   kwhToVnd,
 } from '../src/lib/tariff';
 import { canonicalizeAppIdentity } from '../src/lib/appCatalog';
+import { normalizeKeepAwakeApps } from '../src/lib/idlePolicy';
 import {
   createEmptyBaselineProfile,
   type TickSavingsEvaluation,
@@ -135,6 +136,8 @@ export class EnergyStore {
     try {
       if (fs.existsSync(this.settingsPath)) {
         const raw = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as Partial<AppSettings>;
+        const savedIdle = raw.powerAutomation?.idlePolicy;
+        const idleObject = savedIdle && typeof savedIdle === 'object' && !Array.isArray(savedIdle) ? savedIdle : undefined;
         return {
           ...DEFAULT_SETTINGS,
           ...raw,
@@ -144,6 +147,14 @@ export class EnergyStore {
             protectedAppKeys: Array.isArray(raw.powerAutomation?.protectedAppKeys)
               ? raw.powerAutomation!.protectedAppKeys
               : [...DEFAULT_POWER_AUTOMATION.protectedAppKeys],
+            // Only normalize media consent here. Running the complete UI
+            // normalizer on untrusted saved lists can throw and discard all
+            // unrelated settings through this loader's outer fallback.
+            idlePolicy: {
+              ...DEFAULT_POWER_AUTOMATION.idlePolicy!,
+              ...idleObject,
+              keepAwakeApps: normalizeKeepAwakeApps(idleObject?.keepAwakeApps),
+            },
           },
           budget: {
             ...DEFAULT_BUDGET_SETTINGS,

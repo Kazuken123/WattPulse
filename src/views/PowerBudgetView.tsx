@@ -1106,10 +1106,10 @@ function AppRules({ apps, icons, rules, live, onChange }: AppSources & {
   };
   return (
     <>
-      <p className={noteClass}>Chọn tín hiệu giữ sáng cho từng ứng dụng. Các quy tắc này độc lập với bảo vệ khỏi giảm tải.</p>
+      <p className={noteClass}>Chọn ứng dụng rồi bấm Thêm ứng dụng để tự bật quy tắc giữ sáng khi có tín hiệu. Danh sách Bảo vệ ứng dụng khỏi giảm tải không tự bật các quy tắc này.</p>
       <p className={noteClass}>Video tắt tiếng giải mã bằng phần mềm cần tín hiệu xác nhận từ ứng dụng. Nếu chưa được nhận diện, dùng Giữ sáng nhanh hoặc đặt lịch giữ sáng.</p>
       <AppPicker apps={apps} icons={icons} used={rules.map((r) => r.appKey)} onAdd={add} label="Thêm ứng dụng" />
-      {!rules.length && <p className={noteClass}>Chưa có ứng dụng giữ sáng.</p>}
+      {!rules.length && <p className={noteClass}>Chưa có ứng dụng giữ sáng. Ví dụ, chọn trình duyệt và bật Video hoặc Âm thanh nếu muốn màn hình sáng khi đang xem.</p>}
       <div className="divide-y divide-[var(--border-hairline)]">
         {rules.map((rule) => {
           const key = rule.appKey.toLowerCase();
@@ -1514,7 +1514,9 @@ function IdlePolicySection({
               onChange={(appOverrides) => onPatch({ appOverrides })} />
           </IdleDisclosure>
           {!editorOpen && saveError && <p role="alert" className={errorClass}>{saveError}</p>}
-          <p className={noteClass}>Khi video, nhạc, trình chiếu hoặc khung giờ giữ sáng kết thúc, bộ đếm sẽ bắt đầu lại từ đầu. Màn hình sẽ không tắt đột ngột.</p>
+          <p className={noteClass}>Khi tín hiệu giữ sáng đã chọn, trình chiếu được nhận diện hoặc khung giờ giữ sáng kết thúc, bộ đếm sẽ bắt đầu lại từ đầu. Màn hình sẽ không tắt đột ngột.</p>
+          {!policy.keepAwakeApps.some(rule => rule.enabled && (rule.allowAudio || rule.allowVideo)) &&
+            <p className={noteClass}>Chưa bật giữ sáng khi xem video hoặc nghe nhạc. Mở Ứng dụng giữ sáng, chọn trình duyệt hoặc trình phát rồi bấm Thêm ứng dụng nếu bạn muốn bật. Bảo vệ khỏi giảm tải không đồng nghĩa với giữ sáng.</p>}
           <IdleDisclosure
             title="Lịch giữ sáng · TKB tuần"
             icon="timeframe.daily"

@@ -2397,6 +2397,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_mitigation_lists_do_not_auto_enable_media_and_null_preserves_settings() {
+        let full_legacy = crate::types::default_protected_apps();
+        for keys in [full_legacy, vec!["opera".into(), "chrome".into()],
+                     vec!["operagx".into(), "spotify".into(), "vlc".into()]] {
+            for idle in [None, Some(serde_json::json!(null)), Some(serde_json::json!(false)),
+                         Some(serde_json::json!([])), Some(serde_json::json!({"keepAwakeApps": null})),
+                         Some(serde_json::json!({"keepAwakeApps": []})),
+                         Some(serde_json::json!({"keepAwakeApps": {}})),
+                         Some(serde_json::json!({"keepAwakeApps": [null]})),
+                         Some(serde_json::json!({"keepAwakeApps": [{"appKey":"opera","enabled":"false"}]}))] {
+                let mut raw = serde_json::json!({
+                    "fixedRateVnd": 7123.0, "hudWidth": 515,
+                    "powerAutomation": { "protectedAppKeys": keys, "activeMode": "eco", "autoMonitorOffEnabled": false }
+                });
+                if let Some(idle) = idle { raw["powerAutomation"]["idlePolicy"] = idle; }
+                let settings: AppSettings = serde_json::from_value(raw).unwrap();
+                assert_eq!(settings.fixed_rate_vnd, 7123.0);
+                assert_eq!(settings.hud_width, 515);
+                assert_eq!(settings.power_automation.active_mode, "eco");
+                assert!(!settings.power_automation.auto_monitor_off_enabled);
+                assert_eq!(settings.power_automation.protected_app_keys, keys);
+                assert!(settings.power_automation.idle_policy.keep_awake_apps.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn partial_media_rules_require_explicit_enabled_and_trigger_booleans() {
+        for (rule, expected) in [
+            (serde_json::json!({"appKey":"opera"}), [false, false, false, false]),
+            (serde_json::json!({"appKey":"opera","allowAudio":false}), [false, false, false, false]),
+            (serde_json::json!({"appKey":"opera","enabled":true}), [true, false, false, false]),
+            (serde_json::json!({"appKey":"opera","enabled":true,"allowAudio":true}), [true, true, false, false]),
+            (serde_json::json!({"appKey":"opera","enabled":false,"allowVideo":true}), [false, false, true, false]),
+            (serde_json::json!({"appKey":"opera","allowVideo":true}), [false, false, true, false]),
+        ] {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "powerAutomation": {"idlePolicy": {"keepAwakeApps": [rule]}}
+            })).unwrap();
+            let rule = &settings.power_automation.idle_policy.keep_awake_apps[0];
+            assert_eq!([rule.enabled, rule.allow_audio, rule.allow_video, rule.allow_presentation], expected);
+        }
+    }
+
+    #[test]
+    fn null_media_list_retains_disabled_policy_and_explicit_opt_in_round_trip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wattpulse-media-consent-{}", Local::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let raw = serde_json::json!({
+            "fixedRateVnd": 7123.0,
+            "enterprise": { "appMode": "personal" },
+            "powerAutomation": {
+                "protectedAppKeys": ["opera"],
+                "idlePolicy": { "enabled": false, "useCustomPolicy": true, "keepAwakeApps": null,
+                    "profiles": { "default": { "monitorOffMin": 7 } } }
+            }
+        });
+        fs::write(tmp.join("settings.json"), raw.to_string()).unwrap();
+        {
+            let mut store = EnergyStore::open(&tmp).unwrap();
+            let policy = &store.settings().power_automation.idle_policy;
+            assert!(!policy.enabled && policy.use_custom_policy);
+            assert_eq!(policy.profiles.default.monitor_off_min, 7);
+            assert!(policy.keep_awake_apps.is_empty());
+            assert_eq!(store.settings().fixed_rate_vnd, 7123.0);
+            store.update_settings_from_value(serde_json::json!({"powerAutomation": {"idlePolicy": {
+                "keepAwakeApps": [{ "appKey": "opera", "enabled": false }]
+            }}}));
+        }
+        let mut store = EnergyStore::open(&tmp).unwrap();
+        let policy = &store.settings().power_automation.idle_policy;
+        assert!(!policy.enabled && policy.use_custom_policy);
+        assert_eq!(policy.keep_awake_apps.len(), 1);
+        assert!(!policy.keep_awake_apps[0].enabled);
+        store.update_settings_from_value(serde_json::json!({"powerAutomation": {"idlePolicy": {
+            "keepAwakeApps": null
+        }}}));
+        assert!(store.settings().power_automation.idle_policy.keep_awake_apps.is_empty());
+        assert!(!store.settings().power_automation.idle_policy.enabled);
+        assert_eq!(store.settings().fixed_rate_vnd, 7123.0);
+        drop(store);
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
     fn wall_estimate_counts_each_enabled_ac_accessory_once() {
         let tmp = std::env::temp_dir().join(format!(
             "wattpulse-ac-test-{}", Local::now().timestamp_nanos_opt().unwrap()

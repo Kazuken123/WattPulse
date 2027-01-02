@@ -2664,6 +2664,94 @@ mod tests {
     }
 
     #[test]
+    fn legacy_browser_protection_requires_explicit_media_opt_in_and_dry_run_is_inert() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wattpulse-browser-playback-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("settings.json"), r#"{
+            "powerAutomation": {
+                "protectedAppKeys": ["operagx"],
+                "idlePolicy": { "useCustomPolicy": true, "profiles": { "default": { "monitorOffMin": 1 } } }
+            }
+        }"#).unwrap();
+        let mut store = EnergyStore::open(&tmp).unwrap();
+        assert!(store.settings().power_automation.idle_policy.keep_awake_apps.is_empty());
+        let t0 = 1_700_000_000_000_i64;
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let status = engine.process_tick(&RawSensorTick { ts: t0, idle_sec: 90.0,
+            foreground_app_key: "opera".into(),
+            media_activity: vec![AppMediaActivitySample { app_key: "opera".into(), window_visible: true,
+                audio_active: true, audio_peak: 0.04, ..Default::default() }], ..Default::default() },
+            &base_snap(), store.settings(), &HashMap::new(), &mut BaselineProfileState::default())
+            .automation.idle_status.unwrap();
+        assert!(status.display_blockers.is_empty());
+        assert!(events.lock().unwrap().iter().any(|e| e == "monitor_off"));
+        // Simulate the user deliberately adding Opera in the media settings.
+        let settings = store.update_settings_from_value(serde_json::json!({
+            "powerAutomation": {"idlePolicy": {"keepAwakeApps": [{
+                "appKey": "opera", "name": "Opera GX", "enabled": true,
+                "allowAudio": true, "allowVideo": true, "allowPresentation": false
+            }]}}
+        }));
+        drop(store);
+        let _ = std::fs::remove_dir_all(tmp);
+        assert_eq!(settings.power_automation.idle_policy.keep_awake_apps[0].app_key, "opera");
+        let audio = AppMediaActivitySample { app_key: "opera".into(), window_visible: true,
+            audio_active: true, audio_peak: 0.04, ..Default::default() };
+        let muted = AppMediaActivitySample { app_key: "opera".into(), audio_muted: true,
+            window_visible: true, gsmtc_playing: true, gsmtc_is_video: true, ..Default::default() };
+        let decoded = AppMediaActivitySample { app_key: "opera".into(), audio_muted: true,
+            window_visible: true, video_decode_pct: 9.0, video_decode_attributed: true, ..Default::default() };
+        let paused = AppMediaActivitySample { app_key: "opera".into(), window_visible: true, ..Default::default() };
+        let unattributed = AppMediaActivitySample { app_key: "opera".into(), window_visible: true,
+            gsmtc_playing: true, gsmtc_is_video: false, video_decode_pct: 20.0, ..Default::default() };
+        for (sample, expected) in [(audio, Some("media_audio")), (muted, Some("media_video")),
+                                    (decoded, Some("media_video")), (paused.clone(), None), (unattributed, None)] {
+            let (ctl, events) = RecordingStubController::new();
+            let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+            let status = engine.process_tick(&RawSensorTick { ts: t0, idle_sec: 90.0,
+                foreground_app_key: "opera".into(), gpu_video_decode_pct: 25.0,
+                media_activity: vec![sample.clone()], ..Default::default() },
+                &base_snap(), &settings, &HashMap::new(), &mut BaselineProfileState::default())
+                .automation.idle_status.unwrap();
+            assert_eq!(status.display_blockers.first().map(|b| b.kind.as_str()), expected);
+            let events = events.lock().unwrap();
+            assert_eq!(events.iter().any(|e| e == "keep_awake:true"), expected.is_some());
+            assert_eq!(events.iter().any(|e| e == "monitor_off"), expected.is_none());
+        }
+
+        // Browser-only observation in dry run must never acquire the native display
+        // request or dispatch a physical monitor-off, even as the countdown expires.
+        let mut dry_settings = settings;
+        dry_settings.power_automation.idle_policy.dry_run = true;
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let mut bp = BaselineProfileState::default();
+        let mut log_seen = false;
+        // Keep synthetic ticks below WAKE_GAP_MS so the intended full idle
+        // countdown is exercised rather than the clock-jump safety reset.
+        for offset in (0..=70_000).step_by(10_000) {
+            let sample = if offset == 0 { AppMediaActivitySample { app_key: "opera".into(),
+                window_visible: true, gsmtc_playing: true, gsmtc_is_video: true, ..Default::default() }
+            } else { paused.clone() };
+            let status = engine.process_tick(&RawSensorTick {
+                ts: t0 + offset, idle_sec: 90.0 + offset as f64 / 1000.0,
+                foreground_app_key: "opera".into(), media_activity: vec![sample], ..Default::default()
+            }, &base_snap(), &dry_settings, &HashMap::new(), &mut bp)
+                .automation.idle_status.unwrap();
+            assert!(status.dry_run_active);
+            if offset == 0 { assert_eq!(status.stage, "keeping_awake"); }
+            log_seen |= status.last_dry_run_event_vi.is_some();
+        }
+        assert!(log_seen, "dry-run should exercise simulated monitor-off");
+        assert!(engine.trigger_manual_monitor_off(t0 + 71_000, true));
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e.as_str(),
+            "keep_awake:true" | "monitor_off" | "sleep" | "shutdown_nonforced")));
+    }
+
+    #[test]
     fn global_presentation_and_audio_only_gsmtc_do_not_hold_a_video_only_browser_rule() {
         let (ctl, events) = RecordingStubController::new();
         let mut engine = PowerAutomationEngine::new(Box::new(ctl));

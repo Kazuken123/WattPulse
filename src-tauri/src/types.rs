@@ -379,6 +379,47 @@ impl Default for AppStageOverride {
     }
 }
 
+// Legacy protectedAppKeys governs process mitigation, not media consent. A
+// null or malformed container from older settings must not create new media
+// rules or cause the entire AppSettings record to be discarded.
+fn deserialize_idle_policy<'de, D>(deserializer: D) -> Result<IdleAutomationPolicy, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if !value.is_object() {
+        return Ok(IdleAutomationPolicy::default());
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_keep_awake_apps<'de, D>(deserializer: D) -> Result<Vec<KeepAwakeAppRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    let Some(rules) = value.as_array_mut() else {
+        return Ok(Vec::new());
+    };
+    for rule in rules {
+        let Some(fields) = rule.as_object_mut() else {
+            return Ok(Vec::new());
+        };
+        if !fields.get("appKey").and_then(serde_json::Value::as_str)
+            .is_some_and(|key| !key.trim().is_empty()) {
+            return Ok(Vec::new());
+        }
+        // A partially persisted rule has no implied consent: every trigger
+        // and the rule itself must be explicitly true. Preserve explicit false.
+        for key in ["enabled", "allowAudio", "allowVideo", "allowPresentation"] {
+            fields.entry(key).or_insert(serde_json::Value::Bool(false));
+        }
+    }
+    // A malformed rule list is not an opt-in. Fail closed while retaining
+    // the rest of the settings, including a disabled idle policy.
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Fixed-struct + Vec idle policy stored cleanly under `PowerAutomationSettings.idlePolicy`
 /// so `db.rs`'s `merge_json` handles nested structs, arrays, and Option nulls without modification.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -393,6 +434,7 @@ pub struct IdleAutomationPolicy {
     pub block_on_ambiguous_workload: bool,
     pub one_shot_until_ms: Option<i64>,
     pub one_shot_label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_keep_awake_apps")]
     pub keep_awake_apps: Vec<KeepAwakeAppRule>,
     pub schedules: Vec<KeepAwakeSchedule>,
     pub profiles: IdleProfileSet,
@@ -553,7 +595,7 @@ pub struct PowerAutomationSettings {
     pub auto_monitor_off_enabled: bool,
     pub auto_sleep_in_ultra: bool,
     pub protected_app_keys: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_idle_policy")]
     pub idle_policy: IdleAutomationPolicy,
 }
 
