@@ -676,13 +676,28 @@ pub fn set(local: &str, weekdays: Option<u8>) -> Result<(), String> {
 
 pub fn clear() -> Result<(), String> {
     let scheduler = WindowsScheduler::open().map_err(failed)?;
-    let marker = EditMarker::for_current_user()?;
-    if scheduler.lookup().map_err(failed)?.is_some() {
-        verify_interactive_sid(&scheduler.sid).map_err(|_| SESSION_UNKNOWN.to_string())?;
-        marker.mark()?;
-        disable(&scheduler)?;
-    }
-    marker.clear()
+    // A different administrator may see an absent task under their own SID.
+    // Verify ownership even for the absent-task success path before touching
+    // the edit marker or reporting cleanup success to the uninstaller.
+    after_verified_owner(
+        || verify_interactive_sid(&scheduler.sid).map_err(|_| SESSION_UNKNOWN.to_string()),
+        || {
+            let marker = EditMarker::for_current_user()?;
+            if scheduler.lookup().map_err(failed)?.is_some() {
+                marker.mark()?;
+                disable(&scheduler)?;
+            }
+            marker.clear()
+        },
+    )
+}
+
+fn after_verified_owner<T>(
+    verify: impl FnOnce() -> Result<(), String>,
+    cleanup: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    verify()?;
+    cleanup()
 }
 
 pub fn blocks_shutdown() -> bool {
@@ -831,6 +846,16 @@ mod tests {
         reopened.clear().unwrap();
         assert!(!marker.pending().unwrap());
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn absent_task_cleanup_requires_verified_interactive_owner() {
+        for uncertain in ["different administrator", "unknown interactive owner"] {
+            assert_eq!(after_verified_owner(|| Err(uncertain.into()), || {
+                panic!("wrong owner's absent task must not report successful cleanup")
+            }), Err::<(), _>(uncertain.into()));
+        }
+        assert_eq!(after_verified_owner(|| Ok(()), || Ok("confirmed absent")), Ok("confirmed absent"));
     }
 
     #[test]

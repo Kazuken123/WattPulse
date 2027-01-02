@@ -459,6 +459,7 @@ pub struct DerivedStageTimeline {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PendingPowerCountdown {
+    pub generation: Option<String>,
     pub action: String, // sleep | shutdown
     pub remaining_sec: u64,
     pub total_sec: u64,

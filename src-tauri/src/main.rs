@@ -121,11 +121,8 @@ impl AppCore {
         saved
     }
 
-    fn respond_to_countdown(&mut self, app: &AppHandle, snooze_min: Option<u32>) -> bool {
-        let ok = match snooze_min {
-            Some(minutes) => self.automation.snooze_power_countdown(minutes),
-            None => self.automation.cancel_power_countdown(),
-        };
+    fn respond_to_countdown(&mut self, app: &AppHandle, generation: u64, snooze_min: Option<u32>) -> bool {
+        let ok = self.automation.apply_idle_countdown_veto(generation, snooze_min);
         if ok {
             self.publish_idle_status(app, Local::now().timestamp_millis());
         }
@@ -172,11 +169,33 @@ struct SharedState {
     hud: Arc<NativeHudHandle>,
     quitting: Arc<AtomicBool>,
     dashboard_open: Arc<AtomicBool>,
+    idle_countdown_gate: Arc<automation::IdleCountdownGate>,
     #[cfg(windows)]
     sleep_shutdown_cancel: sleep_shutdown::windows::SleepShutdownCancel,
 }
 
 impl SharedState {
+    fn respond_to_idle_countdown(&self, app: &AppHandle, generation: &str, snooze_min: Option<u32>) -> bool {
+        let Ok(id) = generation.parse::<u64>() else { return false; };
+        // This is the acknowledgement boundary: never wait behind AppCore or
+        // WUA/scheduler preflight before competing with the native dispatch.
+        if !self.idle_countdown_gate.cancel(id) { return false; }
+        if snooze_min.is_some() {
+            // Snooze must be confirmed as such. If the engine consumed the
+            // veto in flight, the action is cancelled, not falsely snoozed.
+            return self.core.lock().map(|mut core| core.respond_to_countdown(app, id, snooze_min)).unwrap_or(false);
+        }
+        match self.core.try_lock() {
+            Ok(mut core) => core.respond_to_countdown(app, id, None),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // If the core is busy, the tick observes the same veto. The
+                // generation is retired synchronously at explicit resets.
+                true
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
+    }
+
     fn cancel_sleep_timer(&self, app: &AppHandle, generation: &str) -> bool {
         #[cfg(windows)]
         {
@@ -607,21 +626,17 @@ fn handle_protocol_args(app: &AppHandle, args: &[String]) {
                         let _ = app.emit("wattpulse:settings", &s);
                     }
                 }
-            } else if trimmed.eq_ignore_ascii_case("cancel-power") {
+            } else if let Some(generation) = trimmed.strip_prefix("cancel-power/") {
                 if let Some(st) = app.try_state::<SharedState>() {
-                    if let Ok(mut core) = st.core.lock() {
-                        core.respond_to_countdown(app, None);
-                    }
+                    st.respond_to_idle_countdown(app, generation, None);
                 }
             } else if let Some(generation) = trimmed.strip_prefix("cancel-sleep-timer/") {
                 if let Some(st) = app.try_state::<SharedState>() {
                     st.cancel_sleep_timer(app, generation);
                 }
-            } else if trimmed.eq_ignore_ascii_case("snooze-power") {
+            } else if let Some(generation) = trimmed.strip_prefix("snooze-power/") {
                 if let Some(st) = app.try_state::<SharedState>() {
-                    if let Ok(mut core) = st.core.lock() {
-                        core.respond_to_countdown(app, Some(idle_policy::DEFAULT_SNOOZE_MIN));
-                    }
+                    st.respond_to_idle_countdown(app, generation, Some(idle_policy::DEFAULT_SNOOZE_MIN));
                 }
             } else if trimmed.starts_with("open") {
                 open_or_focus_dashboard(app);
@@ -922,9 +937,8 @@ fn set_keep_awake_oneshot(
 }
 
 #[tauri::command]
-fn cancel_power_countdown(app: AppHandle, state: tauri::State<'_, SharedState>) -> Result<OkResult, String> {
-    let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
-    let ok = core.respond_to_countdown(&app, None);
+fn cancel_power_countdown(app: AppHandle, state: tauri::State<'_, SharedState>, generation: String) -> Result<OkResult, String> {
+    let ok = state.respond_to_idle_countdown(&app, &generation, None);
     Ok(OkResult { ok })
 }
 
@@ -988,10 +1002,10 @@ fn snooze_power_countdown(
     app: AppHandle,
     state: tauri::State<'_, SharedState>,
     minutes: Option<u32>,
+    generation: String,
 ) -> Result<OkResult, String> {
-    let mut core = state.core.lock().map_err(|_| "lock poisoned".to_string())?;
     let mins = minutes.unwrap_or(idle_policy::DEFAULT_SNOOZE_MIN);
-    let ok = core.respond_to_countdown(&app, Some(mins));
+    let ok = state.respond_to_idle_countdown(&app, &generation, Some(mins));
     Ok(OkResult { ok })
 }
 
@@ -1884,6 +1898,7 @@ fn main() {
     #[cfg(windows)]
     let sleep_shutdown_cancel = controller.sleep_shutdown_cancel_handle();
     let automation = PowerAutomationEngine::new(Box::new(controller));
+    let idle_countdown_gate = automation.idle_countdown_handle();
     automation.configure_orca_power(&init_settings.power_automation.idle_policy);
     let core = Arc::new(Mutex::new(AppCore {
         store,
@@ -1986,6 +2001,7 @@ fn main() {
                 hud: hud_handle.clone(),
                 quitting: quitting_for_setup.clone(),
                 dashboard_open: dash_for_setup.clone(),
+                idle_countdown_gate: idle_countdown_gate.clone(),
                 #[cfg(windows)]
                 sleep_shutdown_cancel: sleep_shutdown_cancel.clone(),
             });

@@ -256,6 +256,7 @@ export interface DerivedStageTimeline {
 }
 
 export interface PendingPowerCountdown {
+  generation?: string | null;
   action: 'sleep' | 'shutdown';
   remainingSec: number;
   totalSec: number;
@@ -794,11 +795,11 @@ export interface WattPulseBridge {
     untilMs?: number | null;
     label?: string | null;
   }) => Promise<AppSettings>;
-  cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
+  cancelPowerCountdown?: (generation: string) => Promise<{ ok: boolean }>;
   cancelSleepShutdownTimer?: (generation: string) => Promise<{ ok: boolean }>;
   getWakeSchedule?: () => Promise<WakeScheduleStatus>;
   updateWakeSchedule?: (localTime: string | null, weekdays?: number) => Promise<WakeScheduleStatus>;
-  snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;
+  snoozePowerCountdown?: (generation: string, minutes?: number) => Promise<{ ok: boolean }>;
   runIdleRuleDiagnostic?: () => Promise<IdleAutomationLiveStatus>;
   readWindowsIdleTimers?: () => Promise<WindowsIdleTimers | null>;
   openWindowsPowerSettings?: () => Promise<boolean>;

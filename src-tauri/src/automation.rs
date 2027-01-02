@@ -283,7 +283,7 @@ pub trait SystemController: Send + Sync {
         }
         if self.trigger_shutdown_nonforced() { DispatchResult::Requested } else { DispatchResult::Failed }
     }
-    fn start_sleep_shutdown_timer(&self, _raw: &RawSensorTick, _minutes: u32) -> StartResult {
+    fn start_sleep_shutdown_timer(&self, _raw: &RawSensorTick, _minutes: u32, _gate: std::sync::Arc<IdleCountdownGate>, _generation: u64) -> StartResult {
         StartResult::OrdinarySleep
     }
     fn cancel_sleep_shutdown_timer(&self, _reason: TimerCancel) -> bool { false }
@@ -398,10 +398,10 @@ impl SystemController for WindowsSystemController {
         self.wake_priority.invalidate();
     }
     #[cfg(windows)]
-    fn start_sleep_shutdown_timer(&self, raw: &RawSensorTick, minutes: u32) -> StartResult {
+    fn start_sleep_shutdown_timer(&self, raw: &RawSensorTick, minutes: u32, gate: std::sync::Arc<IdleCountdownGate>, generation: u64) -> StartResult {
         let holds = self.system_request.clone();
         let exit = self.exit_requested.clone();
-        self.sleep_shutdown.begin(minutes, raw.idle_sec, move || {
+        self.sleep_shutdown.begin(minutes, raw.idle_sec, gate, generation, move || {
             !exit.load(std::sync::atomic::Ordering::Acquire) && !holds.active() && !holds.orca_active()
         })
     }
@@ -664,9 +664,10 @@ pub fn send_power_countdown_native_toast(action: &str, remaining_sec: u64, headl
     let body = xml_escape(headline);
     let (cancel_uri, snooze) = if timed {
         let Some(id) = generation else { return };
-        (format!("wattpulse://cancel-sleep-timer/{id}"), "")
+        (format!("wattpulse://cancel-sleep-timer/{id}"), String::new())
     } else {
-        ("wattpulse://cancel-power".to_string(), r#"<action content="Hoãn 15 phút" activationType="protocol" arguments="wattpulse://snooze-power"/>"#)
+        let Some(id) = generation else { return };
+        (format!("wattpulse://cancel-power/{id}"), format!(r#"<action content="Hoãn 15 phút" activationType="protocol" arguments="wattpulse://snooze-power/{id}"/>"#))
     };
     let attr_raw = if timed {
         "Chạm chuột/phím hoặc bấm Hủy để dừng yêu cầu tắt máy".into()
@@ -814,6 +815,42 @@ pub struct TickAutomationOutput {
     pub boost_transition: Option<BoostTransitionEvent>,
 }
 
+/// One linearization point for user veto versus native dispatch. The engine is
+/// the sole issuer; UI/notification callbacks can only veto the exact published
+/// generation, without acquiring AppCore or the scheduler/update locks.
+pub struct IdleCountdownGate {
+    state: std::sync::atomic::AtomicU64,
+}
+
+impl IdleCountdownGate {
+    const CANCELLED: u64 = 1;
+    const COMMITTED: u64 = 2;
+    const REVOKED: u64 = 3;
+
+    fn new() -> Self { Self { state: Default::default() } }
+    fn open(&self, generation: u64) {
+        self.state.store(generation << 2, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn retire(&self) { self.state.store(0, std::sync::atomic::Ordering::SeqCst); }
+    fn transition(&self, generation: u64, next: u64) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if generation == 0 || generation > u64::MAX >> 2 { return false; }
+        let open = generation << 2;
+        self.state.compare_exchange(open, open | next, SeqCst, SeqCst).is_ok()
+    }
+    pub fn cancel(&self, generation: u64) -> bool { self.transition(generation, Self::CANCELLED) }
+    pub(crate) fn commit(&self, generation: u64) -> bool { self.transition(generation, Self::COMMITTED) }
+    pub(crate) fn revoke(&self, generation: u64) { self.transition(generation, Self::REVOKED); }
+    fn is_open(&self, generation: u64) -> bool {
+        generation != 0 && generation <= u64::MAX >> 2
+            && self.state.load(std::sync::atomic::Ordering::SeqCst) == (generation << 2)
+    }
+    fn cancelled(&self, generation: u64) -> bool {
+        generation != 0 && generation <= u64::MAX >> 2
+            && self.state.load(std::sync::atomic::Ordering::SeqCst) == ((generation << 2) | Self::CANCELLED)
+    }
+}
+
 pub struct PowerAutomationEngine {
     ctl: Box<dyn SystemController>,
     active_power_plan: String,
@@ -858,6 +895,11 @@ pub struct PowerAutomationEngine {
     one_shot_action_keys: HashSet<String>,
     recent_logs: Vec<AutomationLogItem>,
     idle_engine: IdlePolicyEngine,
+    idle_countdown_gate: std::sync::Arc<IdleCountdownGate>,
+    idle_countdown_generation: Option<(u64, String, u64)>,
+    idle_sleep_handoff: bool,
+    idle_sleep_veto_pending_cleanup: bool,
+    next_idle_generation: u64,
     sleep_timer_profile: Option<(StageProfileConfig, IdleAutomationPolicy)>,
     wake_had_priority: bool,
     editing_wake_schedule: bool,
@@ -907,6 +949,18 @@ impl PowerAutomationEngine {
             one_shot_action_keys: HashSet::new(),
             recent_logs: Vec::new(),
             idle_engine: IdlePolicyEngine::new(),
+            idle_countdown_gate: std::sync::Arc::new(IdleCountdownGate::new()),
+            idle_countdown_generation: None,
+            idle_sleep_handoff: false,
+            idle_sleep_veto_pending_cleanup: false,
+            // RandomState supplies process-local randomized seeds. No stale
+            // notification from a previous process should reuse a small counter.
+            next_idle_generation: {
+                use std::hash::{BuildHasher, Hasher};
+                let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+                hasher.write_u32(std::process::id());
+                (hasher.finish() & (u64::MAX >> 3)).max(1)
+            },
             sleep_timer_profile: None,
             wake_had_priority: false,
             editing_wake_schedule: false,
@@ -1094,6 +1148,7 @@ impl PowerAutomationEngine {
             self.ctl.set_display_keep_awake(false);
             self.last_keep_awake_set = false;
         }
+        self.reset_idle_countdown_warning(now_ms);
         let ok = self.trigger_monitor_off();
         if ok {
             self.idle_engine.on_manual_monitor_off(now_ms);
@@ -1102,10 +1157,115 @@ impl PowerAutomationEngine {
         ok
     }
 
+    pub fn idle_countdown_handle(&self) -> std::sync::Arc<IdleCountdownGate> {
+        self.idle_countdown_gate.clone()
+    }
+
+    fn retire_idle_countdown(&mut self) {
+        self.idle_countdown_gate.retire();
+        self.idle_countdown_generation = None;
+        self.idle_sleep_handoff = false;
+    }
+
+    fn close_idle_countdown(&mut self) -> bool {
+        if let Some((generation, _, _)) = self.idle_countdown_generation.as_ref() {
+            self.idle_countdown_gate.revoke(*generation);
+            let applied = self.consume_idle_countdown_veto();
+            self.retire_idle_countdown();
+            applied
+        } else {
+            false
+        }
+    }
+
+    fn idle_sleep_handoff_live(&self) -> bool {
+        self.idle_sleep_handoff && self.generation_for_action("sleep")
+            // Preserve a winning late veto until the next core turn consumes
+            // it, even when the published countdown has already disappeared.
+            .is_some_and(|id| self.idle_countdown_gate.is_open(id) || self.idle_countdown_gate.cancelled(id))
+    }
+
+    fn reconcile_idle_countdown(&mut self, action: Option<&str>, dispatching: bool, new_countdown: bool) -> bool {
+        if let Some(action) = action {
+            if !new_countdown && self.idle_countdown_generation.as_ref().is_some_and(|(_, old, episode)|
+                old == action && *episode == self.idle_engine.idle_episode_id()) { return false; }
+            if self.close_idle_countdown() {
+                // The pure tick may already have emitted a different warning.
+                // Discard it and reanchor; a later token needs a full warning.
+                self.idle_engine.reset_after_wake_schedule_change(self.last_tick_ts);
+                return true;
+            }
+            if let Some(next) = self.next_idle_generation.checked_add(1).filter(|id| *id <= u64::MAX >> 2) {
+                self.next_idle_generation = next;
+                self.idle_countdown_gate.open(next);
+                self.idle_countdown_generation = Some((next, action.into(), self.idle_engine.idle_episode_id()));
+            }
+        } else if !dispatching && !self.idle_sleep_handoff_live() {
+            return self.close_idle_countdown();
+        }
+        false
+    }
+
+    fn generation_for_action(&self, action: &str) -> Option<u64> {
+        self.idle_countdown_generation.as_ref().filter(|(_, old, episode)| old == action && *episode == self.idle_engine.idle_episode_id()).map(|(id, _, _)| *id)
+    }
+
+    fn attach_idle_countdown_generation(&self, status: &mut IdleAutomationLiveStatus) {
+        if let Some(pending) = status.pending_countdown.as_mut() {
+            pending.generation = self.generation_for_action(&pending.action)
+                .filter(|id| self.idle_countdown_gate.is_open(*id)).map(|id| id.to_string());
+            if pending.generation.is_none() && !status.dry_run_active {
+                pending.can_cancel = false;
+                pending.can_snooze = false;
+            }
+        }
+    }
+
+    /// Apply a previously won atomic veto only to its exact countdown. If a
+    /// preflight already moved the FSM to Requested, restore its cancellable
+    /// stage first; the native dispatch has been vetoed by the same gate.
+    pub fn apply_idle_countdown_veto(&mut self, generation: u64, snooze: Option<u32>) -> bool {
+        let Some((id, action, episode)) = self.idle_countdown_generation.clone() else { return false; };
+        if id != generation || !self.idle_countdown_gate.cancelled(generation) { return false; }
+        if self.idle_sleep_handoff {
+            self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Manual);
+            self.sleep_timer_profile = None;
+            self.sleep_timer_notice = None;
+            self.idle_sleep_veto_pending_cleanup = true;
+        }
+        if self.idle_engine.idle_episode_id() != episode {
+            self.retire_idle_countdown();
+            return false;
+        }
+        // A snooze is acknowledged only when the exact current action can be
+        // snoozed. Otherwise apply the old-action veto (safe, but not snoozed).
+        self.ctl.revoke_update_check();
+        if let Some(minutes) = snooze {
+            let mins = minutes.clamp(1, 120);
+            if self.idle_engine.snooze_action_for_episode(episode, &action, mins) {
+                self.retire_idle_countdown();
+                self.add_log("display", format!("Đã hoãn đếm ngược nghỉ nguồn thêm {mins} phút"));
+                return true;
+            }
+        }
+        let applied = self.idle_engine.cancel_action_for_episode(episode, &action);
+        if applied {
+            self.add_log("display", "Đã hủy đếm ngược nghỉ nguồn cho phiên không thao tác hiện tại".into());
+        }
+        self.retire_idle_countdown();
+        applied && snooze.is_none()
+    }
+
+    fn consume_idle_countdown_veto(&mut self) -> bool {
+        let Some((generation, _, _)) = self.idle_countdown_generation.as_ref() else { return false; };
+        self.apply_idle_countdown_veto(*generation, None)
+    }
+
     pub fn cancel_power_countdown(&mut self) -> bool {
         self.ctl.revoke_update_check();
         let cancelled = self.idle_engine.cancel_countdown();
         if cancelled {
+            self.retire_idle_countdown();
             self.add_log(
                 "display",
                 "Đã hủy đếm ngược nghỉ nguồn cho phiên không thao tác hiện tại".into(),
@@ -1123,7 +1283,21 @@ impl PowerAutomationEngine {
         cancelled
     }
 
-    pub fn invalidate_sleep_timer_settings(&self) {
+    /// Retire an old warning only together with its countdown state. Revoking
+    /// first linearizes against concurrent user veto; preserve one already won.
+    fn reset_idle_countdown_warning(&mut self, now_ms: i64) {
+        if self.idle_countdown_generation.is_some() {
+            self.close_idle_countdown();
+            self.idle_engine.reset_after_wake_schedule_change(now_ms);
+            self.ctl.revoke_update_check();
+        }
+    }
+
+    pub fn invalidate_sleep_timer_settings(&mut self) {
+        // Use the last sample anchor; the next tick evaluates the changed
+        // settings and must present a complete new warning, never a silent
+        // token replacement at the old countdown deadline.
+        self.reset_idle_countdown_warning(self.last_tick_ts);
         if self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Settings) {
             self.ctl.revoke_update_check();
         }
@@ -1135,6 +1309,7 @@ impl PowerAutomationEngine {
             return false;
         }
         self.editing_wake_schedule = true;
+        self.reset_idle_countdown_warning(now_ms);
         self.ctl.invalidate_wake_priority();
         self.ctl.cancel_sleep_shutdown_timer(TimerCancel::WakePriority);
         self.ctl.revoke_update_check();
@@ -1153,6 +1328,7 @@ impl PowerAutomationEngine {
         let mins = minutes.clamp(1, 120);
         let snoozed = self.idle_engine.snooze_countdown(mins);
         if snoozed {
+            self.retire_idle_countdown();
             self.add_log(
                 "display",
                 format!("Đã hoãn đếm ngược nghỉ nguồn thêm {mins} phút"),
@@ -1172,6 +1348,7 @@ impl PowerAutomationEngine {
         status.system_keep_awake_active = self.ctl.system_keep_awake_active();
         status.orca_power_status = self.ctl.orca_power_status();
         self.attach_sleep_timer_status(&mut status);
+        self.attach_idle_countdown_generation(&mut status);
         status
     }
 
@@ -1213,6 +1390,7 @@ impl PowerAutomationEngine {
     }
 
     pub fn release_keep_awake_on_exit(&mut self) {
+        self.close_idle_countdown();
         self.ctl.cancel_sleep_shutdown_timer(TimerCancel::Lifecycle);
         self.ctl.revoke_update_check();
         self.ctl.configure_orca_power(false);
@@ -1319,6 +1497,7 @@ impl PowerAutomationEngine {
         baseline_profile: &mut BaselineProfileState,
     ) -> TickAutomationOutput {
         let now_ms = if raw.ts > 0 { raw.ts } else { Local::now().timestamp_millis() };
+        self.consume_idle_countdown_veto();
         let dt_sec = if self.last_tick_ts > 0 {
             ((now_ms - self.last_tick_ts) as f64 / 1000.0).clamp(0.2, 5.0)
         } else {
@@ -1455,6 +1634,7 @@ impl PowerAutomationEngine {
         let wake_priority = pa.idle_policy.enabled && profile.shutdown_enabled
             && (self.editing_wake_schedule || self.ctl.scheduled_wake_takes_priority());
         if self.wake_had_priority && !wake_priority {
+            self.close_idle_countdown();
             self.idle_engine.reset_after_wake_schedule_change(now_ms);
             self.ctl.revoke_update_check();
         }
@@ -1464,6 +1644,10 @@ impl PowerAutomationEngine {
         } else {
             self.idle_engine.tick(raw, pa, now_ms)
         };
+        let countdown_action = idle_out.status.pending_countdown.as_ref().map(|pending| pending.action.as_str());
+        let dispatching = idle_out.actions.iter().any(|action| matches!(action, IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced));
+        let new_countdown = idle_out.actions.iter().any(|action| matches!(action, IdleAction::NotifyCountdown { .. }));
+        let veto_during_reconcile = self.reconcile_idle_countdown(countdown_action, dispatching, new_countdown);
         self.configure_orca_power(&pa.idle_policy);
         let freeze_blocked: HashSet<String> = idle_out
             .freeze_blocked_app_keys
@@ -1645,6 +1829,9 @@ impl PowerAutomationEngine {
         let mut waiting_for_update_check = false;
         let mut system_blocker = None;
         let mut timer_progress = self.ctl.sleep_shutdown_progress();
+        if timer_progress == TimerProgress::Inactive {
+            self.idle_sleep_veto_pending_cleanup = false;
+        }
         let owns_power_transition = self.sleep_timer_profile.is_some() || timer_progress != TimerProgress::Inactive;
         let workload_confirmed = self.ctl.shutdown_workload_confirmed(raw);
         let shutdown_protected = !workload_confirmed || self.calibrating || !idle_out.status.system_blockers.is_empty()
@@ -1711,6 +1898,7 @@ impl PowerAutomationEngine {
             }
         }
         for action in idle_out.actions {
+            if veto_during_reconcile && matches!(&action, IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced | IdleAction::NotifyCountdown { .. }) { continue; }
             if owns_power_transition && matches!(&action,
                 IdleAction::TriggerSleep | IdleAction::TriggerShutdownNonForced | IdleAction::NotifyCountdown { .. })
             {
@@ -1748,8 +1936,13 @@ impl PowerAutomationEngine {
                     }
 
                     let direct_shutdown = (action == IdleAction::TriggerShutdownNonForced).then(|| {
+                        let generation = self.generation_for_action("shutdown");
                         self.ctl.preflight_shutdown(&mut |commit_allowed| {
-                            self.ctl.dispatch_idle_shutdown(raw, commit_allowed)
+                            self.ctl.dispatch_idle_shutdown(raw, &|| {
+                                // The controller invokes this at the last dispatch boundary,
+                                // after workload, wake, epoch and WUA evidence checks.
+                                commit_allowed() && generation.is_some_and(|id| self.idle_countdown_gate.commit(id))
+                            })
                         })
                     });
                     let update_status = match direct_shutdown {
@@ -1804,22 +1997,29 @@ impl PowerAutomationEngine {
                         break;
                     }
 
+                    let Some(generation) = self.generation_for_action("sleep") else {
+                        transition_interrupted = true;
+                        break;
+                    };
+                    // Keep the old countdown cancellable through scheduler/timer
+                    // preflight and until the native worker's actual sleep handoff.
                     let start = if profile.shutdown_enabled && !shutdown_protected
                         && idle_out.status.sleep_to_shutdown_capability.supported
                         && !wake_priority && !self.ctl.scheduled_wake_takes_priority()
                     {
-                        self.ctl.start_sleep_shutdown_timer(raw, profile.shutdown_after_min)
+                        self.ctl.start_sleep_shutdown_timer(raw, profile.shutdown_after_min, self.idle_countdown_gate.clone(), generation)
                     } else {
                         StartResult::OrdinarySleep
                     };
                     let (requested, log) = match start {
                         StartResult::Queued => {
+                            self.idle_sleep_handoff = true;
                             self.sleep_timer_profile = Some((profile.clone(), pa.idle_policy.clone()));
                             (true, "Đã đặt hẹn giờ và đang yêu cầu Ngủ tự động")
                         }
                         StartResult::OrdinarySleep => (
                             self.ctl.can_dispatch_idle_power(raw) && !self.ctl.has_system_power_hold()
-                                && self.ctl.trigger_sleep(),
+                                && self.idle_countdown_gate.commit(generation) && self.ctl.trigger_sleep(),
                             "Đã gửi yêu cầu Ngủ tự động",
                         ),
                         StartResult::Cancelled => (false, ""),
@@ -1836,16 +2036,27 @@ impl PowerAutomationEngine {
                 } => {
                     if !pa.idle_policy.dry_run {
                         self.ctl
-                            .send_power_countdown_toast(&cd_act, remaining_sec, &headline, None);
+                            .send_power_countdown_toast(&cd_act, remaining_sec, &headline, self.generation_for_action(&cd_act));
                     }
                 }
             }
         }
+        let mut veto_applied = self.consume_idle_countdown_veto() || veto_during_reconcile;
+        if transition_interrupted || (!waiting_for_update_check && idle_out.status.pending_countdown.is_none() && !self.idle_sleep_handoff_live()) {
+            veto_applied |= self.close_idle_countdown();
+        }
+        if veto_applied { waiting_for_update_check = false; }
         if !waiting_for_update_check {
             self.ctl.revoke_update_check();
         }
-        let mut idle_status = if transition_interrupted {
-            self.idle_engine.abort_power_transition(now_ms);
+        let mut idle_status = if veto_applied {
+            self.idle_engine.diagnostic_snapshot(raw, pa, now_ms)
+        } else if transition_interrupted {
+            if self.idle_sleep_veto_pending_cleanup {
+                self.idle_engine.reset_after_wake_schedule_change(now_ms);
+            } else {
+                self.idle_engine.abort_power_transition(now_ms);
+            }
             let reason = system_blocker.map_or(
                 "Không thể xác nhận hành động nguồn",
                 |(_, reason)| reason,
@@ -1870,6 +2081,12 @@ impl PowerAutomationEngine {
         };
         idle_status.system_keep_awake_active = system_keep_awake_active;
         idle_status.orca_power_status = self.ctl.orca_power_status();
+        if idle_status.pending_countdown.is_none() && !self.idle_sleep_handoff_live() && self.close_idle_countdown() {
+            idle_status = self.idle_engine.diagnostic_snapshot(raw, pa, now_ms);
+            idle_status.system_keep_awake_active = system_keep_awake_active;
+            idle_status.orca_power_status = self.ctl.orca_power_status();
+        }
+        self.attach_idle_countdown_generation(&mut idle_status);
         self.attach_sleep_timer_status(&mut idle_status);
         if wake_priority && profile.shutdown_enabled {
             idle_status.system_blockers.push(crate::types::IdleBlockerItem {
@@ -2713,6 +2930,9 @@ mod tests {
         power_epoch: Arc<std::sync::atomic::AtomicU64>,
         timed: Option<Arc<Mutex<FakeSleepTimer>>>,
         wake_on_update_poll: bool,
+        update_barriers: Option<(std::sync::mpsc::Sender<()>, Mutex<std::sync::mpsc::Receiver<()>>)>,
+        defer_sleep_commit: bool,
+        monitor_off_ok: Arc<std::sync::atomic::AtomicBool>,
     }
 
     struct FakeSleepTimer {
@@ -2736,6 +2956,9 @@ mod tests {
                     power_epoch: Default::default(),
                     timed: None,
                     wake_on_update_poll: false,
+                    update_barriers: None,
+                    defer_sleep_commit: false,
+                    monitor_off_ok: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 },
                 events,
             )
@@ -2767,7 +2990,7 @@ mod tests {
         }
         fn trigger_monitor_off(&self) -> bool {
             self.events.lock().unwrap().push("monitor_off".into());
-            true
+            self.monitor_off_ok.load(std::sync::atomic::Ordering::Relaxed)
         }
         fn trigger_sleep(&self) -> bool {
             self.events.lock().unwrap().push("sleep".into());
@@ -2780,13 +3003,14 @@ mod tests {
                 .push("shutdown_nonforced".into());
             true
         }
-        fn start_sleep_shutdown_timer(&self, _raw: &RawSensorTick, minutes: u32) -> StartResult {
+        fn start_sleep_shutdown_timer(&self, _raw: &RawSensorTick, minutes: u32, gate: Arc<IdleCountdownGate>, generation: u64) -> StartResult {
             let Some(timer) = self.timed.as_ref() else { return StartResult::OrdinarySleep };
             let mut timer = timer.lock().unwrap();
             self.events.lock().unwrap().push(format!("arm:{minutes}"));
             if timer.arm_result == StartResult::Queued {
+                if !self.defer_sleep_commit && !gate.commit(generation) { return StartResult::Cancelled; }
                 timer.progress = TimerProgress::Armed;
-                self.events.lock().unwrap().push("timed_sleep".into());
+                if !self.defer_sleep_commit { self.events.lock().unwrap().push("timed_sleep".into()); }
             }
             timer.arm_result
         }
@@ -2837,6 +3061,10 @@ mod tests {
         fn poll_update_installation(&self) -> UpdateInstallationCheck {
             use std::sync::atomic::Ordering::Relaxed;
             self.update_checks.fetch_add(1, Relaxed);
+            if let Some((entered, proceed)) = &self.update_barriers {
+                entered.send(()).unwrap();
+                proceed.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            }
             if self.wake_on_update_poll {
                 self.timed.as_ref().unwrap().lock().unwrap().priority = true;
             }
@@ -2967,6 +3195,271 @@ mod tests {
             assert!(events.iter().any(|event| event == "monitor_off"));
             assert!(events.iter().any(|event| event == "system_request:true"));
         }
+    }
+
+    #[test]
+    fn direct_countdown_veto_is_generation_scoped_and_commit_wins_only_once() {
+        let gate = IdleCountdownGate::new();
+        gate.open(41);
+        assert!(!gate.cancel(40));
+        assert!(gate.commit(41));
+        assert!(!gate.cancel(41));
+        assert!(!gate.commit(41));
+        gate.retire();
+        gate.open(42);
+        assert!(!gate.cancel(41));
+        assert!(gate.cancel(42));
+        assert!(!gate.commit(42));
+        assert!(!gate.cancel(42));
+    }
+
+    #[test]
+    fn explicit_reset_retires_old_countdown_and_preserves_new_generation() {
+        let (ctl, _) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let gate = engine.idle_countdown_handle();
+        engine.reconcile_idle_countdown(Some("shutdown"), false, true);
+        let old = engine.generation_for_action("shutdown").unwrap();
+        #[cfg(windows)]
+        {
+            assert!(engine.begin_wake_edit(1_700_000_000_000));
+            assert!(!gate.cancel(old));
+            engine.finish_wake_edit();
+        }
+        engine.invalidate_sleep_timer_settings();
+        assert!(!gate.cancel(old));
+        engine.reconcile_idle_countdown(Some("shutdown"), false, true);
+        let new = engine.generation_for_action("shutdown").unwrap();
+        assert_ne!(new, old);
+        assert!(!gate.cancel(old));
+        assert!(gate.is_open(new));
+        engine.release_keep_awake_on_exit();
+        assert!(!gate.cancel(new));
+    }
+
+    #[test]
+    fn queued_sleep_handoff_keeps_old_veto_until_actual_commit_or_revocation() {
+        let (ctl, _) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let gate = engine.idle_countdown_handle();
+        for cancelled in [true, false] {
+            engine.reconcile_idle_countdown(Some("sleep"), false, true);
+            let generation = engine.generation_for_action("sleep").unwrap();
+            engine.idle_sleep_handoff = true;
+            engine.reconcile_idle_countdown(None, false, false);
+            assert!(gate.is_open(generation));
+            if cancelled {
+                assert!(gate.cancel(generation));
+                assert!(!gate.commit(generation));
+                assert!(engine.idle_sleep_handoff_live(), "late winning veto remains until consumed");
+            } else {
+                gate.revoke(generation);
+                assert!(!gate.cancel(generation));
+                assert!(!gate.commit(generation));
+            }
+            engine.retire_idle_countdown();
+        }
+    }
+
+    #[test]
+    fn settings_or_failed_manual_monitor_off_restarts_full_warning_and_toast() {
+        for failed_manual in [false, true] {
+        let (ctl, events) = RecordingStubController::new();
+        let monitor_off_ok = ctl.monitor_off_ok.clone();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let gate = engine.idle_countdown_handle();
+        let mut settings = AppSettings::default();
+        let policy = &mut settings.power_automation.idle_policy;
+        policy.use_custom_policy = true;
+        policy.profiles.default = StageProfileConfig {
+            monitor_off_enabled: true, monitor_off_min: 1,
+            sleep_enabled: false, sleep_after_min: 1,
+            shutdown_enabled: true, shutdown_after_min: 2,
+        };
+        let mut baseline = BaselineProfileState::default();
+        let mut tick = |engine: &mut PowerAutomationEngine, elapsed: i64| {
+            engine.process_tick(&RawSensorTick {
+                ts: 1_700_000_000_000 + elapsed * 1_000, idle_sec: 60.0 + elapsed as f64,
+                display_off_confirmed: elapsed >= 2, ..Default::default()
+            }, &base_snap(), &settings, &HashMap::new(), &mut baseline).automation.idle_status.unwrap()
+        };
+        let mut first = None;
+        for elapsed in (0..=120).step_by(2) {
+            if let Some(pending) = tick(&mut engine, elapsed).pending_countdown { first = pending.generation; }
+        }
+        let first = first.expect("original generation").parse::<u64>().unwrap();
+        if failed_manual {
+            monitor_off_ok.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert!(!engine.trigger_manual_monitor_off(1_700_000_120_001, false));
+            monitor_off_ok.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            engine.invalidate_sleep_timer_settings();
+        }
+        assert!(!gate.cancel(first));
+        let mut replacement = None;
+        for elapsed in (122..=310).step_by(2) {
+            let status = tick(&mut engine, elapsed);
+            if let Some(pending) = status.pending_countdown {
+                let new = pending.generation.unwrap().parse::<u64>().unwrap();
+                assert_ne!(new, first);
+                assert_eq!(pending.remaining_sec, pending.total_sec, "fresh token must receive complete warning");
+                replacement = Some(new);
+                break;
+            }
+        }
+        let replacement = replacement.expect("new warning after reanchor");
+        assert!(!gate.cancel(first));
+        assert!(gate.cancel(replacement));
+        assert_eq!(events.lock().unwrap().iter().filter(|e| e.starts_with("countdown_toast:shutdown:")).count(), 2);
+        assert!(!events.lock().unwrap().iter().any(|e| e == "shutdown_nonforced"));
+        }
+    }
+
+    #[test]
+    fn blocker_reset_race_latches_old_veto_only_for_same_idle_episode() {
+        let (ctl, events) = RecordingStubController::new();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let gate = engine.idle_countdown_handle();
+        let mut settings = AppSettings::default();
+        let policy = &mut settings.power_automation.idle_policy;
+        policy.use_custom_policy = true;
+        policy.profiles.default = StageProfileConfig {
+            monitor_off_enabled: true, monitor_off_min: 1,
+            sleep_enabled: false, sleep_after_min: 1,
+            shutdown_enabled: true, shutdown_after_min: 2,
+        };
+        policy.keep_awake_apps.push(KeepAwakeAppRule { app_key: "opera".into(), ..Default::default() });
+        let mut baseline = BaselineProfileState::default();
+        let mut token = None;
+        for elapsed in (0..=120).step_by(2) {
+            let status = engine.process_tick(&RawSensorTick {
+                ts: 1_700_000_000_000 + elapsed * 1_000, idle_sec: 60.0 + elapsed as f64,
+                display_off_confirmed: elapsed >= 2, ..Default::default()
+            }, &base_snap(), &settings, &HashMap::new(), &mut baseline).automation.idle_status.unwrap();
+            if let Some(pending) = status.pending_countdown { token = pending.generation; }
+        }
+        let old = token.unwrap().parse::<u64>().unwrap();
+        let episode = engine.idle_engine.idle_episode_id();
+        // Deterministic interleaving: pure tick exits countdown because media
+        // blocker appears; callback wins CAS before engine reconciles tokens.
+        let blocked = RawSensorTick {
+            ts: 1_700_000_122_000, idle_sec: 182.0, display_off_confirmed: false,
+            media_activity: vec![AppMediaActivitySample { app_key: "opera".into(), audio_active: true,
+                audio_peak: 0.05, ..Default::default() }], ..Default::default()
+        };
+        let out = engine.idle_engine.tick(&blocked, &settings.power_automation, blocked.ts);
+        assert!(out.status.pending_countdown.is_none());
+        assert_eq!(engine.idle_engine.idle_episode_id(), episode);
+        assert!(gate.cancel(old));
+        assert!(engine.reconcile_idle_countdown(None, false, false));
+        for elapsed in (124..=400).step_by(2) {
+            let status = engine.process_tick(&RawSensorTick {
+                ts: 1_700_000_000_000 + elapsed * 1_000, idle_sec: 60.0 + elapsed as f64,
+                display_off_confirmed: true, ..Default::default()
+            }, &base_snap(), &settings, &HashMap::new(), &mut baseline).automation.idle_status.unwrap();
+            assert!(status.pending_countdown.is_none());
+        }
+        assert!(!events.lock().unwrap().iter().any(|e| e == "shutdown_nonforced"));
+        // A genuine input begins a different episode. A stale token cannot
+        // alter it, nor can old-action fallback latch it directly.
+        let raw = RawSensorTick { ts: 1_700_000_402_000, idle_sec: 0.0, ..Default::default() };
+        engine.process_tick(&raw, &base_snap(), &settings, &HashMap::new(), &mut baseline);
+        assert_ne!(engine.idle_engine.idle_episode_id(), episode);
+        assert!(!gate.cancel(old));
+        assert!(!engine.idle_engine.cancel_action_for_episode(episode, "shutdown"));
+    }
+
+    #[test]
+    fn queued_presleep_veto_survives_native_cleanup_and_does_not_rearm_same_idle_episode() {
+        let (mut ctl, events) = RecordingStubController::new();
+        let timer = Arc::new(Mutex::new(FakeSleepTimer {
+            progress: TimerProgress::Inactive, arm_result: StartResult::Queued,
+            priority: false, hold: false, fresh: true, cancel_reason: None,
+        }));
+        ctl.timed = Some(timer.clone());
+        ctl.defer_sleep_commit = true;
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let gate = engine.idle_countdown_handle();
+        let mut settings = AppSettings::default();
+        let policy = &mut settings.power_automation.idle_policy;
+        policy.use_custom_policy = true;
+        policy.profiles.default = StageProfileConfig {
+            monitor_off_enabled: false, monitor_off_min: 1,
+            sleep_enabled: true, sleep_after_min: 1,
+            shutdown_enabled: true, shutdown_after_min: 10,
+        };
+        let mut baseline = BaselineProfileState::default();
+        let mut tick = |engine: &mut PowerAutomationEngine, elapsed: i64, idle: f64| {
+            engine.process_tick(&RawSensorTick {
+                ts: 1_700_000_000_000 + elapsed * 1_000, idle_sec: idle,
+                sleep_to_shutdown_capability: Some(SleepToShutdownCapability { supported: true, ..Default::default() }),
+                shutdown_workload: Some(crate::types::ShutdownWorkloadInputs { processes: true, cpu_activity: true, gpu_engines: true }),
+                ..Default::default()
+            }, &base_snap(), &settings, &HashMap::new(), &mut baseline).automation.idle_status.unwrap()
+        };
+        let mut generation = None;
+        for elapsed in (0..=62).step_by(2) {
+            if let Some(pending) = tick(&mut engine, elapsed, 90.0 + elapsed as f64).pending_countdown { generation = pending.generation; }
+        }
+        let generation = generation.unwrap().parse::<u64>().unwrap();
+        assert_eq!(timer.lock().unwrap().progress, TimerProgress::Armed);
+        assert!(gate.cancel(generation));
+        // Model Cancel while telemetry owned AppCore: the next tick consumes
+        // the atomic veto and clears the native timer ownership side state.
+        for elapsed in (64..=300).step_by(2) {
+            let status = tick(&mut engine, elapsed, 90.0 + elapsed as f64);
+            assert!(status.pending_countdown.is_none());
+        }
+        assert_eq!(timer.lock().unwrap().progress, TimerProgress::Inactive);
+        assert_eq!(timer.lock().unwrap().cancel_reason, Some(TimerCancel::Manual));
+        let events = events.lock().unwrap();
+        assert_eq!(events.iter().filter(|e| *e == "arm:10").count(), 1);
+        assert!(!events.iter().any(|e| e == "timed_sleep" || e == "sleep" || e == "shutdown_nonforced"));
+    }
+
+    #[test]
+    fn direct_shutdown_veto_wins_while_core_is_in_update_preflight() {
+        let (mut ctl, events) = RecordingStubController::new();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed) = std::sync::mpsc::channel();
+        ctl.update_barriers = Some((entered, Mutex::new(proceed)));
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        let gate = engine.idle_countdown_handle();
+        let mut settings = AppSettings::default();
+        let policy = &mut settings.power_automation.idle_policy;
+        policy.use_custom_policy = true;
+        policy.profiles.default = StageProfileConfig {
+            monitor_off_enabled: true, monitor_off_min: 1,
+            sleep_enabled: false, sleep_after_min: 1,
+            shutdown_enabled: true, shutdown_after_min: 2,
+        };
+        let mut baseline = BaselineProfileState::default();
+        let mut generation = None;
+        for elapsed in (0..124).step_by(2) {
+            let status = engine.process_tick(&RawSensorTick {
+                ts: 1_700_000_000_000 + elapsed * 1_000,
+                idle_sec: 60.0 + elapsed as f64,
+                display_off_confirmed: elapsed >= 2,
+                ..Default::default()
+            }, &base_snap(), &settings, &HashMap::new(), &mut baseline).automation.idle_status.unwrap();
+            if let Some(pending) = status.pending_countdown {
+                generation = pending.generation.map(|token| token.parse::<u64>().unwrap());
+            }
+        }
+        let generation = generation.expect("published countdown generation");
+        let worker = std::thread::spawn(move || {
+            engine.process_tick(&RawSensorTick {
+                ts: 1_700_000_124_000, idle_sec: 184.0, display_off_confirmed: true,
+                ..Default::default()
+            }, &base_snap(), &settings, &HashMap::new(), &mut baseline).automation.idle_status.unwrap()
+        });
+        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(!gate.cancel(generation - 1));
+        assert!(gate.cancel(generation));
+        proceed_tx.send(()).unwrap();
+        let status = worker.join().unwrap();
+        assert!(status.pending_countdown.is_none());
+        assert!(!events.lock().unwrap().iter().any(|event| event == "shutdown_nonforced"));
     }
 
     #[test]

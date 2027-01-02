@@ -83,12 +83,12 @@ export function createTauriBridge(): WattPulseBridge {
         untilMs: opts.untilMs ?? null,
         label: opts.label ?? null,
       }),
-    cancelPowerCountdown: () => invoke<{ ok: boolean }>('cancel_power_countdown'),
+    cancelPowerCountdown: (generation: string) => invoke<{ ok: boolean }>('cancel_power_countdown', { generation }),
     cancelSleepShutdownTimer: (generation: string) => invoke<{ ok: boolean }>('cancel_sleep_shutdown_timer', { generation }),
     getWakeSchedule: () => invoke<WakeScheduleStatus>('get_wake_schedule'),
     updateWakeSchedule: (localTime, weekdays) => invoke<WakeScheduleStatus>('update_wake_schedule', { localTime, weekdays }),
-    snoozePowerCountdown: (minutes) =>
-      invoke<{ ok: boolean }>('snooze_power_countdown', { minutes: minutes ?? 15 }),
+    snoozePowerCountdown: (generation: string, minutes?: number) =>
+      invoke<{ ok: boolean }>('snooze_power_countdown', { generation, minutes: minutes ?? 15 }),
     runIdleRuleDiagnostic: () =>
       invoke<IdleAutomationLiveStatus>('run_idle_rule_diagnostic'),
     readWindowsIdleTimers: () => invoke('read_windows_idle_timers'),

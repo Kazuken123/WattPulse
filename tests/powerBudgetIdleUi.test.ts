@@ -131,7 +131,7 @@ function renderView(action?: 'sleep' | 'shutdown', editor?: {
     orcaPowerStatus,
     sleepShutdownTimer: timer,
     pendingCountdown: action ? {
-      action, totalSec: seconds, remainingSec: seconds, canCancel: true, canSnooze: true,
+      generation: '1234567890123456789', action, totalSec: seconds, remainingSec: seconds, canCancel: true, canSnooze: true,
       commandPreview: action === 'shutdown' ? NONFORCED_SHUTDOWN_COMMAND_PREVIEW : '',
     } : null,
   };

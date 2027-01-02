@@ -264,7 +264,15 @@ impl Drop for Permit {
     }
 }
 
+// Dropping an active native sleep reservation revokes its pre-sleep
+// countdown token if it has not already been cancelled or committed.
+struct IdleSleepVeto(Arc<crate::automation::IdleCountdownGate>, u64);
+impl Drop for IdleSleepVeto {
+    fn drop(&mut self) { self.0.revoke(self.1); }
+}
+
 struct Active {
+    _idle_sleep_veto: IdleSleepVeto,
     episode: Episode,
     permit: Permit,
     context: PowerContext,
@@ -484,6 +492,8 @@ impl SleepShutdown {
         &self,
         minutes: u32,
         expected_idle_sec: f64,
+        idle_countdown_gate: Arc<crate::automation::IdleCountdownGate>,
+        idle_countdown_generation: u64,
         clear_for_sleep: impl FnOnce() -> bool + Send + 'static,
     ) -> StartResult {
         let initial = sample(None);
@@ -546,6 +556,7 @@ impl SleepShutdown {
         let gate = self.state.commit.clone();
         gate.0.store(id, Ordering::Release);
         state.active = Some(Active {
+            _idle_sleep_veto: IdleSleepVeto(idle_countdown_gate.clone(), idle_countdown_generation),
             episode: Episode::new(id, start, deadline),
             permit: Permit { id, gate },
             context,
@@ -560,12 +571,14 @@ impl SleepShutdown {
         let shared = self.state.clone();
         if thread::Builder::new()
             .name("wattpulse-s3-sleep".into())
-            .spawn(move || request_sleep(&shared, id, clear_for_sleep))
+            .spawn(move || request_sleep(&shared, id, idle_countdown_gate, idle_countdown_generation, clear_for_sleep))
             .is_err()
         {
             state.sleep_worker = None;
             state.failure("Không thể gửi yêu cầu Ngủ có hẹn giờ.".into());
-            return StartResult::OrdinarySleep;
+            // Active's drop revokes the old token. Do not fall through to a
+            // second, ordinary sleep after the native handoff failed.
+            return StartResult::Cancelled;
         }
         StartResult::Queued
     }
@@ -694,7 +707,20 @@ impl Drop for SleepShutdown {
     }
 }
 
-fn request_sleep(shared: &Shared, id: u64, clear_for_sleep: impl FnOnce() -> bool) {
+fn request_sleep(
+    shared: &Shared,
+    id: u64,
+    idle_countdown_gate: Arc<crate::automation::IdleCountdownGate>,
+    idle_countdown_generation: u64,
+    clear_for_sleep: impl FnOnce() -> bool,
+) {
+    // If any native preflight exits without a handoff, retire the old token.
+    // Revoke never overwrites a winning explicit cancellation or commit.
+    struct RetireOnExit(Arc<crate::automation::IdleCountdownGate>, u64);
+    impl Drop for RetireOnExit {
+        fn drop(&mut self) { self.0.revoke(self.1); }
+    }
+    let _retire = RetireOnExit(idle_countdown_gate.clone(), idle_countdown_generation);
     // Task Scheduler lookup takes the scheduler mutex. Keep it outside the
     // native timer lock, as final shutdown dispatch acquires the locks in that order.
     let scheduled_wake = crate::wake_schedule::windows::blocks_shutdown();
@@ -728,6 +754,9 @@ fn request_sleep(shared: &Shared, id: u64, clear_for_sleep: impl FnOnce() -> boo
     let succeeded =
         veto_epoch == shared.native_veto.load(Ordering::Acquire)
             && shared.commit.0.load(Ordering::Acquire) == id
+            // Separate timer shutdown gate remains untouched. Only the old
+            // pre-sleep countdown races this native SetSuspendState handoff.
+            && idle_countdown_gate.commit(idle_countdown_generation)
             && crate::sensors::ctl_sleep();
     let Ok(mut state) = shared.lock() else { return };
     state.sleep_worker = None;

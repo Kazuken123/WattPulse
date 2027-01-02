@@ -271,11 +271,12 @@ fn arm(
     resolve: impl Fn(DateTime<Utc>) -> Result<Plan, &'static str>,
     now: impl Fn() -> DateTime<Utc>,
 ) -> Result<(), ArmFailure> {
-    let plan = resolve(now()).map_err(|message| ArmFailure::Unchanged(message.into()))?;
+    let resolved_at = now();
+    let plan = resolve(resolved_at).map_err(|message| ArmFailure::Unchanged(message.into()))?;
     scheduler.validate(&plan).map_err(ArmFailure::Unchanged)?;
     let existing = scheduler.read().map_err(ArmFailure::Unchanged)?;
     let checked_at = now();
-    if resolve(checked_at).ok().as_ref() != Some(&plan) {
+    if checked_at < resolved_at || resolve(checked_at).ok().as_ref() != Some(&plan) {
         return Err(ArmFailure::Unchanged(
             "Giờ hoặc múi giờ đã đổi khi lưu. Hãy kiểm tra lịch rồi thử lại.".into(),
         ));
@@ -300,24 +301,33 @@ fn arm(
     }
     let message = write.err().unwrap_or_else(|| "Windows chưa xác nhận lịch mới.".into());
     if let Some(old) = old {
-        if same_future_alarm(live, &old.plan, checked_at, observed_at) {
+        // The original recurring registration remains valid when an occurrence
+        // passes, provided Windows confirms its next future occurrence.
+        if retained_alarm(live, &old.plan, checked_at, observed_at) {
             return Err(ArmFailure::OldRetained(message));
         }
 
-        let rollback_at = now();
+        // Track every sampled instant. A later wall-clock regression must not
+        // restore an occurrence already observed as elapsed during this edit.
+        let rollback_at = now().max(checked_at).max(observed_at);
         if let Some(restore) = future_alarm(&old.plan, checked_at, rollback_at) {
             match observed {
                 Ok(None) => { let _ = scheduler.create(&restore); }
+                Ok(Some(task)) if task.plan == old.plan => {
+                    let _ = scheduler.replace_owned(&old.plan, &restore);
+                }
+                // The scheduler independently revalidates ownership of the candidate.
                 _ => { let _ = scheduler.replace_owned(&plan, &restore); }
             }
             let restored = scheduler.read();
-            if same_future_alarm(
-                restored.as_ref().ok().and_then(Option::as_ref), &restore, rollback_at, now(),
+            let restored_at = now();
+            if retained_alarm(
+                restored.as_ref().ok().and_then(Option::as_ref), &restore, rollback_at, restored_at,
             ) {
                 return Err(ArmFailure::OldRetained(message));
             }
             // If a one-time rollback crossed its deadline, do not keep or rearm it.
-            if matches!(restore, Plan::Once(_)) && restore.next(now()).is_none() {
+            if matches!(restore, Plan::Once(_)) && restore.next(now().max(restored_at).max(rollback_at)).is_none() {
                 let _ = scheduler.remove_owned(&restore);
             }
         }
@@ -344,19 +354,30 @@ fn same_future_alarm(
     before: DateTime<Utc>,
     after: DateTime<Utc>,
 ) -> bool {
-    plan.next(before) == plan.next(after)
+    after >= before && plan.next(before) == plan.next(after)
         && observed.is_some_and(|task| task.enabled && &task.plan == plan && confirmed(task, after))
 }
 
 #[cfg(any(test, windows))]
-fn future_alarm(plan: &Plan, before: DateTime<Utc>, now: DateTime<Utc>) -> Option<Plan> {
-    let next = plan.next(now)?;
-    if plan.next(before) != Some(next) {
-        return None;
+fn retained_alarm(observed: Option<&Registration>, plan: &Plan, before: DateTime<Utc>, after: DateTime<Utc>) -> bool {
+    if after < before {
+        return false;
     }
+    match plan {
+        Plan::Once(_) => same_future_alarm(observed, plan, before, after),
+        Plan::Recurring(_) => observed.is_some_and(|task| task.enabled && &task.plan == plan && confirmed(task, after)),
+    }
+}
+
+#[cfg(any(test, windows))]
+fn future_alarm(plan: &Plan, before: DateTime<Utc>, now: DateTime<Utc>) -> Option<Plan> {
+    // Never resurrect a consumed occurrence if the clock regresses. Recurring
+    // rollback may cross an occurrence; restore only its genuinely future tail.
+    let cutoff = before.max(now);
+    plan.next(cutoff)?;
     Some(match plan {
         Plan::Once(due) => Plan::Once(*due),
-        Plan::Recurring(dates) => Plan::Recurring(dates.iter().copied().filter(|due| *due > now).collect()),
+        Plan::Recurring(dates) => Plan::Recurring(dates.iter().copied().filter(|due| *due > cutoff).collect()),
     })
 }
 
@@ -598,6 +619,67 @@ mod tests {
                         assert_eq!(backend.operations.borrow().iter().filter(|op| **op == "replace").count(), 1);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_recurring_edit_across_occurrence_restores_only_future_tail() {
+        let earlier = instant("2027-01-01T11:00:00Z");
+        let due = instant("2027-01-01T12:00:00Z");
+        let next = instant("2027-01-02T12:00:00Z");
+        let last = instant("2027-01-03T12:00:00Z");
+        let original = Plan::Recurring(vec![due, next, last]);
+        let replacement = Plan::Once(instant("2027-01-01T13:00:00Z"));
+        for lose_task in [false, true] {
+            let backend = FakeScheduler::default();
+            super::arm(&backend, |_| Ok(original.clone()), || earlier).unwrap();
+            if lose_task { backend.lose_task_on_replace.set(true); }
+            else { backend.delay_verification.set(true); }
+            let result = super::arm(&backend, |_| Ok(replacement.clone()), || {
+                if backend.operations.borrow().contains(&"replace") { due } else { earlier }
+            });
+            assert!(matches!(result, Err(ArmFailure::OldRetained(_))));
+            assert_eq!(backend.read().unwrap().unwrap().plan, Plan::Recurring(vec![next, last]));
+            assert_eq!(state(&backend, due), WakeState::Recurring(next, last));
+        }
+        assert_eq!(future_alarm(&original, due, earlier), Some(Plan::Recurring(vec![next, last])));
+        assert_eq!(future_alarm(&original, earlier, last), None);
+    }
+
+    #[test]
+    fn observed_elapsed_occurrence_is_never_restored_after_clock_regression() {
+        let earlier = instant("2027-01-01T11:00:00Z");
+        let due = instant("2027-01-01T12:00:00Z");
+        let observed = instant("2027-01-01T12:01:00Z");
+        let regressed = instant("2027-01-01T11:30:00Z");
+        let next = instant("2027-01-02T12:00:00Z");
+        let original = Plan::Recurring(vec![due, next]);
+        let replacement = Plan::Once(instant("2027-01-01T13:00:00Z"));
+        for scenario in ["candidate present", "candidate absent", "original present"] {
+            let backend = FakeScheduler::default();
+            super::arm(&backend, |_| Ok(original.clone()), || earlier).unwrap();
+            match scenario {
+                "candidate absent" => backend.lose_task_on_replace.set(true),
+                "original present" => backend.fail_replace.set(true),
+                _ => backend.delay_verification.set(true),
+            }
+            let read_clock = Cell::new(0);
+            let result = super::arm(&backend, |_| Ok(replacement.clone()), || {
+                let sample = read_clock.get(); read_clock.set(sample + 1);
+                match sample { 0 | 1 => earlier, 2 => observed, _ => regressed }
+            });
+            assert!(result.unwrap_err().uncertainty());
+            // Clock regression cannot prove restoration, but the future tail
+            // remains registered and wake priority stays fail-closed.
+            if scenario == "original present" {
+                // A failed update did not re-register the original. It remains
+                // untouched; uncertainty blocks automatic shutdown.
+                assert_eq!(backend.read().unwrap().unwrap().plan, original);
+                assert_eq!(backend.operations.borrow().iter().filter(|op| **op == "create").count(), 1);
+            } else {
+                assert_eq!(backend.read().unwrap().unwrap().plan, Plan::Recurring(vec![next]));
+                assert!(!backend.read().unwrap().unwrap().plan.dates().contains(&due));
             }
         }
     }

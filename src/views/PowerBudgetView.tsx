@@ -200,7 +200,7 @@ function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => 
     setBusy(null);
     setMessage('');
     setFailure('');
-  }, [action]);
+  }, [action, pending?.generation]);
   useEffect(() => {
     if (!message) return;
     const timeout = window.setTimeout(() => setMessage(''), 5000);
@@ -208,14 +208,14 @@ function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => 
   }, [message]);
 
   const respond = async (choice: 'cancel' | 'snooze') => {
-    if (!pending || busy || message) return;
+    if (!pending?.generation || busy || message) return;
     const request = ++activeRequest.current;
     setBusy(choice);
     setFailure('');
     try {
       const result = choice === 'cancel'
-        ? await window.wattpulse?.cancelPowerCountdown?.()
-        : await window.wattpulse?.snoozePowerCountdown?.(DEFAULT_SNOOZE_MIN);
+        ? await window.wattpulse?.cancelPowerCountdown?.(pending.generation)
+        : await window.wattpulse?.snoozePowerCountdown?.(pending.generation, DEFAULT_SNOOZE_MIN);
       if (request !== activeRequest.current) return;
       if (!result?.ok) {
         setFailure('Lệnh chưa được xác nhận. Hãy thao tác chuột hoặc bàn phím ngay.');
@@ -256,9 +256,9 @@ function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => 
       </div>
       {pending ? (
         <div className={buttonRow}>
-          <Button className="min-h-10!" variant="primary" disabled={!pending.canCancel || !!busy || !!message}
+          <Button className="min-h-10!" variant="primary" disabled={!pending.generation || !pending.canCancel || !!busy || !!message}
             loading={busy === 'cancel'} onClick={() => respond('cancel')}>Hủy</Button>
-          <Button className="min-h-10!" vars={idleVars} disabled={!pending.canSnooze || !!busy || !!message}
+          <Button className="min-h-10!" vars={idleVars} disabled={!pending.generation || !pending.canSnooze || !!busy || !!message}
             loading={busy === 'snooze'} onClick={() => respond('snooze')}>Hoãn 15 phút</Button>
         </div>
       ) : <Button variant="ghost" leadingIcon="sliders" onClick={onInspect}>Xem quy tắc</Button>}
