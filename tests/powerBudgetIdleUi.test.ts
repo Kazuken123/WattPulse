@@ -162,6 +162,8 @@ describe('PowerBudgetView idle section', () => {
     expect(html).toContain('Mặc định · 15 phút');
     expect(html).toContain('Đang chờ dữ liệu…');
     expect(html).toContain('bộ đếm sẽ bắt đầu lại từ đầu');
+    expect(html).toContain('Chưa bật giữ sáng khi xem video hoặc nghe nhạc');
+    expect(html).toContain('Bảo vệ khỏi giảm tải không đồng nghĩa với giữ sáng.');
     const switches = html.match(/<button[^>]*role="switch"[^>]*>[\s\S]*?<\/button>/g) ?? [];
     const computeSwitch = switches.find(button => button.includes('Giữ máy thức khi xử lý cục bộ'));
     expect(computeSwitch).toContain('aria-checked="false"');

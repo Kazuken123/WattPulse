@@ -138,6 +138,32 @@ function sampleTick(ts: number): RawSensorTick {
   };
 }
 
+describe('EnergyStore media setting compatibility', () => {
+  it('normalizes only media consent without resetting unrelated malformed idle lists or user preferences', () => {
+    const root = makeTempDir();
+    fs.writeFileSync(path.join(root, 'settings.json'), JSON.stringify({
+      fixedRateVnd: 7123, hudWidth: 515,
+      powerAutomation: { activeMode: 'eco', protectedAppKeys: ['opera'], idlePolicy: {
+        enabled: false, useCustomPolicy: true, schedules: [null], appOverrides: [null],
+        keepAwakeApps: [{ appKey: 'opera', allowVideo: true }],
+      } },
+    }));
+    const settings = new EnergyStore(root).getSettings();
+    expect(settings.fixedRateVnd).toBe(7123);
+    expect(settings.hudWidth).toBe(515);
+    expect(settings.powerAutomation.activeMode).toBe('eco');
+    expect(settings.powerAutomation.protectedAppKeys).toEqual(['opera']);
+    const policy = settings.powerAutomation.idlePolicy!;
+    expect(policy.enabled).toBe(false);
+    expect(policy.useCustomPolicy).toBe(true);
+    expect(policy.schedules).toEqual([null]);
+    expect(policy.appOverrides).toEqual([null]);
+    expect(policy.keepAwakeApps[0]).toMatchObject({
+      appKey: 'opera', enabled: false, allowAudio: false, allowVideo: true, allowPresentation: false,
+    });
+  });
+});
+
 describe('EnergyStore PSU wall power, calibration, app attribution, and persistence', () => {
   it('computes AC wall power with PSU efficiency loss while excluding direct AC monitors from PSU loss', () => {
     const dir = makeTempDir();

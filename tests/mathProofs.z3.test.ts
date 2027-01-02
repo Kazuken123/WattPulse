@@ -754,6 +754,103 @@ describe('Z3 SMT Formal Math Proofs — Universal Invariants', () => {
     );
   });
 
+  it('PROVES Idle Theorem 5: foreground game display hysteresis & PID lifetime invariants', async () => {
+    const manualOff = Z3.Bool.const('gmManualOff');
+    const displayOffConfirmed = Z3.Bool.const('gmDisplayOffConfirmed');
+    const monitorOffEnabled = Z3.Bool.const('gmMonitorOffEnabled');
+    const explicitFgOverride = Z3.Bool.const('gmExplicitFgOverride');
+    const hasActive = Z3.Bool.const('gmHasActive');
+    const sameKey = Z3.Bool.const('gmSameKey');
+    const samePid = Z3.Bool.const('gmSamePid');
+    const sameCt = Z3.Bool.const('gmSameCt');
+    const ctKnown = Z3.Bool.const('gmCtKnown');
+    const cpuKnown = Z3.Bool.const('gmCpuKnown');
+    const gpuKnown = Z3.Bool.const('gmGpuKnown');
+    const elapsedMs = Z3.Int.const('gmElapsedMs');
+    const cpuPct = Z3.Real.const('gmCpuPct');
+    const gpuPct = Z3.Real.const('gmGpuPct');
+
+    const entryPct = Z3.Real.val(3.0);
+    const sustainPct = Z3.Real.val(1.5);
+    const hundred = Z3.Real.val(100.0);
+    const zero = Z3.Int.val(0);
+    const graceMs = Z3.Int.val(12_000);
+
+    const eligible = Z3.And(
+      Z3.Not(manualOff),
+      Z3.Not(displayOffConfirmed),
+      monitorOffEnabled,
+      Z3.Not(explicitFgOverride),
+      ctKnown
+    );
+    const recent = Z3.And(
+      eligible,
+      hasActive,
+      sameKey,
+      samePid,
+      sameCt,
+      elapsedMs.ge(zero),
+      elapsedMs.lt(graceMs)
+    );
+    const threshold = Z3.If(recent, sustainPct, entryPct);
+    const renews = Z3.And(
+      eligible,
+      cpuKnown,
+      gpuKnown,
+      cpuPct.ge(threshold),
+      cpuPct.le(hundred),
+      gpuPct.ge(threshold),
+      gpuPct.le(hundred)
+    );
+    const blockerActive = Z3.Or(renews, recent);
+
+    // (a) Cold start with either signal below 3.0% never enters protection
+    await proveTheorem(
+      [Z3.Not(recent), Z3.Or(cpuPct.lt(entryPct), gpuPct.lt(entryPct))],
+      Z3.Not(blockerActive)
+    );
+
+    // (b) Unknown CPU, GPU, or PID creation lifetime never enters or renews
+    await proveTheorem(
+      [Z3.Or(Z3.Not(cpuKnown), Z3.Not(gpuKnown), Z3.Not(ctKnown))],
+      Z3.Not(renews)
+    );
+
+    // (c) Unknown creation lifetime, PID/creation mismatch, or expired/negative grace never matches recent
+    await proveTheorem(
+      [
+        Z3.Or(
+          Z3.Not(ctKnown),
+          Z3.Not(samePid),
+          Z3.Not(sameCt),
+          elapsedMs.lt(zero),
+          elapsedMs.ge(graceMs)
+        ),
+      ],
+      Z3.Not(recent)
+    );
+
+    // (d) Manual off or explicit foreground override always suppresses game display protection
+    await proveTheorem(
+      [Z3.Or(manualOff, explicitFgOverride)],
+      Z3.Not(blockerActive)
+    );
+
+    // (e) Warm hysteresis invariant: when recent holds, signals in [1.5, 3.0) renew protection
+    await proveTheorem(
+      [
+        recent,
+        cpuKnown,
+        gpuKnown,
+        cpuPct.ge(sustainPct),
+        cpuPct.lt(entryPct),
+        gpuPct.ge(sustainPct),
+        gpuPct.lt(entryPct),
+      ],
+      Z3.And(renews, blockerActive)
+    );
+  });
+
   it('PROVES App-to-Wall reconciliation energy & cost conservation for all non-negative inputs', async () => {
     const wallRaw = Z3.Real.const('recWallRaw');
     const visKwh = Z3.Real.const('recVisKwh');

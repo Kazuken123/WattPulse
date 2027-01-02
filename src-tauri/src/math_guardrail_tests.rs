@@ -1275,3 +1275,124 @@ fn idle_policy_parity_vectors_and_randomized_properties() {
         }
     }
 }
+
+#[test]
+fn game_activity_hysteresis_and_pid_lifetime_properties() {
+    use crate::idle_policy::IdlePolicyEngine;
+    use crate::types::{
+        AppLiveMetric, AppStageOverride, ForegroundProcessActivity, PowerAutomationSettings,
+        RawSensorTick, StageProfileConfig,
+    };
+
+    let mut rng = Rng::new(0x6A3E_D159_2027_0102);
+    let eco = PowerAutomationSettings {
+        active_mode: "eco".into(),
+        ..Default::default()
+    };
+
+    let mk_tick = |ts_ms: i64,
+                   pid: u32,
+                   creation: Option<u64>,
+                   cpu_pct: Option<f64>,
+                   gpu_3d_pct: Option<f64>| {
+        RawSensorTick {
+            ts: ts_ms,
+            idle_sec: (ts_ms as f64) / 1000.0,
+            foreground_app_key: "honkai-star-rail".into(),
+            foreground_process_activity: Some(ForegroundProcessActivity {
+                pid,
+                pid_creation_filetime: creation,
+                cpu_pct,
+                gpu_3d_pct,
+            }),
+            apps: vec![AppLiveMetric {
+                app_key: "honkai-star-rail".into(),
+                name: "Honkai: Star Rail".into(),
+                exe_name: "StarRail.exe".into(),
+                is_foreground: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    };
+
+    // 1. Cold randomized trials: if either signal is missing, out of range, or < 3.0%, never enters.
+    for _ in 0..200u32 {
+        let cpu_ok = (rng.next_u64() % 2) == 0;
+        let gpu_ok = (rng.next_u64() % 2) == 0;
+        let ct_known = (rng.next_u64() % 4) != 0;
+        let cpu = cpu_ok.then_some(((rng.next_u64() % 1100) as f64) / 10.0);
+        let gpu = gpu_ok.then_some(((rng.next_u64() % 1100) as f64) / 10.0);
+        let ct = ct_known.then_some(100_000 + rng.next_u64() % 5);
+        let raw = mk_tick(100_000, 3808, ct, cpu, gpu);
+        let mut engine = IdlePolicyEngine::new();
+        let out = engine.tick_at_local_time(&raw, &eco, raw.ts, 1, 100);
+        let expected = ct.is_some()
+            && cpu.is_some_and(|v| (3.0..=100.0).contains(&v))
+            && gpu.is_some_and(|v| (3.0..=100.0).contains(&v));
+        assert_eq!(out.keep_awake_required, expected);
+    }
+
+    // 2. Grace boundary: 11_999ms stays protected; 12_000ms expires when signals are absent.
+    {
+        let mut engine = IdlePolicyEngine::new();
+        let active = mk_tick(100_000, 3808, Some(500), Some(6.2), Some(5.14));
+        assert!(engine.tick_at_local_time(&active, &eco, active.ts, 1, 100).keep_awake_required);
+        let still_grace = mk_tick(111_999, 3808, Some(500), None, None);
+        assert!(engine.tick_at_local_time(&still_grace, &eco, still_grace.ts, 1, 111).keep_awake_required);
+        let expired = mk_tick(112_000, 3808, Some(500), None, None);
+        assert!(!engine.tick_at_local_time(&expired, &eco, expired.ts, 1, 112).keep_awake_required);
+    }
+
+    // 3. Lifetime mismatch & unknown creation time drop grace even inside 12s.
+    {
+        let mut engine = IdlePolicyEngine::new();
+        let active = mk_tick(100_000, 3808, Some(500), Some(6.2), Some(5.14));
+        assert!(engine.tick_at_local_time(&active, &eco, active.ts, 1, 100).keep_awake_required);
+        let mismatch = mk_tick(102_000, 3808, Some(501), Some(0.1), Some(0.1));
+        assert!(!engine.tick_at_local_time(&mismatch, &eco, mismatch.ts, 1, 102).keep_awake_required);
+
+        let mut engine2 = IdlePolicyEngine::new();
+        assert!(engine2.tick_at_local_time(&active, &eco, active.ts, 1, 100).keep_awake_required);
+        let unknown_ct = mk_tick(102_000, 3808, None, Some(6.2), Some(5.14));
+        assert!(!engine2.tick_at_local_time(&unknown_ct, &eco, unknown_ct.ts, 1, 102).keep_awake_required);
+    }
+
+    // 4. Unrelated background override never suppresses; explicit foreground override always does.
+    {
+        let mut policy = eco.clone();
+        policy.idle_policy.app_overrides.push(AppStageOverride {
+            app_key: "discord".into(),
+            enabled: true,
+            profile: StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut raw = mk_tick(420_000, 3808, Some(500), Some(6.2), Some(5.14));
+        raw.apps.push(AppLiveMetric {
+            app_key: "discord".into(),
+            name: "Discord".into(),
+            exe_name: "Discord.exe".into(),
+            is_foreground: false,
+            ..Default::default()
+        });
+        let mut engine = IdlePolicyEngine::new();
+        assert!(engine.tick_at_local_time(&raw, &policy, raw.ts, 1, 420).keep_awake_required);
+
+        policy.idle_policy.app_overrides.push(AppStageOverride {
+            app_key: "honkai-star-rail".into(),
+            enabled: true,
+            profile: StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut engine_fg = IdlePolicyEngine::new();
+        assert!(!engine_fg.tick_at_local_time(&raw, &policy, raw.ts, 1, 420).keep_awake_required);
+    }
+}

@@ -17,6 +17,123 @@ use crate::app_catalog::{canonicalize_app_identity, CanonicalAppIdentity};
 use crate::idle_policy::{AUDIO_PEAK_THRESHOLD, DISPLAY_OFF_CONFIRMATION_UNAVAILABLE};
 use crate::types::{AppLiveMetric, AppMediaActivitySample, SleepToShutdownCapability};
 
+/// Result of reconciling the display-only native request, not a claim that the
+/// physical display is on. Unknown means a native release/lock could not be verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayRequestOutcome {
+    pub active: Option<bool>,
+    pub retry: bool,
+    pub failure: Option<(&'static str, Option<i32>)>,
+}
+
+impl DisplayRequestOutcome {
+    pub fn confirmed(active: bool) -> Self {
+        Self { active: Some(active), retry: false, failure: None }
+    }
+
+    pub fn unsupported(required: bool) -> Self {
+        if required {
+            Self { active: Some(false), retry: false, failure: Some(("unsupported", None)) }
+        } else {
+            Self::confirmed(false)
+        }
+    }
+}
+
+// Keep the OS operations behind a testable, display-only handle lifecycle. A
+// request count is incremented at most once per live handle and never on error.
+#[cfg(any(windows, test))]
+trait DisplayRequestBackend<H: Copy> {
+    fn create(&mut self) -> Result<H, i32>;
+    fn set(&mut self, handle: H) -> Result<(), i32>;
+    fn clear(&mut self, handle: H) -> Result<(), i32>;
+    fn close(&mut self, handle: H) -> Result<(), i32>;
+}
+
+#[cfg(any(windows, test))]
+struct DisplayRequestLifecycle<H: Copy> {
+    handle: Option<H>,
+    is_set: bool,
+    release_uncertain: bool,
+    close_pending: bool,
+}
+
+#[cfg(any(windows, test))]
+impl<H: Copy> DisplayRequestLifecycle<H> {
+    fn new() -> Self {
+        Self { handle: None, is_set: false, release_uncertain: false, close_pending: false }
+    }
+
+    fn sync(&mut self, required: bool, backend: &mut impl DisplayRequestBackend<H>) -> DisplayRequestOutcome {
+        if !required || self.release_uncertain || self.close_pending {
+            let released = self.release(backend);
+            if !required || released.retry {
+                return released;
+            }
+            // A previous release or close failed. Reacquire on a later bounded
+            // retry; never reuse a handle pending cleanup.
+            return DisplayRequestOutcome { retry: true, ..released };
+        }
+        if self.is_set {
+            return DisplayRequestOutcome::confirmed(true);
+        }
+        let handle = match self.handle {
+            Some(handle) => handle,
+            None => match backend.create() {
+                Ok(handle) => { self.handle = Some(handle); handle }
+                Err(code) => return DisplayRequestOutcome {
+                    active: Some(false), retry: true, failure: Some(("create", Some(code))),
+                },
+            },
+        };
+        match backend.set(handle) {
+            Ok(()) => {
+                self.is_set = true;
+                DisplayRequestOutcome::confirmed(true)
+            }
+            Err(code) => DisplayRequestOutcome {
+                active: Some(false), retry: true, failure: Some(("set", Some(code))),
+            },
+        }
+    }
+
+    fn release(&mut self, backend: &mut impl DisplayRequestBackend<H>) -> DisplayRequestOutcome {
+        let Some(handle) = self.handle else {
+            return DisplayRequestOutcome::confirmed(false);
+        };
+        let mut failure = None;
+        if self.is_set {
+            match backend.clear(handle) {
+                Ok(()) => { self.is_set = false; self.release_uncertain = false; }
+                Err(code) => {
+                    failure = Some(("clear", Some(code)));
+                    self.release_uncertain = true;
+                }
+            }
+        }
+        // PowerCreateRequest documents CloseHandle as cleanup for the request
+        // object. This also bounds failed-set resources and is a fallback if
+        // clearing a live request fails. Never forget a failed close.
+        match backend.close(handle) {
+            Ok(()) => {
+                self.handle = None;
+                self.is_set = false;
+                self.release_uncertain = false;
+                self.close_pending = false;
+                DisplayRequestOutcome { active: Some(false), retry: false, failure }
+            }
+            Err(code) => {
+                self.close_pending = true;
+                DisplayRequestOutcome {
+                    active: if self.release_uncertain { None } else { Some(false) },
+                    retry: true,
+                    failure: Some(("close", Some(code))),
+                }
+            },
+        }
+    }
+}
+
 pub const AUDIO_DEBOUNCE_MS: i64 = 4_500;
 const AUDIO_HISTORY_PRUNE_MS: i64 = 60_000;
 
@@ -389,12 +506,38 @@ mod imp {
         }
     }
 
-    struct DisplayKeepAwakeRequest {
-        _reason_utf16: Box<[u16]>,
-        handle: Option<HANDLE>,
-        is_set: bool,
+    struct NativeDisplayRequestBackend {
+        reason_utf16: Box<[u16]>,
     }
 
+    impl DisplayRequestBackend<HANDLE> for NativeDisplayRequestBackend {
+        fn create(&mut self) -> Result<HANDLE, i32> {
+            let ctx = REASON_CONTEXT {
+                Version: POWER_REQUEST_CONTEXT_VERSION,
+                Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                Reason: REASON_CONTEXT_0 {
+                    SimpleReasonString: PWSTR(self.reason_utf16.as_ptr() as *mut u16),
+                },
+            };
+            unsafe { PowerCreateRequest(&ctx).map_err(|e| e.code().0) }
+        }
+        fn set(&mut self, handle: HANDLE) -> Result<(), i32> {
+            unsafe { PowerSetRequest(handle, PowerRequestDisplayRequired).map_err(|e| e.code().0) }
+        }
+        fn clear(&mut self, handle: HANDLE) -> Result<(), i32> {
+            unsafe { PowerClearRequest(handle, PowerRequestDisplayRequired).map_err(|e| e.code().0) }
+        }
+        fn close(&mut self, handle: HANDLE) -> Result<(), i32> {
+            unsafe { CloseHandle(handle).map_err(|e| e.code().0) }
+        }
+    }
+
+    struct DisplayKeepAwakeRequest {
+        lifecycle: DisplayRequestLifecycle<HANDLE>,
+        backend: NativeDisplayRequestBackend,
+    }
+
+    // The private request handle is exclusively accessed under the mutex.
     unsafe impl Send for DisplayKeepAwakeRequest {}
 
     impl DisplayKeepAwakeRequest {
@@ -405,68 +548,34 @@ mod imp {
                     .chain(std::iter::once(0))
                     .collect();
             Self {
-                _reason_utf16: wide.into_boxed_slice(),
-                handle: None,
-                is_set: false,
+                lifecycle: DisplayRequestLifecycle::new(),
+                backend: NativeDisplayRequestBackend { reason_utf16: wide.into_boxed_slice() },
             }
         }
 
-        fn set(&mut self, required: bool) {
-            if required == self.is_set {
-                return;
-            }
-            unsafe {
-                if required {
-                    if self.handle.is_none() {
-                        let ctx = REASON_CONTEXT {
-                            Version: POWER_REQUEST_CONTEXT_VERSION,
-                            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
-                            Reason: REASON_CONTEXT_0 {
-                                SimpleReasonString: PWSTR(self._reason_utf16.as_ptr() as *mut u16),
-                            },
-                        };
-                        if let Ok(h) = PowerCreateRequest(&ctx) {
-                            self.handle = Some(h);
-                        }
-                    }
-                    if let Some(h) = self.handle {
-                        if PowerSetRequest(h, PowerRequestDisplayRequired).is_ok() {
-                            self.is_set = true;
-                        }
-                    }
-                } else {
-                    if let Some(h) = self.handle {
-                        let _ = PowerClearRequest(h, PowerRequestDisplayRequired);
-                    }
-                    self.is_set = false;
-                }
-            }
+        fn set(&mut self, required: bool) -> DisplayRequestOutcome {
+            self.lifecycle.sync(required, &mut self.backend)
         }
     }
 
     impl Drop for DisplayKeepAwakeRequest {
         fn drop(&mut self) {
-            unsafe {
-                if let Some(h) = self.handle.take() {
-                    if self.is_set {
-                        let _ = PowerClearRequest(h, PowerRequestDisplayRequired);
-                        self.is_set = false;
-                    }
-                    let _ = CloseHandle(h);
-                }
-            }
+            let _ = self.set(false);
         }
     }
 
     static KEEP_AWAKE_REQUEST: OnceLock<Mutex<DisplayKeepAwakeRequest>> = OnceLock::new();
 
-    pub fn set_display_keep_awake_request(required: bool) {
+    pub fn set_display_keep_awake_request(required: bool) -> DisplayRequestOutcome {
         if !required && KEEP_AWAKE_REQUEST.get().is_none() {
-            return;
+            return DisplayRequestOutcome::confirmed(false);
         }
         let lock = KEEP_AWAKE_REQUEST.get_or_init(|| Mutex::new(DisplayKeepAwakeRequest::new()));
-        if let Ok(mut guard) = lock.lock() {
-            guard.set(required);
+        match lock.lock() {
+            Ok(mut guard) => guard.set(required),
+            Err(_) => DisplayRequestOutcome {
+                active: None, retry: true, failure: Some(("lock", None)),
+            },
         }
     }
 
@@ -1006,7 +1115,9 @@ mod imp {
         }
     }
 
-    pub fn set_display_keep_awake_request(_required: bool) {}
+    pub fn set_display_keep_awake_request(required: bool) -> DisplayRequestOutcome {
+        DisplayRequestOutcome::unsupported(required)
+    }
 
     #[derive(Default)]
     pub struct MediaActivityMonitor;
@@ -1038,6 +1149,182 @@ pub use imp::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct FakeDisplayBackend {
+        calls: Vec<&'static str>,
+        fail_create: bool,
+        fail_set: bool,
+        fail_clear: bool,
+        fail_close: bool,
+        handle_open: bool,
+        count: u8,
+    }
+
+    impl DisplayRequestBackend<u8> for FakeDisplayBackend {
+        fn create(&mut self) -> Result<u8, i32> {
+            self.calls.push("create");
+            if self.fail_create { return Err(1); }
+            assert!(!self.handle_open, "never leak or duplicate a handle");
+            self.handle_open = true;
+            Ok(1)
+        }
+        fn set(&mut self, _handle: u8) -> Result<(), i32> {
+            self.calls.push("set");
+            assert!(self.handle_open);
+            assert_eq!(self.count, 0, "never increment an existing request");
+            if self.fail_set { return Err(2); }
+            self.count = 1;
+            Ok(())
+        }
+        fn clear(&mut self, _handle: u8) -> Result<(), i32> {
+            self.calls.push("clear");
+            assert!(self.handle_open);
+            assert_eq!(self.count, 1, "never clear an unset request");
+            if self.fail_clear { return Err(3); }
+            self.count = 0;
+            Ok(())
+        }
+        fn close(&mut self, _handle: u8) -> Result<(), i32> {
+            self.calls.push("close");
+            assert!(self.handle_open);
+            if self.fail_close { return Err(4); }
+            self.handle_open = false;
+            self.count = 0;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn display_request_create_and_set_failures_are_retryable_without_duplicates() {
+        let mut request = DisplayRequestLifecycle::new();
+        let mut backend = FakeDisplayBackend { fail_create: true, ..Default::default() };
+        let failed = request.sync(true, &mut backend);
+        assert_eq!(failed.active, Some(false));
+        assert!(failed.retry);
+        assert_eq!(failed.failure, Some(("create", Some(1))));
+        backend.fail_create = false;
+        backend.fail_set = true;
+        let failed = request.sync(true, &mut backend);
+        assert_eq!(failed.active, Some(false));
+        assert!(failed.retry);
+        assert_eq!(failed.failure, Some(("set", Some(2))));
+        backend.fail_set = false;
+        assert_eq!(request.sync(true, &mut backend), DisplayRequestOutcome::confirmed(true));
+        assert_eq!(request.sync(true, &mut backend), DisplayRequestOutcome::confirmed(true));
+        assert_eq!(backend.calls, ["create", "create", "set", "set"]);
+        assert_eq!(request.sync(false, &mut backend), DisplayRequestOutcome::confirmed(false));
+        assert_eq!(request.sync(false, &mut backend), DisplayRequestOutcome::confirmed(false));
+        assert_eq!(backend.calls, ["create", "create", "set", "set", "clear", "close"]);
+        assert!(!backend.handle_open);
+    }
+
+    #[test]
+    fn display_request_clear_failure_uses_close_and_reports_warning() {
+        let mut request = DisplayRequestLifecycle::new();
+        let mut backend = FakeDisplayBackend::default();
+        request.sync(true, &mut backend);
+        backend.fail_clear = true;
+        let outcome = request.sync(false, &mut backend);
+        assert_eq!(outcome.active, Some(false));
+        assert!(!outcome.retry);
+        assert_eq!(outcome.failure, Some(("clear", Some(3))));
+        assert!(!backend.handle_open);
+        backend.fail_clear = false;
+        assert_eq!(request.sync(true, &mut backend), DisplayRequestOutcome::confirmed(true));
+        assert_eq!(backend.calls, ["create", "set", "clear", "close", "create", "set"]);
+    }
+
+    #[test]
+    fn display_request_failed_clear_and_close_never_reacquire_uncertain_handle() {
+        let mut request = DisplayRequestLifecycle::new();
+        let mut backend = FakeDisplayBackend::default();
+        request.sync(true, &mut backend);
+        backend.fail_clear = true;
+        backend.fail_close = true;
+        let outcome = request.sync(false, &mut backend);
+        assert_eq!(outcome.active, None);
+        assert!(outcome.retry);
+        let retry = request.sync(true, &mut backend);
+        assert_eq!(retry.active, None);
+        assert!(retry.retry);
+        assert_eq!(backend.calls, ["create", "set", "clear", "close", "clear", "close"]);
+        backend.fail_clear = false;
+        backend.fail_close = false;
+        let cleanup = request.sync(true, &mut backend);
+        assert_eq!(cleanup.active, Some(false));
+        assert!(cleanup.retry);
+        assert!(!backend.handle_open);
+        assert_eq!(request.sync(true, &mut backend), DisplayRequestOutcome::confirmed(true));
+        assert_eq!(backend.calls, ["create", "set", "clear", "close", "clear", "close", "clear", "close", "create", "set"]);
+    }
+
+    #[test]
+    fn display_request_failed_set_cleanup_and_failed_close_retry_without_clear() {
+        let mut request = DisplayRequestLifecycle::new();
+        let mut backend = FakeDisplayBackend { fail_set: true, fail_close: true, ..Default::default() };
+        request.sync(true, &mut backend);
+        let outcome = request.sync(false, &mut backend);
+        assert_eq!(outcome.active, Some(false));
+        assert!(outcome.retry);
+        backend.fail_close = false;
+        assert_eq!(request.sync(false, &mut backend), DisplayRequestOutcome::confirmed(false));
+        assert_eq!(backend.calls, ["create", "set", "close", "close"]);
+        assert!(!backend.handle_open);
+    }
+
+    #[test]
+    fn display_request_true_intent_after_successful_clear_and_failed_close_recreates() {
+        let mut request = DisplayRequestLifecycle::new();
+        let mut backend = FakeDisplayBackend::default();
+        request.sync(true, &mut backend);
+        backend.fail_close = true;
+        assert!(request.sync(false, &mut backend).retry);
+        let blocked = request.sync(true, &mut backend);
+        assert_eq!(blocked.active, Some(false));
+        assert!(blocked.retry);
+        assert_eq!(backend.calls, ["create", "set", "clear", "close", "close"]);
+        backend.fail_close = false;
+        let cleaned = request.sync(true, &mut backend);
+        assert_eq!(cleaned.active, Some(false));
+        assert!(cleaned.retry);
+        assert!(!backend.handle_open);
+        assert_eq!(request.sync(true, &mut backend), DisplayRequestOutcome::confirmed(true));
+        assert_eq!(backend.calls, ["create", "set", "clear", "close", "close", "close", "create", "set"]);
+    }
+
+    #[test]
+    fn display_request_true_intent_after_failed_set_and_failed_close_recreates() {
+        let mut request = DisplayRequestLifecycle::new();
+        let mut backend = FakeDisplayBackend { fail_set: true, fail_close: true, ..Default::default() };
+        assert!(request.sync(true, &mut backend).retry);
+        assert!(request.sync(false, &mut backend).retry);
+        backend.fail_set = false;
+        let blocked = request.sync(true, &mut backend);
+        assert_eq!(blocked.active, Some(false));
+        assert!(blocked.retry);
+        assert_eq!(backend.calls, ["create", "set", "close", "close"]);
+        backend.fail_close = false;
+        assert!(request.sync(true, &mut backend).retry);
+        assert!(!backend.handle_open);
+        assert_eq!(request.sync(true, &mut backend), DisplayRequestOutcome::confirmed(true));
+        assert_eq!(backend.calls, ["create", "set", "close", "close", "close", "create", "set"]);
+    }
+
+    #[test]
+    fn display_request_successful_clear_is_not_repeated_on_failed_close() {
+        let mut request = DisplayRequestLifecycle::new();
+        let mut backend = FakeDisplayBackend::default();
+        request.sync(true, &mut backend);
+        backend.fail_close = true;
+        let outcome = request.sync(false, &mut backend);
+        assert_eq!(outcome.active, Some(false));
+        assert!(outcome.retry);
+        backend.fail_close = false;
+        assert_eq!(request.sync(false, &mut backend), DisplayRequestOutcome::confirmed(false));
+        assert_eq!(backend.calls, ["create", "set", "clear", "close", "close"]);
+    }
+
 
     #[test]
     fn classify_power_capabilities_never_claims_s3_wake_without_implemented_scheduler() {

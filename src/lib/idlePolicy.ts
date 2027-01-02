@@ -706,8 +706,36 @@ function normalizeStageProfile(
   };
 }
 
+type PersistedIdlePolicy = Omit<Partial<IdleAutomationPolicy>, 'keepAwakeApps'> & {
+  keepAwakeApps?: Partial<KeepAwakeAppRule>[] | null;
+};
+
+// Match the native settings-load contract: malformed media rules are not
+// evidence of consent. Missing or explicit null/empty stays unconfigured.
+function isPersistedMediaRule(rule: unknown): rule is KeepAwakeAppRule {
+  if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return false;
+  const candidate = rule as Record<string, unknown>;
+  return typeof candidate.appKey === 'string' && candidate.appKey.trim().length > 0 &&
+    ['name', 'exeHint'].every(key => !(key in candidate) || typeof candidate[key] === 'string') &&
+    ['enabled', 'allowAudio', 'allowVideo', 'allowPresentation'].every(key =>
+      !(key in candidate) || typeof candidate[key] === 'boolean');
+}
+
+export function normalizeKeepAwakeApps(value: unknown): KeepAwakeAppRule[] {
+  if (!Array.isArray(value) || !value.every(isPersistedMediaRule)) return [];
+  return value.map(r => ({
+    appKey: r.appKey,
+    name: r.name ?? r.appKey,
+    exeHint: r.exeHint ?? '',
+    enabled: r.enabled === true,
+    allowAudio: r.allowAudio === true,
+    allowVideo: r.allowVideo === true,
+    allowPresentation: r.allowPresentation === true,
+  }));
+}
+
 export function normalizeIdlePolicy(
-  raw?: Partial<IdleAutomationPolicy> | null,
+  raw?: PersistedIdlePolicy | null,
   legacy?: Partial<PowerAutomationSettings>
 ): IdleAutomationPolicy {
   const legacyDefaultMon =
@@ -722,17 +750,7 @@ export function normalizeIdlePolicy(
     shutdownEnabled: false,
   };
 
-  const keepAwakeApps: KeepAwakeAppRule[] = Array.isArray(raw?.keepAwakeApps)
-    ? raw!.keepAwakeApps.map((r) => ({
-        appKey: r.appKey ?? '',
-        name: r.name ?? r.appKey ?? '',
-        exeHint: r.exeHint ?? '',
-        enabled: r.enabled ?? true,
-        allowAudio: r.allowAudio ?? true,
-        allowVideo: r.allowVideo ?? true,
-        allowPresentation: r.allowPresentation ?? true,
-      }))
-    : [];
+  const keepAwakeApps = normalizeKeepAwakeApps(raw?.keepAwakeApps);
 
   const schedules: KeepAwakeSchedule[] = Array.isArray(raw?.schedules)
     ? raw!.schedules.map((s) => ({
