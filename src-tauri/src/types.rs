@@ -982,6 +982,8 @@ pub struct ThermalHistory {
 #[serde(rename_all = "camelCase", default)]
 pub struct RawSensorTick {
     #[serde(skip)]
+    pub foreground_process_activity: Option<ForegroundProcessActivity>,
+    #[serde(skip)]
     pub thermal_ids: ThermalIds,
     pub ts: i64,
     pub cpu_watts: f64,
@@ -1027,6 +1029,14 @@ pub struct RawSensorTick {
     pub sleep_to_shutdown_capability: Option<SleepToShutdownCapability>,
     pub components: Vec<HardwareComponent>,
     pub apps: Vec<AppLiveMetric>,
+}
+
+/// Internal Windows readings for the visible, non-minimized foreground process.
+#[derive(Debug, Clone, Copy)]
+pub struct ForegroundProcessActivity {
+    pub pid: u32,
+    pub cpu_pct: Option<f64>,
+    pub gpu_3d_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

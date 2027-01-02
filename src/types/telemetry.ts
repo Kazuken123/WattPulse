@@ -147,6 +147,7 @@ export type IdleBlockerKind =
   | 'schedule'
   | 'media_audio'
   | 'media_video'
+  | 'game_activity'
   | 'presentation'
   | 'render_workload'
   | 'ai_workload'

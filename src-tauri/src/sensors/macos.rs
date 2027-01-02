@@ -647,6 +647,7 @@ impl TelemetryCollector {
             idle_sec: 0.0,
             user_active: true,
             foreground_app_key: fg_app_key,
+            foreground_process_activity: None,
             foreground_title: front_name,
             is_fullscreen_app: false,
             active_power_plan: ctl_get_active_power_plan(),
