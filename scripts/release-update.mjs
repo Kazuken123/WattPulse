@@ -16,6 +16,17 @@ const targets = {
   'linux-x86_64-appimage': linux,
 };
 
+function validateContext() {
+  const signed = process.env.SIGNED_UPDATER;
+  if (signed !== 'true' && signed !== 'false') {
+    throw new Error('Invalid signed updater release mode.');
+  }
+  if (signed === 'true' && (process.env.EVENT_NAME !== 'workflow_dispatch'
+      || process.env.REF !== 'refs/heads/main')) {
+    throw new Error('Signed updater release requires an explicit main-branch workflow dispatch.');
+  }
+}
+
 function validateVersion(expected) {
   const cargo = readFileSync('src-tauri/Cargo.toml', 'utf8').match(/^version = "([^"]+)"/m)?.[1];
   const lock = readFileSync('src-tauri/Cargo.lock', 'utf8').match(/^name = "wattpulse"\r?\nversion = "([^"]+)"/m)?.[1];
@@ -102,6 +113,9 @@ function writeManifest(directory) {
 
 const [command, argument] = process.argv.slice(2);
 switch (command) {
+  case 'validate-context':
+    validateContext();
+    break;
   case 'validate':
     validateVersion(argument);
     break;
