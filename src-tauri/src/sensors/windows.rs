@@ -105,6 +105,23 @@ pub struct XInputSnapshot {
     pub thumb_ry: i16,
 }
 
+pub fn read_xinput(index: u32) -> Option<XInputSnapshot> {
+    let mut state = XINPUT_STATE::default();
+    if unsafe { XInputGetState(index, &mut state) } != 0 {
+        return None;
+    }
+    let pad = state.Gamepad;
+    Some(XInputSnapshot {
+        buttons: pad.wButtons.0,
+        left_trigger: pad.bLeftTrigger,
+        right_trigger: pad.bRightTrigger,
+        thumb_lx: pad.sThumbLX,
+        thumb_ly: pad.sThumbLY,
+        thumb_rx: pad.sThumbRX,
+        thumb_ry: pad.sThumbRY,
+    })
+}
+
 /// Evaluates whether a controller state change represents real human input vs resting stick/trigger jitter.
 /// Returns `false` on first sighting (`prev == None`) so connecting/polling a resting gamepad never fakes activity.
 pub fn is_meaningful_xinput_change(prev: Option<&XInputSnapshot>, cur: &XInputSnapshot) -> bool {
@@ -426,6 +443,7 @@ struct SystemProcessInformation {
 #[derive(Debug, Clone)]
 struct SysProcEntry {
     pid: u32,
+    session_id: u32,
     ppid: u32,
     image_name: String,
     creation_filetime: Option<u64>,
@@ -438,9 +456,53 @@ type NtQuerySystemInfoFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut
 const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
 
+pub fn no_processes_in_other_interactive_sessions(current: u32) -> bool {
+    query_system_processes().is_some_and(|processes| {
+        processes.values().all(|process| process.session_id == 0 || process.session_id == current)
+    })
+}
+
+fn enumerate_process_ids() -> Option<Vec<u32>> {
+    let mut pids = vec![0u32; 2048];
+    let mut returned = 0;
+    unsafe {
+        EnumProcesses(
+            pids.as_mut_ptr(), (pids.len() * size_of::<u32>()) as u32, &mut returned,
+        ).ok()?;
+    }
+    pids.truncate(returned as usize / size_of::<u32>());
+    Some(pids)
+}
+
+fn process_inventory(
+    snapshot: impl FnOnce() -> Option<HashMap<u32, SysProcEntry>>,
+    fallback: impl FnOnce() -> Option<Vec<u32>>,
+) -> (HashMap<u32, SysProcEntry>, Vec<u32>, bool) {
+    match snapshot() {
+        Some(processes) => {
+            let pids = processes.keys().copied().collect();
+            (processes, pids, true)
+        }
+        // Preserve display telemetry, but the PID-only fallback cannot account for
+        // protected processes for which the caller cannot open process handles.
+        None => (HashMap::new(), fallback().unwrap_or_default(), false),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_process_sources_never_supply_shutdown_evidence() {
+    let (processes, pids, confirmed) = process_inventory(|| None, || None);
+    assert!(processes.is_empty() && pids.is_empty());
+    assert!(!confirmed);
+    let (_, pids, confirmed) = process_inventory(|| None, || Some(vec![42]));
+    assert_eq!(pids, [42]);
+    assert!(!confirmed);
+}
+
 /// Queries all running Windows processes (including protected OS processes such as
 /// `dwm.exe`, `MsMpEng.exe`, and `System`) unelevated in a single `ntdll` syscall.
-fn query_system_processes() -> HashMap<u32, SysProcEntry> {
+fn query_system_processes() -> Option<HashMap<u32, SysProcEntry>> {
     let mut out = HashMap::new();
     let nt_fn: Option<NtQuerySystemInfoFn> = unsafe {
         let ntdll = to_wide("ntdll.dll");
@@ -454,9 +516,7 @@ fn query_system_processes() -> HashMap<u32, SysProcEntry> {
                 Some(std::mem::transmute::<_, NtQuerySystemInfoFn>(p))
             })
     };
-    let Some(nt_query_sys) = nt_fn else {
-        return out;
-    };
+    let nt_query_sys = nt_fn?;
 
     let mut buf_len: usize = 512 * 1024;
     let mut buf: Vec<u8> = vec![0u8; buf_len];
@@ -487,7 +547,7 @@ fn query_system_processes() -> HashMap<u32, SysProcEntry> {
         }
     }
     if !ok {
-        return out;
+        return None;
     }
 
     let valid_len = if ret_len > 0 {
@@ -521,6 +581,7 @@ fn query_system_processes() -> HashMap<u32, SysProcEntry> {
                 pid,
                 SysProcEntry {
                     pid,
+                    session_id: entry.session_id,
                     ppid,
                     image_name: name,
                     creation_filetime: u64::try_from(entry.create_time)
@@ -532,16 +593,16 @@ fn query_system_processes() -> HashMap<u32, SysProcEntry> {
             );
         }
         if entry.next_entry_offset == 0 {
-            break;
+            return (!out.is_empty()).then_some(out);
         }
         let next_off = offset.saturating_add(entry.next_entry_offset as usize);
         if next_off <= offset || next_off >= valid_len {
-            break;
+            return None;
         }
         offset = next_off;
     }
 
-    out
+    None
 }
 
 #[repr(C)]
@@ -1220,6 +1281,8 @@ fn estimate_gpu_tdp(name: &str, vram_gb: f64, vendor_id: u32) -> f64 {
 
 #[derive(Default)]
 struct PdhSample {
+    gpu_engines_confirmed: bool,
+    cpu_activity_confirmed: bool,
     rapl_pkg_w: f64,
     rapl_dram_w: f64,
     cpu_util_pct: f64,
@@ -1605,10 +1668,11 @@ impl PdhMonitor {
         None
     }
 
-    fn read_array(counter: isize, include_zero: bool) -> Vec<(String, f64)> {
+    fn read_array(counter: isize, include_zero: bool) -> (Vec<(String, f64)>, bool) {
         let mut out = Vec::new();
+        let mut complete = true;
         if counter == 0 {
-            return out;
+            return (out, false);
         }
         unsafe {
             let mut buf_size = 0u32;
@@ -1621,7 +1685,7 @@ impl PdhMonitor {
                 None,
             );
             if status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
-                return out;
+                return (out, false);
             }
             let mut raw_buf = vec![0u8; buf_size as usize];
             let ptr = raw_buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
@@ -1633,25 +1697,32 @@ impl PdhMonitor {
                 Some(ptr),
             ) != 0
             {
-                return out;
+                return (out, false);
             }
             let slice = std::slice::from_raw_parts(ptr, item_count as usize);
             for item in slice {
-                if item.FmtValue.CStatus != 0 {
+                if !matches!(item.FmtValue.CStatus, 0 | 1) {
+                    complete = false;
                     continue;
                 }
                 let v = item.FmtValue.Anonymous.doubleValue;
-                if !v.is_finite() || (include_zero && v < 0.0) || (!include_zero && v <= 0.01) {
+                if !v.is_finite() || v < 0.0 {
+                    complete = false;
                     continue;
                 }
-                if !item.szName.is_null() {
-                    if let Ok(name) = item.szName.to_string() {
-                        out.push((name, v));
-                    }
+                if !include_zero && v <= 0.01 {
+                    continue;
+                }
+                if item.szName.is_null() {
+                    complete = false;
+                } else if let Ok(name) = item.szName.to_string() {
+                    out.push((name, v));
+                } else {
+                    complete = false;
                 }
             }
         }
-        out
+        (out, complete)
     }
 
     fn sample(
@@ -1681,7 +1752,7 @@ impl PdhMonitor {
         // Parse EMI / RAPL counters (Intel RAPL_Package0_PKG / AMD CPU Package / DRAM)
         let mut pkg_w = 0.0_f64;
         let mut dram_w = 0.0_f64;
-        for (name, mw) in Self::read_array(self.rapl_all, false) {
+        for (name, mw) in Self::read_array(self.rapl_all, false).0 {
             let low = name.to_lowercase();
             let w = if mw > 100.0 { mw / 1000.0 } else { 0.0 }; // milliwatts -> watts
             if low.contains("_pkg") || low.contains("package") && !low.contains("dram") && !low.contains("pp0") && !low.contains("pp1") {
@@ -1693,25 +1764,24 @@ impl PdhMonitor {
         s.rapl_pkg_w = pkg_w;
         s.rapl_dram_w = dram_w;
 
-        if let Some(v) = Self::read_single(self.cpu_util) {
-            s.cpu_util_pct = v.clamp(0.0, 100.0);
-        }
-        s.cpu_time_pct = Self::read_single(self.cpu_time)
-            .map(|v| v.clamp(0.0, 100.0))
-            .unwrap_or(s.cpu_util_pct);
+        let cpu_util = Self::read_single(self.cpu_util).filter(|v| v.is_finite() && *v >= 0.0);
+        let cpu_time = Self::read_single(self.cpu_time).filter(|v| v.is_finite() && *v >= 0.0);
+        s.cpu_activity_confirmed = query_warmed_up && (cpu_time.is_some() || cpu_util.is_some());
+        s.cpu_util_pct = cpu_util.map_or(0.0, |v| v.clamp(0.0, 100.0));
+        s.cpu_time_pct = cpu_time.map_or(s.cpu_util_pct, |v| v.clamp(0.0, 100.0));
         if let Some(v) = Self::read_single(self.disk_time) {
             s.disk_pct = v.clamp(0.0, 100.0);
         }
 
         let mut max_acpi_c = 0.0_f64;
-        for (_name, dk) in Self::read_array(self.thermal_hp, false) {
+        for (_name, dk) in Self::read_array(self.thermal_hp, false).0 {
             let c = (dk / 10.0) - 273.15;
             if (15.0..=125.0).contains(&c) && c > max_acpi_c {
                 max_acpi_c = c;
             }
         }
         if max_acpi_c <= 0.0 {
-            for (_name, k) in Self::read_array(self.thermal_std, false) {
+            for (_name, k) in Self::read_array(self.thermal_std, false).0 {
                 let c = k - 273.15;
                 if (15.0..=125.0).contains(&c) && c > max_acpi_c {
                     max_acpi_c = c;
@@ -1720,7 +1790,8 @@ impl PdhMonitor {
         }
         s.acpi_temp_c = max_acpi_c;
 
-        let gpu_items = Self::read_array(self.gpu_engine, true);
+        let (gpu_items, complete) = Self::read_array(self.gpu_engine, true);
+        s.gpu_engines_confirmed = query_warmed_up && complete && !gpu_items.is_empty();
         let agg = aggregate_pdh_gpu_engines(
             &gpu_items,
             monitored_gpu_luids,
@@ -2864,7 +2935,6 @@ pub struct TelemetryCollector {
     last_xinput_active: Instant,
     media_monitor: crate::media_activity::MediaActivityMonitor,
     display_watcher: crate::media_activity::DisplayStateWatcher,
-    sleep_to_shutdown_cap: crate::types::SleepToShutdownCapability,
 }
 
 impl TelemetryCollector {
@@ -2899,11 +2969,6 @@ impl TelemetryCollector {
         let monitors = detect_monitors();
         let cached_peripherals = scan_peripherals(true, false);
         let display_watcher = crate::media_activity::DisplayStateWatcher::new();
-        let sleep_to_shutdown_cap = if display_watcher.can_confirm_display_off() {
-            crate::media_activity::probe_sleep_to_shutdown_capability()
-        } else {
-            crate::media_activity::unavailable_display_confirmation()
-        };
 
         let dxgi_gpu = detect_primary_dxgi_gpu();
         let nvml = NvmlReader::new_for_dxgi(&dxgi_gpu);
@@ -2932,7 +2997,6 @@ impl TelemetryCollector {
             last_xinput_active: Instant::now() - std::time::Duration::from_secs(86_400),
             media_monitor: crate::media_activity::MediaActivityMonitor::new(),
             display_watcher,
-            sleep_to_shutdown_cap,
         }
     }
 
@@ -2948,34 +3012,15 @@ impl TelemetryCollector {
 
         // Check XInput controllers with analog deadzone filtering so resting stick drift never resets idle
         let mut xinput_now = false;
-        unsafe {
-            for i in 0..4u32 {
-                let mut st: XINPUT_STATE = zeroed();
-                if XInputGetState(i, &mut st) == 0 {
-                    let gp = &st.Gamepad;
-                    let cur_snap = XInputSnapshot {
-                        buttons: gp.wButtons.0,
-                        left_trigger: gp.bLeftTrigger,
-                        right_trigger: gp.bRightTrigger,
-                        thumb_lx: gp.sThumbLX,
-                        thumb_ly: gp.sThumbLY,
-                        thumb_rx: gp.sThumbRX,
-                        thumb_ry: gp.sThumbRY,
-                    };
-                    if is_meaningful_xinput_change(
-                        self.prev_xinput_states[i as usize].as_ref(),
-                        &cur_snap,
-                    ) {
-                        self.last_xinput_active = Instant::now();
-                    }
-                    self.prev_xinput_states[i as usize] = Some(cur_snap);
-                    if self.last_xinput_active.elapsed().as_secs() < 60 {
-                        xinput_now = true;
-                    }
-                } else {
-                    self.prev_xinput_states[i as usize] = None;
+        for (i, previous) in self.prev_xinput_states.iter_mut().enumerate() {
+            let current = read_xinput(i as u32);
+            if let Some(current) = &current {
+                if is_meaningful_xinput_change(previous.as_ref(), current) {
+                    self.last_xinput_active = Instant::now();
                 }
+                xinput_now |= self.last_xinput_active.elapsed().as_secs() < 60;
             }
+            *previous = current;
         }
         let raw_idle_sec = read_idle_sec();
         let idle_sec = raw_idle_sec.min(self.last_xinput_active.elapsed().as_secs_f64());
@@ -3242,7 +3287,7 @@ impl TelemetryCollector {
 
         // 5. Foreground window & Fullscreen detection + Per-process CPU & GPU attribution
         let (fg_pid, fg_title, is_fullscreen) = read_foreground_window_info();
-        let (apps, fg_app_key, parent_map, exe_by_pid, compute_processes) = self.collect_live_apps(
+        let (apps, fg_app_key, parent_map, exe_by_pid, compute_processes, processes) = self.collect_live_apps(
             fg_pid,
             &fg_title,
             is_fullscreen,
@@ -3269,6 +3314,11 @@ impl TelemetryCollector {
         let dc_internal = cpu_w + gpu_w + ram_w + mb_w + storage_w + cooling_w;
         let adapter = &self.gpu_binding.dxgi;
         RawSensorTick {
+            shutdown_workload: Some(crate::types::ShutdownWorkloadInputs {
+                processes,
+                cpu_activity: pdh.cpu_activity_confirmed,
+                gpu_engines: pdh.gpu_engines_confirmed,
+            }),
             thermal_ids: crate::types::ThermalIds {
                 cpu: self.cpu_name.clone(),
                 gpu: format!("{}:{}:{}:{}", adapter.primary_vendor_id, adapter.primary_device_id,
@@ -3308,7 +3358,11 @@ impl TelemetryCollector {
             presentation_mode_active,
             media_activity,
             compute_processes,
-            sleep_to_shutdown_capability: Some(self.sleep_to_shutdown_cap.clone()),
+            sleep_to_shutdown_capability: Some(if self.display_watcher.can_confirm_display_off() {
+                crate::media_activity::probe_sleep_to_shutdown_capability()
+            } else {
+                crate::media_activity::unavailable_display_confirmation()
+            }),
             components,
             apps,
         }
@@ -3334,30 +3388,13 @@ impl TelemetryCollector {
         HashMap<u32, u32>,
         HashMap<u32, String>,
         Vec<ComputeProcessSample>,
+        bool,
     ) {
         let elapsed_sec = self.prev_proc_time.elapsed().as_secs_f64().max(0.2);
         self.prev_proc_time = Instant::now();
 
-        let sys_procs = query_system_processes();
-        let pid_list: Vec<u32> = if !sys_procs.is_empty() {
-            sys_procs.keys().copied().collect()
-        } else {
-            let mut pids = vec![0u32; 2048];
-            let mut returned = 0u32;
-            unsafe {
-                if EnumProcesses(
-                    pids.as_mut_ptr(),
-                    (pids.len() * size_of::<u32>()) as u32,
-                    &mut returned,
-                )
-                .is_err()
-                {
-                    return (Vec::new(), String::new(), HashMap::new(), HashMap::new(), Vec::new());
-                }
-            }
-            let count = (returned as usize) / size_of::<u32>();
-            pids[..count].to_vec()
-        };
+        let (sys_procs, pid_list, mut processes_confirmed) =
+            process_inventory(query_system_processes, enumerate_process_ids);
 
         let mut next_cpu_map = HashMap::with_capacity(pid_list.len());
         let self_pid = std::process::id();
@@ -3450,6 +3487,7 @@ impl TelemetryCollector {
                 }
             }
             if exe_path.is_empty() {
+                processes_confirmed = false;
                 continue;
             }
 
@@ -3674,7 +3712,7 @@ impl TelemetryCollector {
             position <= 40
                 || needs_power_protection(&app.app_key, app.category.as_deref(), unsaved_work_app_keys)
         });
-        (list, fg_app_key, parent_map, exe_by_pid, compute_processes)
+        (list, fg_app_key, parent_map, exe_by_pid, compute_processes, processes_confirmed)
     }
 }
 
@@ -4051,7 +4089,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(SystemProcessInformation, inherited_from_unique_process_id), 88);
         assert_eq!(std::mem::offset_of!(SystemProcessInformation, working_set_size), 144);
 
-        let procs = query_system_processes();
+        let procs = query_system_processes().expect("process enumeration");
         let self_pid = std::process::id();
         let current = procs.get(&self_pid).expect("snapshot must include current test process");
         unsafe {
@@ -4332,6 +4370,7 @@ mod tests {
         let prior_creation = 0x01dc_7c30_4d7c_c001;
         let window_start = prior_creation + PDH_COMPUTE_CLOCK_TOLERANCE_100NS + 2;
         let mut process = SysProcEntry {
+            session_id: 1,
             pid: 77,
             ppid: 10,
             image_name: "BLENDER.EXE".into(),

@@ -115,7 +115,7 @@ describe('Idle policy presentation', () => {
 
 function renderView(action?: 'sleep' | 'shutdown', editor?: {
   profile: StageProfileConfig; supported: boolean; custom?: boolean;
-}, orcaPowerStatus?: OrcaPowerStatus) {
+}, orcaPowerStatus?: OrcaPowerStatus, timer?: IdleAutomationLiveStatus['sleepShutdownTimer']) {
   const idlePolicy = normalizeIdlePolicy({ useCustomPolicy: editor?.custom ?? Boolean(action), dryRun: !orcaPowerStatus,
     keepSystemAwakeForOrca: Boolean(orcaPowerStatus) });
   if (editor) idlePolicy.profiles.game = editor.profile;
@@ -129,12 +129,13 @@ function renderView(action?: 'sleep' | 'shutdown', editor?: {
       ...DEFAULT_SLEEP_TO_SHUTDOWN_CAPABILITY, supported: editor?.supported ?? false,
     }, dryRunActive: true, systemKeepAwakeActive: false,
     orcaPowerStatus,
+    sleepShutdownTimer: timer,
     pendingCountdown: action ? {
-      action, totalSec: seconds, remainingSec: seconds, canCancel: true, canSnooze: true,
+      generation: '1234567890123456789', action, totalSec: seconds, remainingSec: seconds, canCancel: true, canSnooze: true,
       commandPreview: action === 'shutdown' ? NONFORCED_SHUTDOWN_COMMAND_PREVIEW : '',
     } : null,
   };
-  const snapshot: LiveSnapshot | null = action || editor || orcaPowerStatus ? {
+  const snapshot: LiveSnapshot | null = action || editor || orcaPowerStatus || timer ? {
     automation: {
       idleStatus, recentLogs: [], activeMode: 'balanced', effectiveMode: 'balanced', gameBoostActive: false,
       activePowerPlan: 'balanced', currentRefreshHz: 60, supportedRefreshRates: [], throttledAppKeys: [],
@@ -156,6 +157,22 @@ function renderView(action?: 'sleep' | 'shutdown', editor?: {
 }
 
 describe('PowerBudgetView idle section', () => {
+  it('renders one-time and recurring wake choices with safe initial controls', () => {
+    const html = renderView();
+    expect(html).toContain('Lịch đánh thức máy');
+    const disabledButtons = html.match(/<button[^>]*disabled=""[^>]*>[\s\S]*?<\/button>/g) ?? [];
+    for (const label of ['Một lần', 'Hằng ngày', 'Chọn ngày']) {
+      expect(disabledButtons.some((button) => button.includes(label))).toBe(true);
+    }
+    expect(html).toContain('Lịch lặp lưu các lần đánh thức trong 30 ngày tới.');
+    expect(html).toContain('Lịch không tự gia hạn.');
+    expect(html).toContain('Gỡ bản MSI hoặc xóa tệp Portable có thể để lại lịch đánh thức đến khi hết hạn.');
+    expect(html).toContain('Chưa hỗ trợ đánh thức sau một khoảng ngủ.');
+    expect(html).toContain('Windows giữ lịch khi WattPulse đã thoát.');
+    expect(html).toMatch(/<input[^>]*type="datetime-local"[^>]*disabled=""/);
+    expect(html).toMatch(/<button[^>]*type="submit"[^>]*disabled="">Đặt lịch/);
+  });
+
   it('keeps legacy controls and reset explanation available before the first tick', () => {
     const html = renderView();
     expect(html).toContain('Tự tắt màn hình');
@@ -188,6 +205,30 @@ describe('PowerBudgetView idle section', () => {
     expect(html).toContain('>Hoãn 15 phút<');
     expect(html).not.toContain('Tự tắt màn hình');
     expect(html).toContain('Hồ sơ nghỉ · Game');
+  });
+});
+
+describe('Transient sleep shutdown status', () => {
+  it('offers independent cancellation in grace and shows the native arm error', () => {
+    const grace = renderView(undefined, undefined, undefined, {
+      state: 'grace', messageVi: 'Đã xác nhận lần đánh thức.', canCancel: true,
+      generation: '13835058055282163714', deadlineTs: null, remainingSec: 113,
+    });
+    expect(grace).toContain('Đã xác nhận lần đánh thức.');
+    expect(grace).toContain('>Hủy hẹn giờ<');
+    expect(grace).toContain('113</strong> giây');
+    expect(grace).not.toContain('>Hoãn 15 phút<');
+    const unscoped = renderView(undefined, undefined, undefined, {
+      state: 'grace', messageVi: 'Đã xác nhận lần đánh thức.', canCancel: true,
+      deadlineTs: null, remainingSec: 113,
+    });
+    expect(unscoped).not.toContain('>Hủy hẹn giờ<');
+    const error = renderView(undefined, undefined, undefined, {
+      state: 'error', messageVi: 'Windows từ chối đặt hẹn giờ đánh thức.', canCancel: false,
+      deadlineTs: null, remainingSec: null,
+    });
+    expect(error).toMatch(/role="alert"[^>]*>Windows từ chối đặt hẹn giờ đánh thức/);
+    expect(error).not.toContain('>Hủy hẹn giờ<');
   });
 });
 

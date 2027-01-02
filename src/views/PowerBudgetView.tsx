@@ -52,6 +52,7 @@ import { getHudMascot } from '../lib/hudMascot';
 import { ActivityArt, ActivityIcon } from '../components/ActivityArt';
 import { formatDurationVi, formatKwh, formatVnd, formatWatts } from '../lib/format';
 import { SavingsComparisonCard } from '../components/SavingsComparisonCard';
+import { WakeScheduleCard } from '../components/WakeScheduleCard';
 import { KeepAwakeTimetable, getTimetableColor } from '../components/KeepAwakeTimetable';
 import {
   TIMETABLE_PRESETS,
@@ -122,6 +123,39 @@ function timeRemaining(seconds: number) {
     : formatCountdownMmSs(seconds);
 }
 
+function SleepShutdownTimer({ timer }: { timer: NonNullable<IdleAutomationLiveStatus['sleepShutdownTimer']> }) {
+  const [pending, setPending] = useState(false);
+  const [failure, setFailure] = useState('');
+  const cancel = async () => {
+    if (!timer.generation) return;
+    setPending(true);
+    setFailure('');
+    try {
+      const result = await window.wattpulse?.cancelSleepShutdownTimer?.(timer.generation);
+      if (!result?.ok) setFailure('WattPulse chưa xác nhận đã hủy hẹn giờ.');
+    } catch {
+      setFailure('Không gửi được yêu cầu hủy hẹn giờ. Hãy thao tác chuột hoặc bàn phím.');
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div className="col-span-full flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+      <div>
+        <p role={timer.state === 'error' ? 'alert' : 'status'}>{timer.messageVi}</p>
+        {timer.remainingSec != null && <p role="timer" aria-live="off" className={noteClass}>
+          Còn <strong className="font-mono-num">{timer.remainingSec}</strong> giây
+        </p>}
+        {timer.state === 'armed' && timer.deadlineTs != null && <p className={noteClass}>
+          Hẹn đánh thức lúc {new Date(timer.deadlineTs).toLocaleString('vi-VN')}
+        </p>}
+        {failure && timer.canCancel && <p role="alert" className={errorClass}>{failure}</p>}
+      </div>
+      {timer.canCancel && timer.generation && <Button variant="primary" loading={pending} disabled={pending} onClick={cancel}>Hủy hẹn giờ</Button>}
+    </div>
+  );
+}
+
 function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => void }) {
   const pending = live?.pendingCountdown;
   const action = pending?.action;
@@ -166,7 +200,7 @@ function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => 
     setBusy(null);
     setMessage('');
     setFailure('');
-  }, [action]);
+  }, [action, pending?.generation]);
   useEffect(() => {
     if (!message) return;
     const timeout = window.setTimeout(() => setMessage(''), 5000);
@@ -174,14 +208,14 @@ function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => 
   }, [message]);
 
   const respond = async (choice: 'cancel' | 'snooze') => {
-    if (!pending || busy || message) return;
+    if (!pending?.generation || busy || message) return;
     const request = ++activeRequest.current;
     setBusy(choice);
     setFailure('');
     try {
       const result = choice === 'cancel'
-        ? await window.wattpulse?.cancelPowerCountdown?.()
-        : await window.wattpulse?.snoozePowerCountdown?.(DEFAULT_SNOOZE_MIN);
+        ? await window.wattpulse?.cancelPowerCountdown?.(pending.generation)
+        : await window.wattpulse?.snoozePowerCountdown?.(pending.generation, DEFAULT_SNOOZE_MIN);
       if (request !== activeRequest.current) return;
       if (!result?.ok) {
         setFailure('Lệnh chưa được xác nhận. Hãy thao tác chuột hoặc bàn phím ngay.');
@@ -222,12 +256,13 @@ function IdleStatusRail({ live, onInspect }: { live: LiveIdle; onInspect: () => 
       </div>
       {pending ? (
         <div className={buttonRow}>
-          <Button className="min-h-10!" variant="primary" disabled={!pending.canCancel || !!busy || !!message}
+          <Button className="min-h-10!" variant="primary" disabled={!pending.generation || !pending.canCancel || !!busy || !!message}
             loading={busy === 'cancel'} onClick={() => respond('cancel')}>Hủy</Button>
-          <Button className="min-h-10!" vars={idleVars} disabled={!pending.canSnooze || !!busy || !!message}
+          <Button className="min-h-10!" vars={idleVars} disabled={!pending.generation || !pending.canSnooze || !!busy || !!message}
             loading={busy === 'snooze'} onClick={() => respond('snooze')}>Hoãn 15 phút</Button>
         </div>
       ) : <Button variant="ghost" leadingIcon="sliders" onClick={onInspect}>Xem quy tắc</Button>}
+      {live?.sleepShutdownTimer && <SleepShutdownTimer timer={live.sleepShutdownTimer} />}
     </div>
   );
 }
@@ -435,6 +470,9 @@ function StageTimeline({ config, supported, invalid }: {
         {blocked && <span className={stageWarningClass}>Ngủ → Tắt máy bị chặn</span>}
       </div>
       {invalid && <p className={noteClass}>Bản nháp có lỗi. Đang hiển thị cấu hình đã lưu.</p>}
+      {config.sleepEnabled && config.shutdownEnabled && supported && (
+        <p className={noteClass}>Mốc Tắt máy là giờ hẹn đánh thức. Sau khi xác nhận lần thức, WattPulse chờ 120 giây và kiểm tra an toàn trước khi yêu cầu tắt máy.</p>
+      )}
       <p className="sr-only">{skipSleep && 'Bỏ qua bước Ngủ. '}{timeline.relativeSummaryVi}</p>
       <ol aria-hidden="true" className="flex flex-wrap items-center gap-2 text-[12px]">
         <li className={nodeClass}>
@@ -2061,6 +2099,8 @@ export function PowerBudgetView({
           </div>
         )}
       </SurfaceCard>
+
+      <WakeScheduleCard />
 
       <IdlePolicySection
         policy={idlePolicy}

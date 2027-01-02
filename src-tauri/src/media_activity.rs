@@ -34,9 +34,8 @@ pub fn is_console_display_off(state: u8) -> bool {
 }
 
 /// Pure classification of OS sleep & RTC wake capabilities for `Sleep -> Shutdown`.
-/// When `wake_scheduler_implemented` is `false`, honestly reports `supported: false`
-/// (`unsupported_wake_scheduler_unavailable`) even on S3 + RTC hardware so the UI
-/// never promises an unimplemented wake-timer shutdown transition.
+/// The last flag describes the transient timer implementation. An individual
+/// episode still requires the active wake policy and a successful native arm.
 pub fn classify_power_capabilities(
     aoac: bool,
     system_s3: bool,
@@ -210,7 +209,7 @@ mod imp {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
-    use windows::core::{Interface, GUID, PWSTR};
+    use windows::core::{Interface, PWSTR};
     use windows::Foundation::{AsyncStatus, IAsyncOperation};
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
@@ -218,7 +217,7 @@ mod imp {
     };
     use windows::Media::MediaPlaybackType;
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE,
+        CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE,
     };
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
@@ -230,14 +229,12 @@ mod imp {
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Power::{
-        CallNtPowerInformation, PowerClearRequest, PowerCreateRequest, PowerGetActiveScheme,
-        PowerReadACValueIndex, PowerRequestDisplayRequired, PowerSetRequest,
+        PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest,
         PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
-        PowerSystemSleeping3, SystemPowerCapabilities, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
-        HPOWERNOTIFY, POWERBROADCAST_SETTING, SYSTEM_POWER_CAPABILITIES,
+        DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, POWERBROADCAST_SETTING,
     };
     use windows::Win32::System::SystemServices::{
-        GUID_ALLOW_RTC_WAKE, GUID_CONSOLE_DISPLAY_STATE, GUID_SLEEP_SUBGROUP,
+        GUID_CONSOLE_DISPLAY_STATE,
         POWER_REQUEST_CONTEXT_VERSION,
     };
     use windows::Win32::System::Threading::{
@@ -255,54 +252,7 @@ mod imp {
     const GSMTC_PENDING_TIMEOUT_MS: i64 = 10_000;
 
     pub fn probe_sleep_to_shutdown_capability() -> SleepToShutdownCapability {
-        unsafe {
-            let mut caps: SYSTEM_POWER_CAPABILITIES = zeroed();
-            let status = CallNtPowerInformation(
-                SystemPowerCapabilities,
-                None,
-                0,
-                Some(&mut caps as *mut _ as *mut c_void),
-                size_of::<SYSTEM_POWER_CAPABILITIES>() as u32,
-            );
-            if status.0 != 0 {
-                return SleepToShutdownCapability {
-                    supported: false,
-                    code: "unsupported_platform".into(),
-                    reason_vi: "Không đọc được cấu hình nguồn hệ thống để xác nhận Ngủ → Tắt máy. Hãy tắt Ngủ để dùng nhánh Bỏ qua Ngủ → Tắt máy trực tiếp.".into(),
-                };
-            }
-
-            let aoac = caps.AoAc.as_bool();
-            let system_s3 = caps.SystemS3.as_bool();
-            let rtc_wake_supports_s3 = caps.RtcWake.0 >= PowerSystemSleeping3.0;
-
-            if !aoac && system_s3 && rtc_wake_supports_s3 {
-                // Also inspect Windows Power Plan "Allow Wake Timers" on AC if readable
-                let mut scheme_ptr: *mut GUID = null_mut();
-                if PowerGetActiveScheme(None, &mut scheme_ptr).is_ok() && !scheme_ptr.is_null() {
-                    let mut ac_wake_idx = 1u32;
-                    let read_err = PowerReadACValueIndex(
-                        None,
-                        Some(scheme_ptr as *const GUID),
-                        Some(&GUID_SLEEP_SUBGROUP),
-                        Some(&GUID_ALLOW_RTC_WAKE),
-                        &mut ac_wake_idx,
-                    );
-                    let _ = LocalFree(HLOCAL(scheme_ptr as *mut c_void));
-                    if read_err.0 == 0 && ac_wake_idx == 0 {
-                        return SleepToShutdownCapability {
-                            supported: false,
-                            code: "unsupported_wake_timers_disabled".into(),
-                            reason_vi: "Hẹn giờ đánh thức (Allow Wake Timers) đang tắt trong Windows Power Plan. Hãy tắt Ngủ để dùng nhánh Bỏ qua Ngủ → Tắt máy trực tiếp.".into(),
-                        };
-                    }
-                }
-            }
-
-            // Pass `wake_scheduler_implemented = false` so WattPulse never claims Sleep -> Shutdown
-            // is active unless a real S3 RTC wake-timer scheduler is armed on the host.
-            classify_power_capabilities(aoac, system_s3, rtc_wake_supports_s3, false)
-        }
+        crate::sleep_shutdown::windows::probe_capability()
     }
 
     unsafe extern "system" fn display_power_notify_cb(

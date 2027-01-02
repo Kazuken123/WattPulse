@@ -1043,6 +1043,7 @@ impl TelemetryCollector {
         let dc_internal = cpu_w + gpu_w + ram_w + mb_w + storage_w + cooling_w;
 
         RawSensorTick {
+            shutdown_workload: None,
             thermal_ids: crate::types::ThermalIds { cpu: cpu_id, gpu: gpu_id },
             ts: now_ms,
             cpu_watts: round1(cpu_w),

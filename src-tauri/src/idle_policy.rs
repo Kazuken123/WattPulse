@@ -1009,6 +1009,7 @@ pub struct IdlePolicyEngine {
     confirmed_off_at_ms: Option<i64>,
     manual_monitor_off_latched: bool,
     cancelled_action_this_episode: Option<String>,
+    idle_episode_id: u64,
     snooze_offset_ms: i64,
     last_raw_idle_sec: f64,
     last_tick_ms: Option<i64>,
@@ -1020,7 +1021,6 @@ pub struct IdlePolicyEngine {
     dry_run_pending_confirm_ticks: u8,
     last_dry_run_event_vi: Option<String>,
     countdown_notified_action: Option<String>,
-    sleep_to_shutdown_armed: bool,
     last_keep_awake_required: bool,
     last_observed_media: Vec<AppMediaActivitySample>,
 }
@@ -1040,6 +1040,7 @@ impl IdlePolicyEngine {
             confirmed_off_at_ms: None,
             manual_monitor_off_latched: false,
             cancelled_action_this_episode: None,
+            idle_episode_id: 0,
             snooze_offset_ms: 0,
             last_raw_idle_sec: 0.0,
             last_tick_ms: None,
@@ -1051,7 +1052,6 @@ impl IdlePolicyEngine {
             dry_run_pending_confirm_ticks: 0,
             last_dry_run_event_vi: None,
             countdown_notified_action: None,
-            sleep_to_shutdown_armed: false,
             last_keep_awake_required: false,
             last_observed_media: Vec::new(),
         }
@@ -1076,6 +1076,31 @@ impl IdlePolicyEngine {
         self.snooze_offset_ms = 0;
         self.dry_run_pending_confirm_ticks = 0;
         self.last_keep_awake_required = false;
+    }
+
+    pub fn idle_episode_id(&self) -> u64 { self.idle_episode_id }
+
+    /// A generation-bound veto can win while a pure tick is leaving its old
+    /// countdown. Latch the old action only in that same idle episode. Never
+    /// mutate another action's countdown or a new episode after real input.
+    pub fn cancel_action_for_episode(&mut self, episode: u64, action: &str) -> bool {
+        if self.idle_episode_id != episode || !matches!(action, "sleep" | "shutdown") { return false; }
+        self.cancelled_action_this_episode = Some(action.into());
+        if matches!((self.stage, action),
+            (IdleStage::CountdownSleep | IdleStage::Sleeping, "sleep")
+            | (IdleStage::CountdownShutdown | IdleStage::ShutdownRequested, "shutdown")) {
+            self.stage = IdleStage::MonitorOffConfirmed;
+            self.countdown_notified_action = None;
+        }
+        true
+    }
+
+    pub fn snooze_action_for_episode(&mut self, episode: u64, action: &str, minutes: u32) -> bool {
+        if self.idle_episode_id != episode || !matches!((self.stage, action),
+            (IdleStage::CountdownSleep | IdleStage::Sleeping, "sleep")
+            | (IdleStage::CountdownShutdown | IdleStage::ShutdownRequested, "shutdown")) { return false; }
+        self.wait_for_system_power_check();
+        self.snooze_countdown(minutes)
     }
 
     pub fn cancel_countdown(&mut self) -> bool {
@@ -1117,13 +1142,29 @@ impl IdlePolicyEngine {
         self.post_off_stage_anchor_ms = None;
         self.countdown_notified_action = None;
         self.dry_run_pending_confirm_ticks = 0;
-        self.sleep_to_shutdown_armed = false;
         self.display_idle_anchor_ms = Some(now_ms);
+    }
+
+    /// Retry the same countdown on fresh telemetry while the OS preflight is pending.
+    pub fn wait_for_system_power_check(&mut self) {
+        self.stage = match self.stage {
+            IdleStage::Sleeping => IdleStage::CountdownSleep,
+            IdleStage::ShutdownRequested => IdleStage::CountdownShutdown,
+            stage => stage,
+        };
     }
 
     pub fn abort_power_transition(&mut self, now_ms: i64) {
         self.clear_episode_state(now_ms);
         self.stage = IdleStage::CountingToMonitorOff;
+    }
+
+    pub fn reset_after_wake_schedule_change(&mut self, now_ms: i64) {
+        let cancelled = self.cancelled_action_this_episode.take();
+        let manual_display = self.manual_monitor_off_latched;
+        self.abort_power_transition(now_ms);
+        self.cancelled_action_this_episode = cancelled;
+        self.manual_monitor_off_latched = manual_display;
     }
 
     fn system_target(
@@ -1289,6 +1330,16 @@ impl IdlePolicyEngine {
         self.tick_at_local_time(raw, power_auto, now_ms, wd, sec)
     }
 
+    pub fn tick_with_wake_priority(
+        &mut self,
+        raw: &RawSensorTick,
+        power_auto: &PowerAutomationSettings,
+        now_ms: i64,
+    ) -> IdleTickOutput {
+        let (wd, sec) = local_weekday_and_sec(now_ms);
+        self.tick_with_shutdown_permission(raw, power_auto, now_ms, wd, sec, false)
+    }
+
     pub fn tick_at_local_time(
         &mut self,
         raw: &RawSensorTick,
@@ -1296,6 +1347,18 @@ impl IdlePolicyEngine {
         now_ms: i64,
         weekday_iso: u8,
         sec_of_day: u32,
+    ) -> IdleTickOutput {
+        self.tick_with_shutdown_permission(raw, power_auto, now_ms, weekday_iso, sec_of_day, true)
+    }
+
+    fn tick_with_shutdown_permission(
+        &mut self,
+        raw: &RawSensorTick,
+        power_auto: &PowerAutomationSettings,
+        now_ms: i64,
+        weekday_iso: u8,
+        sec_of_day: u32,
+        allow_shutdown: bool,
     ) -> IdleTickOutput {
         let policy: &IdleAutomationPolicy = &power_auto.idle_policy;
         let cap = default_capability(raw);
@@ -1363,6 +1426,7 @@ impl IdlePolicyEngine {
                 manual_monitor_off_latched: false,
                 sleep_to_shutdown_capability: &cap,
             });
+            self.idle_episode_id = self.idle_episode_id.wrapping_add(1);
             self.clear_episode_state(now_ms);
             self.stage = IdleStage::Active;
             self.last_keep_awake_required = false;
@@ -1379,6 +1443,7 @@ impl IdlePolicyEngine {
                     system_blockers: safety.system_blockers,
                     pending_countdown: None,
                     sleep_to_shutdown_capability: cap,
+                    sleep_shutdown_timer: None,
                     status_headline_vi: "Tự động nghỉ màn hình / nguồn đang tắt".into(),
                     observed_media_apps: raw.media_activity.clone(),
                     dry_run_active: policy.dry_run,
@@ -1396,6 +1461,7 @@ impl IdlePolicyEngine {
 
         // User input cancels active countdowns, clears manual monitor-off latch, and resets episode
         if user_interacted {
+            self.idle_episode_id = self.idle_episode_id.wrapping_add(1);
             let had_countdown = matches!(
                 self.stage,
                 IdleStage::CountdownSleep | IdleStage::CountdownShutdown
@@ -1436,57 +1502,26 @@ impl IdlePolicyEngine {
         gate_unconfirmed_display(&mut safety, &cap,
             resolved.config.monitor_off_enabled || self.manual_monitor_off_latched, policy.dry_run);
 
-        // Clock drift / wake resume safety guard (AC-14): NEVER fire blind sleep/shutdown!
-        let mut reset_from_clock_jump = false;
-        if clock_or_wake_jump && !user_interacted {
-            if self.stage == IdleStage::Sleeping
-                && self.sleep_to_shutdown_armed
-                && cap.supported
-                && resolved.config.shutdown_enabled
-                && safety.allow_shutdown
-                && safety.allow_monitor_off
-                && self.cancelled_action_this_episode.as_deref() != Some("shutdown")
-            {
-                self.sleep_to_shutdown_armed = false;
-                self.confirmed_off_at_ms = Some(now_ms);
-                self.post_off_stage_anchor_ms = Some(
-                    now_ms
-                        - clamp_stage_minutes(resolved.config.shutdown_after_min) as i64 * 60_000,
+        // A telemetry gap can revoke an episode, but cannot authorize any power action.
+        let reset_from_clock_jump = clock_or_wake_jump && !user_interacted;
+        if reset_from_clock_jump {
+            self.confirmed_off_at_ms = None;
+            self.post_off_stage_anchor_ms = None;
+            self.countdown_notified_action = None;
+            self.snooze_offset_ms = 0;
+            self.display_idle_anchor_ms = Some(now_ms);
+            if matches!(
+                self.stage,
+                IdleStage::MonitorOffConfirmed
+                    | IdleStage::CountdownSleep
+                    | IdleStage::Sleeping
+                    | IdleStage::CountdownShutdown
+            ) {
+                self.stage = IdleStage::Active;
+                logs.push(
+                    "Gián đoạn dữ liệu hoặc lệch đồng hồ hệ thống — đã đặt lại bộ đếm an toàn"
+                        .into(),
                 );
-                self.stage = IdleStage::CountdownShutdown;
-                self.countdown_notified_action = Some("shutdown".into());
-                let headline = format!(
-                    "Vừa đánh thức từ Ngủ — sẽ Tắt máy sau {} nếu không hủy",
-                    format_mm_ss(SHUTDOWN_COUNTDOWN_SEC)
-                );
-                actions.push(IdleAction::NotifyCountdown {
-                    action: "shutdown".into(),
-                    remaining_sec: SHUTDOWN_COUNTDOWN_SEC,
-                    headline: headline.clone(),
-                });
-                logs.push(headline);
-            } else {
-                // Re-anchor safely without firing immediately
-                reset_from_clock_jump = true;
-                self.confirmed_off_at_ms = None;
-                self.post_off_stage_anchor_ms = None;
-                self.countdown_notified_action = None;
-                self.snooze_offset_ms = 0;
-                self.sleep_to_shutdown_armed = false;
-                self.display_idle_anchor_ms = Some(now_ms);
-                if matches!(
-                    self.stage,
-                    IdleStage::MonitorOffConfirmed
-                        | IdleStage::CountdownSleep
-                        | IdleStage::Sleeping
-                        | IdleStage::CountdownShutdown
-                ) {
-                    self.stage = IdleStage::Active;
-                    logs.push(
-                        "Phát hiện tỉnh giấc hoặc lệch đồng hồ hệ thống — đã đặt lại bộ đếm an toàn"
-                            .into(),
-                    );
-                }
             }
         }
 
@@ -1499,19 +1534,15 @@ impl IdlePolicyEngine {
         let t_mon_sec = clamp_stage_minutes(resolved.config.monitor_off_min) as f64 * 60.0;
         let t_mon_enabled = resolved.config.monitor_off_enabled;
 
-        let target_stage2 = self.system_target(&resolved.config, &safety);
+        let target_stage2 = self.system_target(&resolved.config, &safety)
+            .filter(|(action, ..)| allow_shutdown || *action != "shutdown");
 
         // Main FSM transitions
-        if matches!(self.stage, IdleStage::CompletedDryRun | IdleStage::ShutdownRequested) {
-            // Stay until user interacts
+        if matches!(
+            self.stage,
+            IdleStage::Sleeping | IdleStage::CompletedDryRun | IdleStage::ShutdownRequested
+        ) {
             keep_awake_required = false;
-        } else if self.stage == IdleStage::Sleeping {
-            keep_awake_required = false;
-            next_action = if self.sleep_to_shutdown_armed {
-                Some("shutdown".into())
-            } else {
-                None
-            };
         } else if !self.manual_monitor_off_latched && !safety.display_blockers.is_empty() {
             // Display blocker active -> hold awake and continuously RESET idle anchor to now_ms
             self.stage = IdleStage::KeepingAwake;
@@ -1665,6 +1696,7 @@ impl IdlePolicyEngine {
                                 };
                                 let cd_rem = cd_sec;
                                 pending_countdown = Some(PendingPowerCountdown {
+                                    generation: None,
                                     action: act.into(),
                                     remaining_sec: cd_rem,
                                     total_sec: cd_sec,
@@ -1730,20 +1762,13 @@ impl IdlePolicyEngine {
                                 } else if act == "shutdown" {
                                     actions.push(IdleAction::TriggerShutdownNonForced);
                                     self.stage = IdleStage::ShutdownRequested;
-                                    logs.push(format!(
-                                        "Hết đếm ngược an toàn — gọi {NONFORCED_SHUTDOWN_COMMAND_PREVIEW}"
-                                    ));
                                 } else {
-                                    self.sleep_to_shutdown_armed =
-                                        resolved.config.shutdown_enabled && cap.supported;
                                     actions.push(IdleAction::TriggerSleep);
                                     self.stage = IdleStage::Sleeping;
-                                    logs.push(
-                                        "Hết đếm ngược an toàn — chuyển máy sang chế độ Ngủ".into(),
-                                    );
                                 }
                             } else {
                                 pending_countdown = Some(PendingPowerCountdown {
+                                    generation: None,
                                     action: act.into(),
                                     remaining_sec: rem_sec,
                                     total_sec: cd_sec,
@@ -1800,6 +1825,7 @@ impl IdlePolicyEngine {
                 system_blockers: safety.system_blockers,
                 pending_countdown,
                 sleep_to_shutdown_capability: cap,
+                sleep_shutdown_timer: None,
                 status_headline_vi: headline,
                 observed_media_apps: raw.media_activity.clone(),
                 dry_run_active: policy.dry_run,
@@ -1885,6 +1911,7 @@ impl IdlePolicyEngine {
                     seconds_until_next_action = Some(remaining_sec);
                     if matches!((stage, action), (IdleStage::CountdownSleep, "sleep") | (IdleStage::CountdownShutdown, "shutdown")) {
                         pending_countdown = Some(PendingPowerCountdown {
+                            generation: None,
                             action: action.into(), remaining_sec, total_sec: warning,
                             can_cancel: true, can_snooze: true,
                             command_preview: if action == "shutdown" {
@@ -1918,6 +1945,7 @@ impl IdlePolicyEngine {
             system_blockers: safety.system_blockers,
             pending_countdown,
             sleep_to_shutdown_capability: cap,
+            sleep_shutdown_timer: None,
             status_headline_vi: headline,
             observed_media_apps: if raw.media_activity.is_empty() {
                 self.last_observed_media.clone()

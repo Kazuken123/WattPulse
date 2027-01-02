@@ -515,11 +515,14 @@ fn native_notification_dry_run() {
             let _ = tx.send(event);
         },
     ));
+    let idle_countdown_gate = core.lock().unwrap().automation.idle_countdown_handle();
     let state = SharedState {
         core,
         hud: hud.clone(),
         quitting: Default::default(),
         dashboard_open: Default::default(),
+        idle_countdown_gate,
+        sleep_shutdown_cancel: Default::default(),
     };
     let app = mock_builder()
         .manage(state)

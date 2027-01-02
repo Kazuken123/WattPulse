@@ -153,6 +153,9 @@ export type IdleBlockerKind =
   | 'ambiguous_workload'
   | 'unsaved_work'
   | 'capability'
+  | 'windows_update'
+  | 'windows_update_unavailable'
+  | 'system_power_hold'
   | 'manual_cancel';
 
 export interface StageProfileConfig {
@@ -253,6 +256,7 @@ export interface DerivedStageTimeline {
 }
 
 export interface PendingPowerCountdown {
+  generation?: string | null;
   action: 'sleep' | 'shutdown';
   remainingSec: number;
   totalSec: number;
@@ -286,6 +290,14 @@ export interface IdleAutomationLiveStatus {
   systemBlockers: IdleBlockerItem[];
   pendingCountdown: PendingPowerCountdown | null;
   sleepToShutdownCapability: SleepToShutdownCapability;
+  sleepShutdownTimer?: {
+    state: 'armed' | 'verifying' | 'grace' | 'checking' | 'cancelled' | 'error' | 'requested';
+    messageVi: string;
+    canCancel: boolean;
+    generation?: string | null;
+    deadlineTs: number | null;
+    remainingSec: number | null;
+  };
   statusHeadlineVi: string;
   observedMediaApps: AppMediaActivitySample[];
   dryRunActive: boolean;
@@ -744,6 +756,15 @@ export interface HistoryPayload {
   taskManagerSync?: TaskManagerSyncStatus | null;
 }
 
+export interface WakeScheduleStatus {
+  state: 'off' | 'armed' | 'limited' | 'elapsed' | 'unconfirmed' | 'unavailable';
+  dueTs: number | null;
+  messageVi: string;
+  canArm: boolean;
+  canDisable: boolean;
+  recurringUntilTs: number | null;
+}
+
 export interface WattPulseBridge {
   getInitialState: () => Promise<{
     settings: AppSettings;
@@ -774,8 +795,11 @@ export interface WattPulseBridge {
     untilMs?: number | null;
     label?: string | null;
   }) => Promise<AppSettings>;
-  cancelPowerCountdown?: () => Promise<{ ok: boolean }>;
-  snoozePowerCountdown?: (minutes?: number) => Promise<{ ok: boolean }>;
+  cancelPowerCountdown?: (generation: string) => Promise<{ ok: boolean }>;
+  cancelSleepShutdownTimer?: (generation: string) => Promise<{ ok: boolean }>;
+  getWakeSchedule?: () => Promise<WakeScheduleStatus>;
+  updateWakeSchedule?: (localTime: string | null, weekdays?: number) => Promise<WakeScheduleStatus>;
+  snoozePowerCountdown?: (generation: string, minutes?: number) => Promise<{ ok: boolean }>;
   runIdleRuleDiagnostic?: () => Promise<IdleAutomationLiveStatus>;
   readWindowsIdleTimers?: () => Promise<WindowsIdleTimers | null>;
   openWindowsPowerSettings?: () => Promise<boolean>;

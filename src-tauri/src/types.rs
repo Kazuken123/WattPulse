@@ -459,6 +459,7 @@ pub struct DerivedStageTimeline {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PendingPowerCountdown {
+    pub generation: Option<String>,
     pub action: String, // sleep | shutdown
     pub remaining_sec: u64,
     pub total_sec: u64,
@@ -485,6 +486,17 @@ impl Default for SleepToShutdownCapability {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SleepShutdownTimerStatus {
+    pub state: String,
+    pub generation: Option<String>,
+    pub message_vi: String,
+    pub can_cancel: bool,
+    pub deadline_ts: Option<i64>,
+    pub remaining_sec: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct IdleAutomationLiveStatus {
@@ -499,6 +511,8 @@ pub struct IdleAutomationLiveStatus {
     pub system_blockers: Vec<IdleBlockerItem>,
     pub pending_countdown: Option<PendingPowerCountdown>,
     pub sleep_to_shutdown_capability: SleepToShutdownCapability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep_shutdown_timer: Option<SleepShutdownTimerStatus>,
     pub status_headline_vi: String,
     pub observed_media_apps: Vec<AppMediaActivitySample>,
     pub dry_run_active: bool,
@@ -978,11 +992,26 @@ pub struct ThermalHistory {
     pub ids: ThermalIds,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownWorkloadInputs {
+    pub processes: bool,
+    pub cpu_activity: bool,
+    pub gpu_engines: bool,
+}
+
+impl ShutdownWorkloadInputs {
+    pub fn confirmed(self) -> bool {
+        self.processes && self.cpu_activity && self.gpu_engines
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RawSensorTick {
     #[serde(skip)]
     pub thermal_ids: ThermalIds,
+    #[serde(skip)]
+    pub shutdown_workload: Option<ShutdownWorkloadInputs>,
     pub ts: i64,
     pub cpu_watts: f64,
     pub cpu_sensor_real: bool,
