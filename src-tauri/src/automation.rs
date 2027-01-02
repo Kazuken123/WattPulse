@@ -3,6 +3,10 @@ use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+use crate::media_activity::DisplayRequestOutcome;
+const DISPLAY_REQUEST_RETRY: Duration = Duration::from_secs(5);
 
 use crate::app_catalog::{canonicalize_app_identity, is_app_protected};
 use crate::savings::{
@@ -268,7 +272,9 @@ pub trait SystemController: Send + Sync {
     fn trigger_sleep(&self) -> bool;
     fn trigger_shutdown_nonforced(&self) -> bool;
     fn can_dispatch_idle_power(&self, _raw: &RawSensorTick) -> bool { true }
-    fn set_display_keep_awake(&self, _required: bool) {}
+    fn set_display_keep_awake(&self, required: bool) -> DisplayRequestOutcome {
+        DisplayRequestOutcome::unsupported(required)
+    }
     fn update_system_keep_awake(&self, _deadline: Option<std::time::Instant>) -> bool { false }
     fn system_keep_awake_active(&self) -> bool { false }
     fn configure_orca_power(&self, _enabled: bool) {}
@@ -327,8 +333,8 @@ impl SystemController for WindowsSystemController {
             raw.idle_sec >= 3.0
         }
     }
-    fn set_display_keep_awake(&self, required: bool) {
-        crate::media_activity::set_display_keep_awake_request(required);
+    fn set_display_keep_awake(&self, required: bool) -> DisplayRequestOutcome {
+        crate::media_activity::set_display_keep_awake_request(required)
     }
     #[cfg(windows)]
     fn update_system_keep_awake(&self, deadline: Option<std::time::Instant>) -> bool {
@@ -707,7 +713,9 @@ pub struct PowerAutomationEngine {
     one_shot_action_keys: HashSet<String>,
     recent_logs: Vec<AutomationLogItem>,
     idle_engine: IdlePolicyEngine,
-    last_keep_awake_set: bool,
+    display_request_desired: bool,
+    display_request_actual: Option<bool>,
+    display_request_retry_at: Option<Instant>,
     system_keep_awake: crate::system_keep_awake::SystemKeepAwakePolicy,
     system_power_epoch: Option<u64>,
 }
@@ -752,7 +760,9 @@ impl PowerAutomationEngine {
             one_shot_action_keys: HashSet::new(),
             recent_logs: Vec::new(),
             idle_engine: IdlePolicyEngine::new(),
-            last_keep_awake_set: false,
+            display_request_desired: false,
+            display_request_actual: Some(false),
+            display_request_retry_at: None,
             system_keep_awake: Default::default(),
             system_power_epoch: None,
         }
@@ -931,10 +941,7 @@ impl PowerAutomationEngine {
             self.add_log("display", "Diễn tập (Dry-run): sẽ tắt màn hình ngay".into());
             return true;
         }
-        if self.last_keep_awake_set {
-            self.ctl.set_display_keep_awake(false);
-            self.last_keep_awake_set = false;
-        }
+        self.sync_display_keep_awake(false, Instant::now(), true);
         let ok = self.trigger_monitor_off();
         if ok {
             self.idle_engine.on_manual_monitor_off(now_ms);
@@ -1009,11 +1016,31 @@ impl PowerAutomationEngine {
         self.ctl.update_system_keep_awake(deadline)
     }
 
+    /// Reconcile requested and confirmed native display state. A fixed monotonic
+    /// retry interval avoids per-tick failures while allowing immediate changes
+    /// of intent (manual off, dry-run, rule removal or exit).
+    fn sync_display_keep_awake(&mut self, required: bool, now: Instant, force: bool) {
+        let changed = self.display_request_desired != required;
+        if !force && !changed && !self.display_request_retry_at.is_some_and(|due| now >= due) {
+            return;
+        }
+        self.display_request_desired = required;
+        let outcome = self.ctl.set_display_keep_awake(required);
+        self.display_request_actual = outcome.active;
+        self.display_request_retry_at = outcome.retry.then(|| now + DISPLAY_REQUEST_RETRY);
+        if let Some((operation, code)) = outcome.failure {
+            // Fixed operation names and numeric native errors only: no app or media data.
+            self.add_log("display", format!(
+                "Yêu cầu giữ sáng màn hình không được xác nhận ({operation}, mã {code:?}; trạng thái {:?})",
+                self.display_request_actual,
+            ));
+        }
+    }
+
     pub fn release_keep_awake_on_exit(&mut self) {
         self.ctl.configure_orca_power(false);
         self.release_system_keep_awake();
-        self.ctl.set_display_keep_awake(false);
-        self.last_keep_awake_set = false;
+        self.sync_display_keep_awake(false, Instant::now(), true);
     }
 
     pub fn configure_orca_power(&self, policy: &IdleAutomationPolicy) {
@@ -1414,10 +1441,7 @@ impl PowerAutomationEngine {
 
         // 4. AFK Waste + Plan v2 Smart Display Keep-Awake & Staged Power Idle Dispatch
         let require_native_keep_awake = idle_out.keep_awake_required && !pa.idle_policy.dry_run;
-        if require_native_keep_awake != self.last_keep_awake_set {
-            self.ctl.set_display_keep_awake(require_native_keep_awake);
-            self.last_keep_awake_set = require_native_keep_awake;
-        }
+        self.sync_display_keep_awake(require_native_keep_awake, Instant::now(), false);
         for msg in idle_out.log_messages {
             self.add_log("display", msg);
         }
@@ -2296,6 +2320,7 @@ mod tests {
         events: Arc<Mutex<Vec<String>>>,
         system_active: std::sync::atomic::AtomicBool,
         power_epoch: Arc<std::sync::atomic::AtomicU64>,
+        display_outcomes: Arc<Mutex<std::collections::VecDeque<DisplayRequestOutcome>>>,
     }
 
     impl RecordingStubController {
@@ -2306,10 +2331,61 @@ mod tests {
                     events: events.clone(),
                     system_active: Default::default(),
                     power_epoch: Default::default(),
+                    display_outcomes: Default::default(),
                 },
                 events,
             )
         }
+    }
+
+    #[test]
+    fn native_display_request_retries_at_bounded_monotonic_interval_and_never_duplicates_success() {
+        let (ctl, events) = RecordingStubController::new();
+        ctl.display_outcomes.lock().unwrap().extend([
+            DisplayRequestOutcome { active: Some(false), retry: true, failure: Some(("create", Some(1))) },
+            DisplayRequestOutcome { active: Some(false), retry: true, failure: Some(("set", Some(2))) },
+            DisplayRequestOutcome::confirmed(true),
+        ]);
+        let t0 = Instant::now();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        engine.sync_display_keep_awake(true, t0, false);
+        assert_eq!(engine.display_request_actual, Some(false));
+        engine.sync_display_keep_awake(true, t0 + Duration::from_secs(4), false);
+        engine.sync_display_keep_awake(true, t0 + Duration::from_secs(5), false);
+        engine.sync_display_keep_awake(true, t0 + Duration::from_secs(9), false);
+        engine.sync_display_keep_awake(true, t0 + Duration::from_secs(10), false);
+        engine.sync_display_keep_awake(true, t0 + Duration::from_secs(20), false);
+        assert_eq!(engine.display_request_actual, Some(true));
+        assert_eq!(engine.display_request_retry_at, None);
+        assert_eq!(*events.lock().unwrap(), ["keep_awake:true", "keep_awake:true", "keep_awake:true"]);
+        assert!(engine.recent_logs.iter().any(|log| log.message.contains("create")));
+        assert!(engine.recent_logs.iter().any(|log| log.message.contains("set")));
+    }
+
+    #[test]
+    fn native_display_request_changed_intent_cancels_stale_retry_and_retries_failed_release() {
+        let (ctl, events) = RecordingStubController::new();
+        ctl.display_outcomes.lock().unwrap().extend([
+            DisplayRequestOutcome { active: Some(false), retry: true, failure: Some(("set", Some(2))) },
+            DisplayRequestOutcome { active: None, retry: true, failure: Some(("close", Some(4))) },
+            DisplayRequestOutcome::confirmed(false),
+            DisplayRequestOutcome::confirmed(true),
+            DisplayRequestOutcome::confirmed(false),
+        ]);
+        let t0 = Instant::now();
+        let mut engine = PowerAutomationEngine::new(Box::new(ctl));
+        engine.sync_display_keep_awake(true, t0, false);
+        engine.sync_display_keep_awake(false, t0 + Duration::from_secs(1), false);
+        assert_eq!(engine.display_request_actual, None);
+        engine.sync_display_keep_awake(false, t0 + Duration::from_secs(5), false);
+        engine.sync_display_keep_awake(false, t0 + Duration::from_secs(6), false);
+        assert_eq!(engine.display_request_actual, Some(false));
+        engine.sync_display_keep_awake(true, t0 + Duration::from_secs(7), false);
+        engine.sync_display_keep_awake(false, t0 + Duration::from_secs(8), true);
+        engine.sync_display_keep_awake(false, t0 + Duration::from_secs(30), false);
+        assert_eq!(engine.display_request_actual, Some(false));
+        assert_eq!(*events.lock().unwrap(), ["keep_awake:true", "keep_awake:false", "keep_awake:false", "keep_awake:true", "keep_awake:false"]);
+        assert!(!engine.ctl.system_keep_awake_active());
     }
 
     impl SystemController for RecordingStubController {
@@ -2350,11 +2426,13 @@ mod tests {
                 .push("shutdown_nonforced".into());
             true
         }
-        fn set_display_keep_awake(&self, required: bool) {
+        fn set_display_keep_awake(&self, required: bool) -> DisplayRequestOutcome {
             self.events
                 .lock()
                 .unwrap()
                 .push(format!("keep_awake:{required}"));
+            self.display_outcomes.lock().unwrap().pop_front()
+                .unwrap_or_else(|| DisplayRequestOutcome::confirmed(required))
         }
         fn update_system_keep_awake(&self, deadline: Option<std::time::Instant>) -> bool {
             use std::sync::atomic::Ordering::Relaxed;
@@ -2418,7 +2496,8 @@ mod tests {
         assert!(tick(&mut engine, &settings, 4500));
         assert!(engine.trigger_manual_monitor_off(1_700_000_004_600, false));
         assert!(engine.ctl.system_keep_awake_active());
-        assert_eq!(events.lock().unwrap().as_slice(), ["system_request:true", "monitor_off"]);
+        assert_eq!(events.lock().unwrap().as_slice(), ["system_request:true", "keep_awake:false", "monitor_off"],
+            "manual display release must precede monitor-off without releasing the system hold");
 
         power_epoch.store(1, std::sync::atomic::Ordering::Relaxed);
         assert!(!tick(&mut engine, &settings, 6000));
