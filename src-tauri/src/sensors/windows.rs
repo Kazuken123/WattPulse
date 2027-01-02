@@ -3678,6 +3678,14 @@ impl TelemetryCollector {
     }
 }
 
+// The live app list drops small background processes and is capped by power rank.
+#[cfg(feature = "github-updater")]
+pub fn update_process_busy(matches: fn(&str) -> bool) -> bool {
+    let processes = query_system_processes();
+    !processes.contains_key(&std::process::id())
+        || processes.values().any(|p| matches(&p.image_name))
+}
+
 fn needs_power_protection(key: &str, category: Option<&str>, unsaved_keys: &[String]) -> bool {
     crate::idle_policy::is_workload_candidate(key, category)
         || crate::idle_policy::is_unsaved_work_app_key(key, unsaved_keys)

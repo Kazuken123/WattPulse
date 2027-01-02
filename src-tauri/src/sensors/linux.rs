@@ -68,6 +68,25 @@ pub fn ctl_set_refresh_rate(_target_hz: u32) -> Option<u32> {
     None
 }
 
+#[cfg(feature = "github-updater")]
+pub fn update_process_busy(matches: fn(&str) -> bool) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else { return true };
+    let mut saw_self = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return true };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        match fs::read(entry.path().join("comm")) {
+            Ok(name) => {
+                saw_self |= pid == std::process::id();
+                if matches(&String::from_utf8_lossy(&name)) { return true; }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        }
+    }
+    !saw_self
+}
+
 fn find_pids_for_app_key(app_key: &str) -> Vec<u32> {
     let self_pid = std::process::id();
     let target = app_key.to_lowercase();

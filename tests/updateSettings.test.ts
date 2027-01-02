@@ -5,7 +5,11 @@ import type { Updates } from '../src/components/UpdateSettings';
 import { DEFAULT_SETTINGS } from '../src/lib/tariff';
 import { SettingsView } from '../src/views/SettingsView';
 
-function systemSettings(channel: 'github' | 'store' | 'manual', phase: 'available' | 'ready' = 'available') {
+function systemSettings(
+  channel: 'github' | 'store' | 'manual',
+  phase: 'available' | 'ready' = 'available',
+  error: string | null = null,
+) {
   const updates: Updates = {
     pending: false,
     error: '',
@@ -19,7 +23,7 @@ function systemSettings(channel: 'github' | 'store' | 'manual', phase: 'availabl
       downloaded: 0,
       total: null,
       postponed: false,
-      error: null,
+      error,
     },
   };
   return renderToStaticMarkup(createElement(SettingsView, {
@@ -57,6 +61,16 @@ describe('Cài đặt hệ thống update entry point', () => {
     expect(html).toContain('&lt;script&gt;');
     expect(html).not.toContain('<script>');
     expect(html).not.toContain('Cài đặt và khởi động lại');
+  });
+
+  it('keeps a deferred verified update available for manual retry or postponement', () => {
+    const message = 'Máy đang bận. Hãy thử lại khi tác vụ đang chạy kết thúc.';
+    const html = systemSettings('github', 'ready', message);
+    expect(html).toContain(message);
+    expect(html).toContain('Thử cài lại');
+    expect(html).toContain('Để sau');
+    expect(html).not.toContain('Thử tải lại');
+    expect(html).not.toContain('Đang đóng WattPulse');
   });
 
   it('requires a separate restart action after download', () => {

@@ -1,5 +1,8 @@
 use super::{channel, Channel, Status};
-use crate::{app_catalog::is_render_creative_key, idle_policy::is_ai_workload_key, SharedState};
+use crate::{
+    app_catalog::is_render_creative_key, idle_policy::is_explicit_headless_render_or_ai_key,
+    types::RawSensorTick, AppCore, SharedState,
+};
 use semver::Version;
 use serde_json::Value;
 use std::io::Read;
@@ -165,31 +168,80 @@ fn enabled(app: &AppHandle) -> bool {
         .is_some_and(|core| core.store.settings().automatic_update_checks)
 }
 
-fn busy(app: &AppHandle) -> bool {
-    app.state::<SharedState>()
-        .core
-        .lock()
-        .ok()
-        .is_none_or(|core| {
-            core.latest_raw_tick.as_ref().is_none_or(|raw| {
-                let age = chrono::Local::now().timestamp_millis() - raw.ts;
-                !(0..=8000).contains(&age)
-                    || raw.is_fullscreen_app
-                    || raw.presentation_mode_active
-                    || raw.cpu_util_pct >= 55.0
-                    || raw.gpu_util_pct >= 45.0
-                    || raw.gpu_video_encode_pct >= 10.0
-                    || !raw.compute_processes.is_empty()
-                    || raw.apps.iter().any(|app| {
-                        let key = app.app_key.to_ascii_lowercase();
-                        (app.category.as_deref() == Some("game") && key == raw.foreground_app_key)
-                            || (is_ai_workload_key(&key) || is_render_creative_key(&key))
-                                && (app.cpu_pct >= 2.0
-                                    || app.gpu_pct >= 2.0
-                                    || key == raw.foreground_app_key)
-                    })
-            })
+// A remote turn can run with zero local CPU/GPU. Process telemetry cannot
+// distinguish an idle agent from one awaiting a server response.
+fn agent_or_job(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let key = lower.strip_suffix(".exe").unwrap_or(&lower);
+    is_explicit_headless_render_or_ai_key(key)
+        || matches!(
+            key,
+            "openai.codex"
+                | "codex"
+                | "claude"
+                | "claude-code"
+                | "gemini"
+                | "antigravity"
+                | "cursor"
+                | "windsurf"
+                | "opencode"
+                | "chatgpt"
+                | "llmster"
+        )
+        || key.starts_with("codex-")
+}
+
+fn sample_busy(raw: &RawSensorTick, now: i64) -> bool {
+    !(0..=8000).contains(&now.saturating_sub(raw.ts))
+        || raw.is_fullscreen_app
+        || raw.presentation_mode_active
+        || !(0.0..55.0).contains(&raw.cpu_util_pct)
+        || !(0.0..45.0).contains(&raw.gpu_util_pct)
+        || !(0.0..10.0).contains(&raw.gpu_video_encode_pct)
+        || !raw.compute_processes.is_empty()
+        || agent_or_job(&raw.foreground_app_key)
+        || raw.apps.iter().any(|app| {
+            let key = app.app_key.to_ascii_lowercase();
+            let foreground = app.is_foreground || key.eq_ignore_ascii_case(&raw.foreground_app_key);
+            agent_or_job(&key)
+                || agent_or_job(&app.exe_name)
+                || (app.category.as_deref() == Some("game") && foreground)
+                || is_render_creative_key(&key)
+                    && (app.cpu_pct >= 2.0 || app.gpu_pct >= 2.0 || foreground)
         })
+}
+
+fn core_busy(core: &AppCore) -> bool {
+    let policy = &core.store.settings().power_automation.idle_policy;
+    if let Some(idle) = core
+        .latest_snapshot
+        .as_ref()
+        .and_then(|snap| snap.automation.as_ref())
+        .and_then(|auto| auto.idle_status.as_ref())
+    {
+        use crate::types::OrcaPowerStatus::{Idle, Off};
+        if idle.system_keep_awake_active
+            || !matches!(idle.orca_power_status, None | Some(Idle | Off))
+            || idle.system_blockers.iter().any(|b| {
+                matches!(
+                    b.kind.as_str(),
+                    "ai_workload" | "render_workload" | "ambiguous_workload"
+                )
+            })
+        {
+            return true;
+        }
+    }
+    core.latest_raw_tick
+        .as_ref()
+        .is_none_or(|raw| sample_busy(raw, chrono::Local::now().timestamp_millis()))
+        || core.automation.update_blocked_by_hold(policy)
+}
+
+fn busy(app: &AppHandle) -> bool {
+    let state = app.state::<SharedState>();
+    state.quitting.load(Ordering::SeqCst)
+        || state.core.lock().ok().is_none_or(|core| core_busy(&core))
 }
 
 pub(super) fn snapshot(app: &AppHandle, status: &mut Status) {
@@ -524,52 +576,95 @@ fn download(app: &AppHandle) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn install(app: &AppHandle) -> Result<(), &'static str> {
-    if busy(app)
-        || !app
-            .get_webview_window("main")
-            .is_some_and(|window| window.is_focused().unwrap_or(false))
-    {
+fn handoff(
+    core: &mut AppCore,
+    blocked: impl Fn(&AppCore) -> bool,
+    launch: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if blocked(core) {
         return Err(BUSY);
     }
-    let runtime = app.state::<Mutex<Runtime>>();
-    let (update, bytes) = {
+    core.store
+        .flush_for_update()
+        .map_err(|_| "Không lưu được lịch sử. Hãy thử lại.")?;
+    // The monitor can change independently of the writer while SQLite is busy.
+    if blocked(core) {
+        return Err(BUSY);
+    }
+    core.automation.restore_all_mitigated_apps();
+    if blocked(core) {
+        return Err(BUSY);
+    }
+    // No pre-emptive power release. Windows exits on successful NSIS handoff;
+    // Linux cleans up on exit. A failed install must leave the monitor running.
+    launch()
+}
+
+fn install_ready(
+    runtime: &Mutex<Runtime>,
+    attempt: impl FnOnce(&Update, &[u8], &std::path::Path) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let (update, bytes, destination) = {
         let mut state = runtime.lock().unwrap();
-        if state.phase != Phase::Ready || install_path() != state.destination {
+        if state.phase != Phase::Ready {
             return Err(INVALID);
         }
+        let destination = state.destination.clone().ok_or(INVALID)?;
         let update = state.update.clone().ok_or(INVALID)?;
         let bytes = state.verified.take().ok_or(INVALID)?;
         state.phase = Phase::Installing;
         state.error = None;
-        (update, bytes)
+        (update, bytes, destination)
     };
-    publish(app);
-    let state = app.state::<SharedState>();
-    let result = state.core.lock().map_err(|_| INVALID).and_then(|mut core| {
-        core.store
-            .flush_for_update()
-            .map_err(|_| "Không lưu được lịch sử. Hãy thử lại.")?;
-        core.automation.release_keep_awake_on_exit();
-        core.automation.restore_all_mitigated_apps();
-        // Keep the writer locked through installer handoff and AppImage replacement.
-        update
-            .install(&bytes)
-            .map_err(|_| "Không cài được bản cập nhật. Hãy thử lại.")?;
-        state.quitting.store(true, Ordering::SeqCst);
-        Ok(())
-    });
-    if let Err(error) = result {
-        let mut runtime = runtime.lock().unwrap();
-        runtime.phase = Phase::Ready;
-        runtime.verified = Some(bytes);
-        runtime.error = Some(error);
-        drop(runtime);
-        publish(app);
-    } else {
-        app.restart();
+    if let Err(error) = attempt(&update, &bytes, &destination) {
+        let mut state = runtime.lock().unwrap();
+        state.phase = Phase::Ready;
+        state.verified = Some(bytes);
+        state.error = Some(error);
+        return Err(error);
     }
     Ok(())
+}
+
+fn install(app: &AppHandle) -> Result<(), &'static str> {
+    let focused = || {
+        app.get_webview_window("main")
+            .is_some_and(|window| window.is_focused().unwrap_or(false))
+    };
+    if !focused() || busy(app) {
+        return Err(BUSY);
+    }
+    let runtime = app.state::<Mutex<Runtime>>();
+    let result = install_ready(&runtime, |update, bytes, destination| {
+        publish(app);
+        let state = app.state::<SharedState>();
+        // Avoid a synchronous window RPC while holding the main thread's core lock.
+        if !focused() {
+            return Err(BUSY);
+        }
+        let mut core = state.core.try_lock().map_err(|_| BUSY)?;
+        handoff(
+            &mut core,
+            |core| {
+                state.quitting.load(Ordering::SeqCst)
+                    || install_path().as_deref() != Some(destination)
+                    || crate::sensors::update_process_busy(agent_or_job)
+                    || core_busy(core)
+            },
+            || {
+                update
+                    .install(bytes)
+                    .map_err(|_| "Không cài được bản cập nhật. Hãy thử lại.")?;
+                state.quitting.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+    });
+    if result.is_ok() {
+        app.restart();
+    }
+    publish(app);
+    result
 }
 
 #[cfg(test)]
@@ -673,46 +768,319 @@ mod tests {
         assert!(matches!(get(&endpoint, timeout, true), Err(OFFLINE)));
     }
 
-    #[test]
-    fn updater_verifies_demo_signature_payload_key_and_signed_version() {
+    fn restore(key: &str, manifest: Value) -> Update {
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-        context
-            .config_mut()
-            .plugins
-            .0
-            .insert("updater".into(), json!({ "pubkey": "" }));
+        context.config_mut().plugins.0.insert(
+            "updater".into(),
+            json!({ "pubkey": key.trim(), "requireSignedVersion": true }),
+        );
         let app = tauri::test::mock_builder()
             .plugin(tauri_plugin_updater::Builder::new().build())
             .build(context)
             .unwrap();
-        let restore = |key: &str, version: &str| {
-            let signature = include_str!("../../tests/fixtures/updater/payload.sig").trim();
-            let manifest = json!({
+        app.updater_builder()
+            .endpoints(vec![Url::parse(REPO).unwrap()])
+            .unwrap()
+            .target(TARGET)
+            .executable_path(std::env::current_exe().unwrap())
+            .build()
+            .unwrap()
+            .restore_update(manifest)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn demo(key: &str, version: &str) -> Update {
+        restore(
+            key,
+            json!({
                 "version": version,
                 "platforms": { TARGET: {
                     "url": format!("{REPO}/releases/download/v2.2.1/demo"),
-                    "signature": signature,
+                    "signature": include_str!("../../tests/fixtures/updater/payload.sig").trim(),
                 }}
+            }),
+        )
+    }
+
+    // Reads only local artifacts, with the same platform selection, size limits,
+    // header checks and Tauri verification as the download path. Never installs.
+    #[test]
+    #[ignore = "requires disposable signed A/B bundles from scripts/rehearse-updater.mjs"]
+    fn updater_offline_bundles() {
+        fn download_fixture(path: PathBuf, limit: usize) -> Vec<u8> {
+            let bytes = std::fs::read(path).unwrap();
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = Url::parse(&format!("http://{}", server.local_addr().unwrap())).unwrap();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut request = [0; 2048];
+                stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                )
+                .unwrap();
+                stream.write_all(&bytes).unwrap();
             });
-            app.updater_builder()
-                .endpoints(vec![Url::parse(REPO).unwrap()])
+            let response = get(&endpoint, Duration::from_secs(30), false)
                 .unwrap()
-                .target(TARGET)
-                .executable_path(std::env::current_exe().unwrap())
-                .pubkey(key.trim())
-                .build()
+                .unwrap();
+            let result = read_body(response, limit, |_, _| {}).unwrap();
+            worker.join().unwrap();
+            result
+        }
+        let dir = PathBuf::from(std::env::var_os("WATTPULSE_TEST_BUNDLES").unwrap());
+        let key = std::fs::read_to_string(dir.join("demo.pub")).unwrap();
+        let wrong = include_str!("../../tests/fixtures/updater/wrong.key.pub");
+        let mut current = Version::new(2, 2, 0);
+        for version in ["2.2.1", "2.2.2"] {
+            let raw = download_fixture(dir.join(format!("{version}.json")), META_LIMIT);
+            let manifest: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(manifest["version"], version);
+            assert_eq!(valid_manifest(&manifest, &current, TARGET), Ok(true));
+            let update = restore(&key, manifest.clone());
+            let file = update
+                .download_url
+                .path_segments()
                 .unwrap()
-                .restore_update(manifest)
-                .unwrap()
-                .unwrap()
+                .next_back()
+                .unwrap();
+            let mut bytes = download_fixture(dir.join(file), ARTIFACT_LIMIT);
+            assert!(bytes.len() <= ARTIFACT_LIMIT && valid_payload(&bytes));
+            update.verify(&bytes).unwrap();
+            assert!(restore(wrong, manifest.clone()).verify(&bytes).is_err());
+            *bytes.last_mut().unwrap() ^= 1;
+            assert!(update.verify(&bytes).is_err());
+            current = Version::parse(version).unwrap();
+            assert_eq!(valid_manifest(&manifest, &current, TARGET), Ok(false));
+        }
+    }
+
+    #[test]
+    fn updater_rejects_quiet_jobs_and_stale_samples() {
+        let mut raw = RawSensorTick {
+            ts: 10000,
+            ..Default::default()
         };
+        assert!(!sample_busy(&raw, 10000));
+        assert!(sample_busy(&raw, 18001));
+        assert!(sample_busy(&raw, 9999));
+        for key in [
+            "Codex.exe",
+            "openai.codex",
+            "claude",
+            "gemini",
+            "Antigravity",
+            "ollama",
+            "ffmpeg",
+        ] {
+            raw.apps = vec![crate::types::AppLiveMetric {
+                app_key: key.into(),
+                ..Default::default()
+            }];
+            assert!(sample_busy(&raw, 10000), "{key}");
+        }
+        raw.apps[0].app_key = "node".into();
+        assert!(!sample_busy(&raw, 10000));
+        raw.apps[0].exe_name = "CODEX.EXE".into();
+        assert!(sample_busy(&raw, 10000));
+    }
+
+    #[test]
+    fn updater_verifies_demo_signature_payload_key_and_signed_version() {
         let key = include_str!("../../tests/fixtures/updater/demo.key.pub");
         let wrong = include_str!("../../tests/fixtures/updater/wrong.key.pub");
         let payload = include_bytes!("../../tests/fixtures/updater/payload");
-        let update = restore(key, "2.2.1");
+        let update = demo(key, "2.2.1");
         assert!(update.verify(payload).is_ok());
         assert!(update.verify(b"modified payload").is_err());
-        assert!(restore(wrong, "2.2.1").verify(payload).is_err());
-        assert!(restore(key, "2.2.2").verify(payload).is_err());
+        assert!(demo(wrong, "2.2.1").verify(payload).is_err());
+        assert!(demo(key, "2.2.2").verify(payload).is_err());
+    }
+
+    #[test]
+    fn updater_rechecks_live_holds_preserves_wal_and_retries_only_on_request() {
+        use crate::types::{ActiveAlertItem, OrcaPowerStatus::*};
+        use std::cell::Cell;
+        use std::sync::{atomic::AtomicBool, Arc};
+        #[derive(Clone, Default)]
+        struct Holds {
+            lease: Arc<Mutex<Option<crate::types::OrcaPowerStatus>>>,
+            compute: Arc<AtomicBool>,
+        }
+        impl crate::automation::SystemController for Holds {
+            fn orca_power_status(&self) -> Option<crate::types::OrcaPowerStatus> {
+                *self.lease.lock().unwrap()
+            }
+            fn system_keep_awake_active(&self) -> bool {
+                self.compute.load(Ordering::SeqCst)
+            }
+            fn configure_orca_power(&self, _: bool) {
+                panic!("must not stop the monitor")
+            }
+            fn set_display_keep_awake(&self, _: bool) {
+                panic!("must not release the hold")
+            }
+            fn set_power_plan(&self, _: &str) -> bool {
+                unreachable!()
+            }
+            fn set_refresh_rate(&self, _: u32) -> Option<u32> {
+                unreachable!()
+            }
+            fn set_app_eco(&self, _: &str, _: bool) -> usize {
+                unreachable!()
+            }
+            fn set_app_freeze(&self, _: &str, _: bool) -> usize {
+                unreachable!()
+            }
+            fn trigger_monitor_off(&self) -> bool {
+                unreachable!()
+            }
+            fn trigger_sleep(&self) -> bool {
+                unreachable!()
+            }
+            fn trigger_shutdown_nonforced(&self) -> bool {
+                unreachable!()
+            }
+            fn send_toast(&self, _: &ActiveAlertItem, _: &str) {
+                unreachable!()
+            }
+        }
+
+        let key = include_str!("../../tests/fixtures/updater/demo.key.pub");
+        let bytes = include_bytes!("../../tests/fixtures/updater/payload");
+        let update = demo(key, "2.2.1");
+        update.verify(bytes).unwrap();
+        let runtime = Mutex::new(Runtime {
+            phase: Phase::Ready,
+            destination: Some(std::env::current_exe().unwrap()),
+            update: Some(update),
+            verified: Some(bytes.to_vec()),
+            ..Default::default()
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "wattpulse-updater-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let holds = Holds::default();
+        let mut core = AppCore {
+            store: crate::EnergyStore::open(&dir).unwrap(),
+            automation: crate::PowerAutomationEngine::new(Box::new(holds.clone())),
+            hud_scene: Default::default(),
+            last_gpu_encode_pct: 0.0,
+            latest_raw_tick: None,
+            latest_snapshot: None,
+            latest_smart_plug: None,
+        };
+        *holds.lease.lock().unwrap() = Some(Off);
+        assert!(core_busy(&core));
+        let raw = RawSensorTick {
+            ts: chrono::Local::now().timestamp_millis(),
+            ..Default::default()
+        };
+        core.store.record_tick(&raw, None);
+        core.latest_raw_tick = Some(raw);
+        assert!(!core_busy(&core));
+        holds.compute.store(true, Ordering::SeqCst);
+        assert!(core_busy(&core));
+        holds.compute.store(false, Ordering::SeqCst);
+        core.store
+            .settings_mut()
+            .power_automation
+            .idle_policy
+            .keep_system_awake_for_orca = true;
+        if cfg!(windows) {
+            assert!(core_busy(&core));
+            *holds.lease.lock().unwrap() = None;
+            assert!(core_busy(&core));
+        }
+        for lease in [Starting, Unavailable, Battery, RequestFailed, Holding] {
+            *holds.lease.lock().unwrap() = Some(lease);
+            assert!(core_busy(&core), "{lease:?}");
+        }
+
+        let db = rusqlite::Connection::open(dir.join("wattpulse.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_flush BEFORE INSERT ON meta
+            BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;",
+        )
+        .unwrap();
+        *holds.lease.lock().unwrap() = Some(Idle);
+        let error = install_ready(&runtime, |_, _, _| {
+            handoff(&mut core, core_busy, || {
+                panic!("launched after failed flush")
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("lịch sử"));
+        assert!(runtime.lock().unwrap().phase == Phase::Ready);
+        db.execute_batch("DROP TRIGGER fail_flush; BEGIN; SELECT * FROM days;")
+            .unwrap();
+        std::fs::write(dir.join("history.bak"), b"backup").unwrap();
+        core.store.settings_mut().automatic_update_checks = true;
+        let launches = Cell::new(0);
+        *holds.lease.lock().unwrap() = Some(Idle);
+        let checks = Cell::new(0);
+        let attempt = |core: &mut AppCore, start_work: bool| {
+            install_ready(&runtime, |update, data, _| {
+                update.verify(data).unwrap();
+                handoff(
+                    core,
+                    |core| {
+                        checks.set(checks.get() + 1);
+                        if start_work && checks.get() == 2 {
+                            *holds.lease.lock().unwrap() = Some(Holding);
+                        }
+                        core_busy(core)
+                    },
+                    || {
+                        launches.set(launches.get() + 1);
+                        Ok(())
+                    },
+                )
+            })
+        };
+        assert_eq!(attempt(&mut core, true), Err(BUSY));
+        assert_eq!(checks.get(), 2);
+        assert_eq!(attempt(&mut core, false), Err(BUSY));
+        assert_eq!(launches.get(), 0);
+        assert_eq!(*holds.lease.lock().unwrap(), Some(Holding));
+        assert!(runtime.lock().unwrap().phase == Phase::Ready);
+        assert_eq!(
+            runtime.lock().unwrap().verified.as_deref(),
+            Some(bytes.as_slice())
+        );
+        for suffix in ["wal", "shm"] {
+            assert!(
+                dir.join(format!("wattpulse.db-{suffix}"))
+                    .metadata()
+                    .unwrap()
+                    .len()
+                    > 0
+            );
+        }
+        *holds.lease.lock().unwrap() = Some(Idle);
+        assert_eq!(launches.get(), 0);
+        assert_eq!(
+            install_ready(&runtime, |_, _, _| {
+                handoff(&mut core, core_busy, || Err("synthetic launch failure"))
+            }),
+            Err("synthetic launch failure")
+        );
+        assert!(runtime.lock().unwrap().phase == Phase::Ready);
+        assert_eq!(attempt(&mut core, false), Ok(()));
+        assert_eq!(launches.get(), 1);
+        drop(core);
+        let reopened = crate::EnergyStore::open(&dir).unwrap();
+        assert!(reopened.settings().automatic_update_checks);
+        assert_eq!(reopened.build_history_payload().days.len(), 1);
+        assert_eq!(std::fs::read(dir.join("history.bak")).unwrap(), b"backup");
+        drop(reopened);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

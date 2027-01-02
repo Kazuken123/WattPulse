@@ -271,6 +271,8 @@ pub trait SystemController: Send + Sync {
     fn set_display_keep_awake(&self, _required: bool) {}
     fn update_system_keep_awake(&self, _deadline: Option<std::time::Instant>) -> bool { false }
     fn system_keep_awake_active(&self) -> bool { false }
+    #[cfg(feature = "github-updater")]
+    fn work_request_pending(&self) -> bool { self.system_keep_awake_active() }
     fn configure_orca_power(&self, _enabled: bool) {}
     fn orca_power_status(&self) -> Option<crate::types::OrcaPowerStatus> { None }
     fn compute_sample_age_ms(&self, _ts: i64) -> i64 { 0 }
@@ -337,6 +339,10 @@ impl SystemController for WindowsSystemController {
     #[cfg(windows)]
     fn system_keep_awake_active(&self) -> bool {
         self.system_request.active()
+    }
+    #[cfg(all(windows, feature = "github-updater"))]
+    fn work_request_pending(&self) -> bool {
+        self.system_request.blocks_update()
     }
     #[cfg(windows)]
     fn configure_orca_power(&self, enabled: bool) {
@@ -1009,6 +1015,19 @@ impl PowerAutomationEngine {
             std::time::Instant::now() + std::time::Duration::from_millis(lease_ms)
         });
         self.ctl.update_system_keep_awake(deadline)
+    }
+
+    #[cfg(feature = "github-updater")]
+    pub fn update_blocked_by_hold(&self, policy: &IdleAutomationPolicy) -> bool {
+        use crate::types::OrcaPowerStatus;
+        let expected = cfg!(windows) && policy.enabled && policy.keep_system_awake_for_orca && !policy.dry_run;
+        let clear = match self.ctl.orca_power_status() {
+            Some(OrcaPowerStatus::Idle) => true,
+            Some(OrcaPowerStatus::Off) => !expected,
+            None => !cfg!(windows),
+            _ => false,
+        };
+        !clear || self.last_keep_awake_set || self.ctl.work_request_pending()
     }
 
     pub fn release_keep_awake_on_exit(&mut self) {
