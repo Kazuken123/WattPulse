@@ -3255,7 +3255,7 @@ impl TelemetryCollector {
 
         // 5. Foreground window & Fullscreen detection + Per-process CPU & GPU attribution
         let (fg_pid, fg_title, is_fullscreen, fg_visible) = read_foreground_window_info();
-        let (apps, fg_app_key, parent_map, exe_by_pid, compute_processes, fg_cpu_pct) =
+        let (apps, fg_app_key, parent_map, exe_by_pid, compute_processes, fg_cpu_pct, fg_creation_filetime) =
             self.collect_live_apps(
                 fg_pid,
                 &fg_title,
@@ -3286,6 +3286,7 @@ impl TelemetryCollector {
             foreground_process_activity: (fg_visible && fg_pid != 0).then(|| {
                 ForegroundProcessActivity {
                     pid: fg_pid,
+                    pid_creation_filetime: fg_creation_filetime,
                     cpu_pct: fg_cpu_pct,
                     gpu_3d_pct: pdh.gpu_3d_by_pid.get(&fg_pid).copied(),
                 }
@@ -3356,6 +3357,7 @@ impl TelemetryCollector {
         HashMap<u32, String>,
         Vec<ComputeProcessSample>,
         Option<f64>,
+        Option<u64>,
     ) {
         let elapsed_sec = self.prev_proc_time.elapsed().as_secs_f64().max(0.2);
         self.prev_proc_time = Instant::now();
@@ -3374,7 +3376,7 @@ impl TelemetryCollector {
                 )
                 .is_err()
                 {
-                    return (Vec::new(), String::new(), HashMap::new(), HashMap::new(), Vec::new(), None);
+                    return (Vec::new(), String::new(), HashMap::new(), HashMap::new(), Vec::new(), None, None);
                 }
             }
             let count = (returned as usize) / size_of::<u32>();
@@ -3408,6 +3410,7 @@ impl TelemetryCollector {
         let mut raw_procs: Vec<RawProcEntry> = Vec::with_capacity(256);
         let mut compute_processes = Vec::new();
         let mut fg_cpu_pct = None;
+        let mut fg_creation_filetime = None;
         let denom_100ns = elapsed_sec * 1e7 * (self.cpu_logical as f64);
 
         for pid in pid_list {
@@ -3477,6 +3480,9 @@ impl TelemetryCollector {
             }
 
             let creation = sys_entry.and_then(|entry| entry.creation_filetime);
+            if is_fg {
+                fg_creation_filetime = creation;
+            }
             let cpu_reading = total_100ns_opt.and_then(|total_100ns| {
                 next_cpu_map.insert(pid, (total_100ns, creation));
                 let &(prev, prev_creation) = self.prev_proc_cpu_100ns.get(&pid)?;
@@ -3689,16 +3695,38 @@ impl TelemetryCollector {
         let mut position = 0;
         list.retain(|app| {
             position += 1;
-            position <= 40
-                || needs_power_protection(&app.app_key, app.category.as_deref(), unsaved_work_app_keys)
+            should_retain_app_metric(
+                position,
+                app.is_foreground,
+                &app.app_key,
+                app.category.as_deref(),
+                unsaved_work_app_keys,
+            )
         });
-        (list, fg_app_key, parent_map, exe_by_pid, compute_processes, fg_cpu_pct)
+        (list, fg_app_key, parent_map, exe_by_pid, compute_processes, fg_cpu_pct, fg_creation_filetime)
     }
+}
+
+fn should_retain_app_metric(
+    position: usize,
+    is_foreground: bool,
+    key: &str,
+    category: Option<&str>,
+    unsaved_keys: &[String],
+) -> bool {
+    position <= 40 || is_foreground || needs_power_protection(key, category, unsaved_keys)
 }
 
 fn needs_power_protection(key: &str, category: Option<&str>, unsaved_keys: &[String]) -> bool {
     crate::idle_policy::is_workload_candidate(key, category)
         || crate::idle_policy::is_unsaved_work_app_key(key, unsaved_keys)
+}
+
+#[test]
+fn foreground_game_metric_survives_top_40_retention() {
+    assert!(should_retain_app_metric(45, true, "honkai-star-rail", Some("game"), &[]));
+    assert!(!should_retain_app_metric(45, false, "honkai-star-rail", Some("game"), &[]));
+    assert!(should_retain_app_metric(40, false, "other-app", None, &[]));
 }
 
 #[test]

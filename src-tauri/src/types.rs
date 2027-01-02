@@ -1035,6 +1035,7 @@ pub struct RawSensorTick {
 #[derive(Debug, Clone, Copy)]
 pub struct ForegroundProcessActivity {
     pub pid: u32,
+    pub pid_creation_filetime: Option<u64>,
     pub cpu_pct: Option<f64>,
     pub gpu_3d_pct: Option<f64>,
 }

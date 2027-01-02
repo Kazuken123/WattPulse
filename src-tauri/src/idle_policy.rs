@@ -25,9 +25,30 @@ pub const WAKE_GAP_MS: i64 = 25_000;
 pub const CLOCK_BACKWARD_JUMP_MS: i64 = -5_000;
 pub const AUDIO_PEAK_THRESHOLD: f32 = 0.0005;
 pub const VIDEO_DECODE_THRESHOLD_PCT: f64 = 3.0;
+// Foreground game display protection thresholds.
+// Limitation: CPU and 3D utilization counters cannot reliably distinguish an animated
+// pause/lobby/character menu from active gameplay or hands-off auto-battle. Do not
+// blindly cap duration or retune these thresholds without captured idle-vs-battle traces.
 const GAME_DISPLAY_ENTRY_PCT: f64 = 3.0;
 const GAME_DISPLAY_SUSTAIN_PCT: f64 = 1.5;
 const GAME_DISPLAY_GRACE_MS: i64 = 12_000;
+
+#[derive(Debug, Clone)]
+struct ActiveGameSample {
+    app_key: String,
+    pid: u32,
+    creation_filetime: u64,
+    last_ms: i64,
+}
+
+fn has_explicit_foreground_override(policy: &IdleAutomationPolicy, fg_app_key: &str) -> bool {
+    let fg = fg_app_key.trim();
+    !fg.is_empty()
+        && policy
+            .app_overrides
+            .iter()
+            .any(|o| o.enabled && o.app_key.trim().eq_ignore_ascii_case(fg))
+}
 pub const NONFORCED_SHUTDOWN_COMMAND_PREVIEW: &str = "shutdown.exe /s /t 0";
 pub const DISPLAY_OFF_CONFIRMATION_UNAVAILABLE: &str = "unsupported_display_off_confirmation";
 
@@ -1026,7 +1047,7 @@ pub struct IdlePolicyEngine {
     sleep_to_shutdown_armed: bool,
     last_keep_awake_required: bool,
     last_observed_media: Vec<AppMediaActivitySample>,
-    last_active_game: Option<(String, u32, i64)>,
+    last_active_game: Option<ActiveGameSample>,
 }
 
 impl Default for IdlePolicyEngine {
@@ -1065,14 +1086,16 @@ impl IdlePolicyEngine {
     fn foreground_game<'a>(
         &self,
         raw: &'a RawSensorTick,
+        policy: &IdleAutomationPolicy,
         resolved: &ResolvedStageProfile,
     ) -> Option<&'a AppLiveMetric> {
-        // An explicit app profile controls its own timer. Manual display-off
-        // takes precedence over every automatic display blocker.
+        // Explicit precedence: manual display-off, confirmed off state, disabled monitor-off,
+        // or an explicit override matching the foreground game suppresses game_activity.
+        // An unrelated background app override must not suppress an active foreground game.
         if self.manual_monitor_off_latched
             || raw.display_off_confirmed
             || !resolved.config.monitor_off_enabled
-            || resolved.profile_id == "app-override"
+            || has_explicit_foreground_override(policy, &raw.foreground_app_key)
         {
             return None;
         }
@@ -1083,40 +1106,58 @@ impl IdlePolicyEngine {
         })
     }
 
-    fn recent_game_activity(&self, app_key: &str, pid: u32, now_ms: i64) -> bool {
-        self.last_active_game.as_ref().is_some_and(|(key, active_pid, last_ms)| {
-            *active_pid == pid
-                && key.eq_ignore_ascii_case(app_key)
-                && (0..GAME_DISPLAY_GRACE_MS).contains(&now_ms.saturating_sub(*last_ms))
+    fn recent_game_activity(
+        &self,
+        app_key: &str,
+        pid: u32,
+        creation_filetime: Option<u64>,
+        now_ms: i64,
+    ) -> bool {
+        let Some(ct) = creation_filetime else {
+            return false;
+        };
+        self.last_active_game.as_ref().is_some_and(|active| {
+            active.pid == pid
+                && active.creation_filetime == ct
+                && active.app_key.eq_ignore_ascii_case(app_key)
+                && (0..GAME_DISPLAY_GRACE_MS).contains(&now_ms.saturating_sub(active.last_ms))
         })
     }
 
     fn observe_game_activity(
         &mut self,
         raw: &RawSensorTick,
+        policy: &IdleAutomationPolicy,
         resolved: &ResolvedStageProfile,
         now_ms: i64,
     ) {
-        let (Some(game), Some(activity)) = (
-            self.foreground_game(raw, resolved),
+        let (Some(game), Some(activity), Some(creation_filetime)) = (
+            self.foreground_game(raw, policy, resolved),
             raw.foreground_process_activity,
+            raw.foreground_process_activity.and_then(|a| a.pid_creation_filetime),
         )
         else {
             self.last_active_game = None;
             return;
         };
-        let recent = self.recent_game_activity(&game.app_key, activity.pid, now_ms);
+        let recent = self.recent_game_activity(&game.app_key, activity.pid, Some(creation_filetime), now_ms);
         let threshold = if recent {
             GAME_DISPLAY_SUSTAIN_PCT
         } else {
             GAME_DISPLAY_ENTRY_PCT
         };
-        // Both raw process signals are required. Unknown readings can ride out a
-        // short loss of telemetry but can never start or renew protection.
+        // Both raw process signals and a known PID creation lifetime are required.
+        // Unknown CPU/3D readings can ride out a short loss of telemetry while lifetime
+        // matches, but can never start or renew protection.
         if [activity.cpu_pct, activity.gpu_3d_pct].into_iter().all(|pct| {
             pct.is_some_and(|pct| (threshold..=100.0).contains(&pct))
         }) {
-            self.last_active_game = Some((game.app_key.clone(), activity.pid, now_ms));
+            self.last_active_game = Some(ActiveGameSample {
+                app_key: game.app_key.clone(),
+                pid: activity.pid,
+                creation_filetime,
+                last_ms: now_ms,
+            });
         } else if !recent {
             self.last_active_game = None;
         }
@@ -1125,18 +1166,24 @@ impl IdlePolicyEngine {
     fn apply_game_display_blocker(
         &self,
         raw: &RawSensorTick,
+        policy: &IdleAutomationPolicy,
         resolved: &ResolvedStageProfile,
         now_ms: i64,
         safety: &mut SafetyEvaluation,
     ) {
         let (Some(game), Some(activity)) = (
-            self.foreground_game(raw, resolved),
+            self.foreground_game(raw, policy, resolved),
             raw.foreground_process_activity,
         )
         else {
             return;
         };
-        if self.recent_game_activity(&game.app_key, activity.pid, now_ms) {
+        if self.recent_game_activity(
+            &game.app_key,
+            activity.pid,
+            activity.pid_creation_filetime,
+            now_ms,
+        ) {
             safety.allow_monitor_off = false;
             safety.display_blockers.push(IdleBlockerItem {
                 kind: "game_activity".into(),
@@ -1525,8 +1572,8 @@ impl IdlePolicyEngine {
             manual_monitor_off_latched: self.manual_monitor_off_latched,
             sleep_to_shutdown_capability: &cap,
         });
-        self.observe_game_activity(raw, &resolved, now_ms);
-        self.apply_game_display_blocker(raw, &resolved, now_ms, &mut safety);
+        self.observe_game_activity(raw, policy, &resolved, now_ms);
+        self.apply_game_display_blocker(raw, policy, &resolved, now_ms, &mut safety);
         gate_unconfirmed_display(&mut safety, &cap,
             resolved.config.monitor_off_enabled || self.manual_monitor_off_latched, policy.dry_run);
 
@@ -1954,7 +2001,7 @@ impl IdlePolicyEngine {
             sleep_to_shutdown_capability: &cap,
         });
         if policy.enabled {
-            self.apply_game_display_blocker(raw, &resolved, now_ms, &mut safety);
+            self.apply_game_display_blocker(raw, policy, &resolved, now_ms, &mut safety);
         }
         gate_unconfirmed_display(&mut safety, &cap,
             resolved.config.monitor_off_enabled || self.manual_monitor_off_latched, policy.dry_run);
@@ -2039,6 +2086,7 @@ mod tests {
             foreground_app_key: "honkai-star-rail".into(),
             foreground_process_activity: Some(ForegroundProcessActivity {
                 pid: 3808,
+                pid_creation_filetime: Some(123_456),
                 cpu_pct: Some(6.2),
                 gpu_3d_pct: Some(5.14),
             }),
@@ -2189,6 +2237,122 @@ mod tests {
         let disabled = tick_game(&mut IdlePolicyEngine::new(), &policy, &mut raw, 420);
         assert!(disabled.actions.is_empty());
         assert!(!disabled.keep_awake_required);
+    }
+
+    #[test]
+    fn paired_cold_vs_warm_two_percent_documents_hysteresis_ambiguity() {
+        // Documents current behavior without blindly retuning thresholds or capping gameplay:
+        // animated menus cannot be reliably distinguished from active gameplay via CPU+3D alone.
+        let policy = eco_settings();
+
+        // (a) Cold constant 2.0% CPU / 2.0% 3D fails 3.0% entry and times out 300s after
+        // the last user_interacted tick (idle_sec < 3.0 at t=2s -> TriggerMonitorOff at t=302s).
+        let mut cold_raw = hsr_tick();
+        let mut cold_engine = IdlePolicyEngine::new();
+        let mut cold_triggered = false;
+        for second in (0..=302).step_by(2) {
+            let activity = cold_raw.foreground_process_activity.as_mut().unwrap();
+            activity.cpu_pct = Some(2.0);
+            activity.gpu_3d_pct = Some(2.0);
+            let out = tick_game(&mut cold_engine, &policy, &mut cold_raw, second);
+            assert!(out.status.display_blockers.is_empty());
+            assert!(!out.keep_awake_required);
+            if out.actions.contains(&IdleAction::TriggerMonitorOff) {
+                cold_triggered = true;
+            }
+        }
+        assert!(cold_triggered);
+
+        // (b) Same PID, creation lifetime, and foreground warm after battle (6.2% / 5.14%)
+        // drops to constant 2.0% / 2.0%, which satisfies 1.5% sustain and stays awake.
+        let mut warm_raw = hsr_tick();
+        let mut warm_engine = IdlePolicyEngine::new();
+        for second in (0..=360).step_by(2) {
+            let activity = warm_raw.foreground_process_activity.as_mut().unwrap();
+            if second <= 10 {
+                activity.cpu_pct = Some(6.2);
+                activity.gpu_3d_pct = Some(5.14);
+            } else {
+                activity.cpu_pct = Some(2.0);
+                activity.gpu_3d_pct = Some(2.0);
+            }
+            let out = tick_game(&mut warm_engine, &policy, &mut warm_raw, second);
+            assert!(out.actions.is_empty());
+            assert!(out.keep_awake_required);
+            assert_eq!(out.status.display_blockers[0].kind, "game_activity");
+        }
+    }
+
+    #[test]
+    fn unrelated_background_override_does_not_suppress_foreground_game_activity() {
+        let mut policy = eco_settings();
+        policy.idle_policy.app_overrides.push(AppStageOverride {
+            app_key: "discord".into(),
+            enabled: true,
+            profile: StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut raw = hsr_tick();
+        raw.apps.push(AppLiveMetric {
+            app_key: "discord".into(),
+            name: "Discord".into(),
+            exe_name: "Discord.exe".into(),
+            is_foreground: false,
+            ..Default::default()
+        });
+        let out = tick_game(&mut IdlePolicyEngine::new(), &policy, &mut raw, 420);
+        assert!(out.actions.is_empty());
+        assert!(out.keep_awake_required);
+        assert_eq!(out.status.active_profile_id, "app-override");
+        assert_eq!(out.status.display_blockers[0].kind, "game_activity");
+
+        // An explicit override matching the foreground game itself still wins.
+        policy.idle_policy.app_overrides.push(AppStageOverride {
+            app_key: "honkai-star-rail".into(),
+            enabled: true,
+            profile: StageProfileConfig {
+                monitor_off_enabled: true,
+                monitor_off_min: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let fg_override = tick_game(&mut IdlePolicyEngine::new(), &policy, &mut raw, 420);
+        assert_eq!(fg_override.actions, vec![IdleAction::TriggerMonitorOff]);
+        assert!(!fg_override.keep_awake_required);
+        assert!(fg_override.status.display_blockers.is_empty());
+    }
+
+    #[test]
+    fn pid_creation_lifetime_change_or_unknown_drops_game_grace() {
+        let policy = eco_settings();
+        let mut raw = hsr_tick();
+        let mut engine = IdlePolicyEngine::new();
+        assert!(tick_game(&mut engine, &policy, &mut raw, 100).keep_awake_required);
+
+        // Same app_key and PID but different creation lifetime drops grace immediately.
+        {
+            let activity = raw.foreground_process_activity.as_mut().unwrap();
+            activity.pid_creation_filetime = Some(999_999);
+            activity.cpu_pct = Some(0.5);
+            activity.gpu_3d_pct = Some(0.5);
+        }
+        let changed = tick_game(&mut engine, &policy, &mut raw, 102);
+        assert!(!changed.keep_awake_required);
+        assert!(changed.status.display_blockers.is_empty());
+
+        // Re-arm with known creation lifetime, then lose creation lifetime -> drops immediately
+        // and cannot start or renew even with strong CPU/3D readings.
+        raw = hsr_tick();
+        assert!(tick_game(&mut engine, &policy, &mut raw, 110).keep_awake_required);
+        raw.foreground_process_activity.as_mut().unwrap().pid_creation_filetime = None;
+        let unknown = tick_game(&mut engine, &policy, &mut raw, 112);
+        assert!(!unknown.keep_awake_required);
+        assert!(unknown.status.display_blockers.is_empty());
     }
 
     fn mk_schedule(start: &str, end: &str, days: Vec<u8>) -> KeepAwakeSchedule {
